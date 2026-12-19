@@ -399,7 +399,27 @@ pub fn proxy_ca(dir: Option<std::path::PathBuf>, action: CaAction, json: bool) -
     }
 }
 
-/// `earwig proxy`: the proxy alone, for programs started elsewhere.
+/// Set by SIGINT, SIGTERM or SIGHUP while `earwig proxy` runs.
+static STOP_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_stop_signal(_: libc::c_int) {
+    // Async-signal-safe: only an atomic store.
+    STOP_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The one line for a shell's rc file, for this binary and `$SHELL`
+/// (zsh when it is neither zsh nor bash).
+fn setup_hint() -> String {
+    let shell = proxy::shell::Shell::from_env().unwrap_or(proxy::shell::Shell::Zsh);
+    format!(
+        "{}  (in {}), then `earwig-proxy on` in a shell",
+        proxy::shell::setup_line(shell, &earwig::earwig_command()),
+        shell.rc_file()
+    )
+}
+
+/// `earwig proxy`: the shared proxy, for shells that follow it and
+/// programs started with its variables.
 pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> i32 {
     #[cfg(not(feature = "proxy"))]
     {
@@ -411,28 +431,55 @@ pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> 
     }
     #[cfg(feature = "proxy")]
     {
+        use std::sync::atomic::Ordering;
         let json = json || !std::io::stdout().is_terminal();
-        let session = match Session::proxy(proxy_options(a, reveal), reveal) {
+        let dir = proxy::shared::state_dir();
+        let session = match Session::shared_proxy(earwig_core::SharedProxyOptions {
+            proxy: proxy_options(a, reveal),
+            reveal_secrets: reveal,
+            state_dir: Some(dir.clone()),
+            owner: "earwig proxy".into(),
+        }) {
             Ok(s) => s,
+            Err(e @ earwig_core::Error::SharedProxyRunning(_)) => {
+                return fail(
+                    json,
+                    &format!(
+                        "{e}. `earwig proxy --status` shows it; `earwig proxy --stop` stops one started by `earwig proxy`"
+                    ),
+                );
+            }
             Err(e) => return fail(json, &e.to_string()),
         };
         let (Some(addr), Some(st)) = (session.proxy_addr(), session.proxy_status()) else {
             return fail(json, "the proxy did not start");
         };
+        // Stop cleanly (removing the state file, so shells let go) on
+        // Ctrl-C, kill or a closed terminal.
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+            // SAFETY: the handler only stores to an atomic.
+            unsafe {
+                libc::signal(sig, on_stop_signal as *const () as libc::sighandler_t);
+            }
+        }
         let cert = std::path::PathBuf::from(st.ca_cert.clone().unwrap_or_default());
         let bundle = std::path::PathBuf::from(st.ca_bundle.clone().unwrap_or_default());
         // stdout carries only events in JSON mode: the settings go to stderr.
         let mut err = std::io::stderr();
         let _ = writeln!(
             err,
-            "earwig: HTTPS proxy on {addr}. Start programs with these variables (per process; nothing system-wide changes):"
+            "earwig: shared HTTPS proxy on {addr} (state: {}).\n\
+             earwig: shells follow it after `earwig-proxy on`; set one up with: {}\n\
+             earwig: or start programs with these variables (per process; nothing system-wide changes):",
+            proxy::shared::state_path(&dir).display(),
+            setup_hint()
         );
         for (k, v) in proxy::env_vars(addr, &cert, &bundle) {
             let _ = writeln!(err, "export {k}='{v}'");
         }
         let _ = writeln!(
             err,
-            "earwig: only programs started with them go through the proxy; running ones cannot be redirected. Ctrl-C stops."
+            "earwig: running programs cannot be redirected. Ctrl-C stops (shells let go at their next prompt)."
         );
         let o = StreamOpts {
             duration,
@@ -445,12 +492,187 @@ pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> 
             reveal_secrets: reveal,
             proxy: a.clone(),
         };
-        // Ctrl-C ends the process; the OS closes the listener and
-        // sockets. Only the CA files persist.
-        pump(&session, &o, json);
-        session.stop();
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                while session.is_running() {
+                    if STOP_SIGNAL.load(Ordering::SeqCst) {
+                        session.stop();
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            });
+            pump(&session, &o, json);
+            session.stop();
+        });
         0
     }
+}
+
+/// The state as JSON (`earwig proxy --status --json`).
+fn shared_status_json(
+    dir: &std::path::Path,
+    st: &proxy::shared::SharedProxyStatus,
+) -> serde_json::Value {
+    use proxy::shared::SharedProxyStatus as S;
+    let state = match st {
+        S::Running(s) | S::Stale { state: s, .. } => Some(s),
+        _ => None,
+    };
+    let reason = match st {
+        S::Stale { reason, .. } | S::Invalid { reason } => Some(reason.clone()),
+        _ => None,
+    };
+    json!({
+        "schema": earwig_core::SCHEMA_VERSION,
+        "state": st.as_str(),
+        "running": st.running().is_some(),
+        "state_file": proxy::shared::state_path(dir),
+        "address": state.map(|s| s.address.to_string()),
+        "pid": state.map(|s| s.pid),
+        "owner": state.map(|s| s.owner.clone()),
+        "ca_cert": state.map(|s| s.ca_cert.clone()),
+        "ca_bundle": state.map(|s| s.ca_bundle.clone()),
+        "started_ms": state.map(|s| s.started_ms),
+        "reason": reason,
+    })
+}
+
+/// `earwig proxy --status`: exit 0 when a shared proxy runs, 1 when not.
+pub fn proxy_status(json: bool) -> i32 {
+    let dir = proxy::shared::state_dir();
+    let st = proxy::shared::shared_status(&dir);
+    let code = if st.running().is_some() { 0 } else { 1 };
+    if json {
+        print_json(&shared_status_json(&dir, &st));
+        return code;
+    }
+    println!("{}", st.describe());
+    if st.running().is_some() {
+        println!("shells: {}", setup_hint());
+    }
+    code
+}
+
+/// Is `pid` an `earwig proxy` command (the only owner `--stop` signals)?
+fn is_earwig_proxy_command(pid: u32) -> bool {
+    let Some(p) = earwig_core::platform::process_info(pid) else {
+        return false;
+    };
+    let named = p.name == "earwig"
+        || p.path.as_deref().is_some_and(|x| {
+            std::path::Path::new(x)
+                .file_name()
+                .is_some_and(|n| n == "earwig")
+        });
+    let words: Vec<&str> = p.command.split_whitespace().collect();
+    named && words.contains(&"proxy") && !words.iter().any(|w| *w == "--stop" || *w == "--status")
+}
+
+/// `earwig proxy --stop`.
+pub fn proxy_stop(json: bool) -> i32 {
+    use proxy::shared::SharedProxyStatus as S;
+    let dir = proxy::shared::state_dir();
+    let report = |stopped: bool, removed_stale: bool, msg: &str| -> i32 {
+        if json {
+            print_json(
+                &json!({ "stopped": stopped, "removed_stale": removed_stale, "message": msg }),
+            )
+        } else {
+            println!("{msg}");
+            0
+        }
+    };
+    match proxy::shared::shared_status(&dir) {
+        S::NotRunning => report(false, false, "no shared earwig proxy is running"),
+        S::Stale { .. } | S::Invalid { .. } => {
+            let removed = proxy::shared::remove_stale_state(&dir);
+            report(
+                false,
+                removed,
+                if removed {
+                    "no shared earwig proxy is running; removed its stale state file"
+                } else {
+                    "no shared earwig proxy is running"
+                },
+            )
+        }
+        S::Running(s) => {
+            if s.pid == std::process::id() || !is_earwig_proxy_command(s.pid) {
+                return fail(
+                    json,
+                    &format!(
+                        "the shared proxy on {} belongs to pid {} ({}), which is not an `earwig proxy` command; turn it off there (the window's \"HTTPS proxy for my shells\")",
+                        s.address,
+                        s.pid,
+                        if s.owner.is_empty() {
+                            "unknown"
+                        } else {
+                            &s.owner
+                        }
+                    ),
+                );
+            }
+            // SAFETY: plain syscall; the pid was just checked to be an
+            // `earwig proxy` of this user.
+            unsafe {
+                libc::kill(s.pid as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline
+                && proxy::shared::state_path(&dir).exists()
+                && earwig_core::platform::is_alive(s.pid)
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // A owner that died without cleaning up leaves a stale file.
+            let _ = proxy::shared::remove_stale_state(&dir);
+            if proxy::shared::is_running(&dir) {
+                return fail(json, &format!("pid {} did not stop", s.pid));
+            }
+            report(
+                true,
+                false,
+                &format!(
+                    "stopped the shared earwig proxy on {} (pid {})",
+                    s.address, s.pid
+                ),
+            )
+        }
+        _ => report(false, false, "unknown state"),
+    }
+}
+
+/// `earwig shell-init zsh|bash [--default-on]`.
+pub fn shell_init(shell: proxy::shell::Shell, default_on: bool, json: bool) -> i32 {
+    let earwig = earwig::earwig_command();
+    let code = proxy::shell::shell_init(
+        shell,
+        &proxy::shell::ShellInitOptions {
+            default_on,
+            state_dir: None,
+            earwig: Some(earwig.clone()),
+        },
+    );
+    if json {
+        return print_json(&json!({
+            "shell": shell.name(),
+            "rc_file": shell.rc_file(),
+            "setup_line": proxy::shell::setup_line(shell, &earwig),
+            "default_on": default_on,
+            "state_dir": proxy::shared::state_dir(),
+            "code": code,
+        }));
+    }
+    print!("{code}");
+    if std::io::stdout().is_terminal() {
+        eprintln!(
+            "earwig: this is the code, not a change: add `{}` to {} (earwig edits no file).",
+            proxy::shell::setup_line(shell, &earwig),
+            shell.rc_file()
+        );
+    }
+    0
 }
 
 /// One line for a flow, printed once: an HTTP exchange when it
@@ -501,8 +723,12 @@ fn human_flow(f: &Flow, printed: &mut HashSet<u64>) -> Option<String> {
     } else {
         ""
     };
+    let from = match (&f.process, f.pid) {
+        (Some(n), Some(p)) if f.proxied => format!(" from {n} ({p})"),
+        _ => String::new(),
+    };
     Some(format!(
-        "{} {:<6} {arrow} {}:{} {} {} ({}, in {}, out {}){how}{}",
+        "{} {:<6} {arrow} {}:{} {} {} ({}, in {}, out {}){how}{from}{}",
         clock(f.ts_ms),
         f.kind.as_str(),
         f.host_or_ip(),

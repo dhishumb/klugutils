@@ -363,6 +363,10 @@ pub enum FlowColumn {
     BytesIn,
     BytesOut,
     Duration,
+    /// The client process (`curl (4242)`), for proxy-only sessions whose
+    /// flows come from many programs. Last in [`Tabular::columns`] so
+    /// existing column positions do not move.
+    Process,
 }
 
 /// Columns of the Logs table.
@@ -630,7 +634,7 @@ impl Tabular for Flow {
     fn columns() -> &'static [FlowColumn] {
         use FlowColumn::*;
         &[
-            Time, Kind, Host, Request, Status, Service, BytesIn, BytesOut, Duration,
+            Time, Kind, Host, Request, Status, Service, BytesIn, BytesOut, Duration, Process,
         ]
     }
 
@@ -645,6 +649,7 @@ impl Tabular for Flow {
             FlowColumn::BytesIn => "Bytes in",
             FlowColumn::BytesOut => "Bytes out",
             FlowColumn::Duration => "Duration",
+            FlowColumn::Process => "Process",
         }
     }
 
@@ -695,6 +700,12 @@ impl Tabular for Flow {
                     human_duration(self.duration_ms(now_ms))
                 }
             }
+            FlowColumn::Process => match (&self.process, self.pid) {
+                (Some(name), Some(pid)) => format!("{name} ({pid})"),
+                (Some(name), None) => name.clone(),
+                (None, Some(pid)) => format!("pid {pid}"),
+                (None, None) => String::new(),
+            },
         }
     }
 

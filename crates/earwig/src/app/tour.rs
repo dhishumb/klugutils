@@ -3,10 +3,14 @@
 //! screenshot tour (`tests/ui_tour.rs`) drives the real shell through this;
 //! nothing here starts a thread or touches a process.
 
+use std::path::PathBuf;
+
 use earwig_core::Capabilities;
-use earwig_ui::{ListenerPicker, SessionView};
+use earwig_core::proxy::ProxyOptions;
+use earwig_ui::{ListenerPicker, SessionView, ShellProxyState};
 
 use super::EarwigApp;
+use super::shells::ShellProxy;
 
 /// The real [`EarwigApp`], built from given parts.
 pub struct Shell(EarwigApp);
@@ -26,7 +30,47 @@ impl Shell {
             caps,
             open_path: String::new(),
             side_open: true,
+            // A state directory that does not exist (nothing runs, nothing
+            // is read from the real one), zsh as the login shell.
+            shells: ShellProxy::with(
+                std::env::temp_dir().join(format!("earwig-tour-{}-no-state", std::process::id())),
+                ProxyOptions::default(),
+                Some("/bin/zsh".into()),
+                "earwig".into(),
+            ),
         })
+    }
+
+    /// Use these directories for "HTTPS proxy for my shells" (the state
+    /// file and the CA, both temporary in tests) and this login shell.
+    /// The proxy does not load the system's root certificates.
+    pub fn with_shell_proxy(
+        mut self,
+        state_dir: PathBuf,
+        ca_dir: PathBuf,
+        login_shell: Option<String>,
+    ) -> Self {
+        self.0.shells = ShellProxy::with(
+            state_dir,
+            ProxyOptions {
+                ca_dir: Some(ca_dir),
+                system_roots: false,
+                ..ProxyOptions::default()
+            },
+            login_shell,
+            "earwig".into(),
+        );
+        self
+    }
+
+    /// What "HTTPS proxy for my shells" shows.
+    pub fn shell_proxy(&self) -> &ShellProxyState {
+        self.0.shells.state()
+    }
+
+    /// Stop the shared proxy this window runs, as quitting does.
+    pub fn stop_shell_proxy(&mut self) {
+        self.0.shells.stop(&self.0.sessions);
     }
 
     pub fn sessions(&self) -> &[SessionView] {

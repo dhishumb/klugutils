@@ -55,6 +55,8 @@ pub(crate) struct Inner {
     pub(crate) proxy: Option<ProxyStatus>,
     /// Set when the session was reopened from an export.
     pub(crate) recorded: Option<super::Recorded>,
+    /// The state file a shared proxy session wrote.
+    pub(crate) shared: Option<crate::proxy::shared::SharedProxyState>,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
 }
@@ -80,6 +82,9 @@ pub(crate) struct Hub {
     /// Profiling threads, joined (with a timeout) before `exited`.
     workers: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) profile: Mutex<ProfileCtl>,
+    /// Run once, synchronously, by `stop` (e.g. remove the shared proxy's
+    /// state file before `stop` returns).
+    stop_hooks: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Hub {
@@ -105,6 +110,7 @@ impl Hub {
                 alloc_sites: None,
                 proxy: None,
                 recorded: None,
+                shared: None,
                 subscribers: Vec::new(),
             }),
             stop: AtomicBool::new(false),
@@ -115,6 +121,19 @@ impl Hub {
             launched: Mutex::new(None),
             workers: Mutex::new(Vec::new()),
             profile: Mutex::new(ProfileCtl::default()),
+            stop_hooks: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Run `f` when the session stops (now, if it already has).
+    #[cfg_attr(not(feature = "proxy"), allow(dead_code))]
+    pub(crate) fn on_stop(&self, f: Box<dyn FnOnce() + Send>) {
+        let mut hooks = self.stop_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.stopping() {
+            drop(hooks);
+            f();
+        } else {
+            hooks.push(f);
         }
     }
 
@@ -223,7 +242,16 @@ impl Hub {
     }
 
     pub(crate) fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
+        // Under the hooks' lock, so a hook added concurrently either runs
+        // here or sees `stopping` and runs itself.
+        let hooks: Vec<_> = {
+            let mut h = self.stop_hooks.lock().unwrap_or_else(|e| e.into_inner());
+            self.stop.store(true, Ordering::Release);
+            h.drain(..).collect()
+        };
+        for f in hooks {
+            f();
+        }
         // Kill a launched process now, not at the wait thread's next poll:
         // a caller that exits right after `stop` must not leave it running.
         if let Some(pid) = *self.launched.lock().unwrap_or_else(|e| e.into_inner()) {

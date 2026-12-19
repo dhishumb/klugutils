@@ -51,6 +51,13 @@ pub fn pid_sockets(_pids: &[u32]) -> Result<Sockets, String> {
     Err(UNSUPPORTED.into())
 }
 
+pub fn tcp_socket_owner(
+    _local: std::net::SocketAddr,
+    _remote: std::net::SocketAddr,
+) -> Option<u32> {
+    None
+}
+
 pub fn local_addrs() -> Vec<std::net::IpAddr> {
     Vec::new()
 }

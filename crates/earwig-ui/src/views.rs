@@ -350,7 +350,9 @@ pub fn flows_table() -> TableView<Flow> {
     TableView::new(
         20_000,
         TableStyle {
-            widths: vec![95.0, 100.0, 230.0, 260.0, 90.0, 150.0, 75.0, 75.0, 70.0],
+            widths: vec![
+                95.0, 100.0, 230.0, 260.0, 90.0, 150.0, 75.0, 75.0, 70.0, 130.0,
+            ],
             color: flow_tone,
             details: flow_details,
             details_height: 260.0,
@@ -479,6 +481,9 @@ pub struct ListenerPicker {
     command: String,
     decrypt_https: bool,
     updated: Option<Instant>,
+    /// Extra height kept free under the run box (for what the app draws
+    /// there).
+    reserve_below: f32,
 }
 
 impl ListenerPicker {
@@ -508,7 +513,14 @@ impl ListenerPicker {
             command: String::new(),
             decrypt_https: false,
             updated: None,
+            reserve_below: 0.0,
         }
+    }
+
+    /// Keep `h` more points free under the run box, for what the app
+    /// draws below the picker (the listener list shrinks to make room).
+    pub fn set_reserve_below(&mut self, h: f32) {
+        self.reserve_below = h.max(0.0);
     }
 
     pub fn listeners(&self) -> &[Listener] {
@@ -593,7 +605,7 @@ impl ListenerPicker {
             .iter()
             .filter(|k| !rows.iter().any(|l| (l.pid, l.port) == **k))
             .count();
-        let bottom = 150.0;
+        let bottom = 150.0 + self.reserve_below;
         egui::ScrollArea::vertical()
             .id_salt("listeners")
             .max_height((ui.available_height() - bottom).max(100.0))
@@ -750,20 +762,33 @@ impl SessionView {
         let info = session.info();
         let recorded = session.recorded();
         let mut polled = flows_table();
-        // Polled sockets have no request or status.
-        polled.set_hidden_columns(&[FlowColumn::Request, FlowColumn::Status]);
+        // Polled sockets have no request or status; their process is the
+        // session's.
+        polled.set_hidden_columns(&[FlowColumn::Request, FlowColumn::Status, FlowColumn::Process]);
+        // A proxy-only session (pid 0) sees many programs: name each
+        // flow's. Other sessions watch one process.
+        let proxy_only = info.process.pid == 0;
+        let mut traffic = flows_table();
+        if !proxy_only {
+            traffic.set_hidden_columns(&[FlowColumn::Process]);
+        }
         let mut v = SessionView {
-            title: format!("{} ({})", info.process.name, info.process.pid),
+            title: if proxy_only {
+                info.process.name.clone()
+            } else {
+                format!("{} ({})", info.process.name, info.process.pid)
+            },
             session,
             events,
-            tab: if info.capabilities.mode == Mode::Full {
+            // A proxy-only session has nothing but traffic.
+            tab: if info.capabilities.mode == Mode::Full || proxy_only {
                 Tab::Traffic
             } else {
                 Tab::Connections
             },
             mode: info.capabilities.mode,
             connections: connections_table(),
-            traffic: flows_table(),
+            traffic,
             polled,
             logs: logs_table(),
             notices: Vec::new(),
@@ -837,6 +862,7 @@ impl SessionView {
                 x.as_deref().map(|x| format!(" · {x}")).unwrap_or_default()
             )),
             (None, Some(x)) => Some(x.clone()),
+            (None, None) if self.ended && self.session.pid() == 0 => Some("proxy stopped".into()),
             (None, None) if self.ended => Some("process exited".into()),
             (None, None) => None,
         }
@@ -878,7 +904,7 @@ impl SessionView {
                         Some(r) => r.exit.is_some(),
                         None => true,
                     };
-                    if real {
+                    if real && self.session.pid() != 0 {
                         self.exited = Some(match (x.code, x.signal) {
                             (Some(c), _) => format!("exited with code {c}"),
                             (None, Some(s)) => format!("killed by signal {s}"),
@@ -1109,6 +1135,7 @@ impl ListenerPicker {
             command: String::new(),
             decrypt_https: false,
             updated: Some(Instant::now()),
+            reserve_below: 0.0,
         }
     }
 }

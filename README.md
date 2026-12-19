@@ -191,6 +191,54 @@ covers subdomains) tunnels it untouched. A process that is already running
 cannot be redirected, so attaching never decrypts (earwig says so).
 `earwig proxy` runs the proxy alone and prints the variables to set.
 
+### HTTPS proxy for your shells (zsh, bash)
+
+A shell can follow a running earwig proxy, so commands you type there are
+decrypted without `earwig run`. Set it up once by adding this line to
+`~/.zshrc` (earwig never edits your dotfiles):
+
+```sh
+eval "$(earwig shell-init zsh)"
+```
+
+(`earwig shell-init bash` for `~/.bashrc`; fish is not supported. If
+`earwig` is not on your `PATH`, `earwig shell-init zsh` prints the line
+with its full path.) Then:
+
+- start the shared proxy: tick **HTTPS proxy for my shells** in the
+  window's side panel (it opens a tab with the traffic, and a Process
+  column naming each client, e.g. `curl (4242)`), or run `earwig proxy`;
+- in a shell, `earwig-proxy on`. Commands started from that shell while
+  the proxy runs get the proxy and CA variables listed above; when the
+  proxy stops (untick, quit earwig, Ctrl-C `earwig proxy`, or a crash) the
+  shell puts its own values back at the next prompt, exactly (a variable
+  that was unset is unset again, an empty one is empty, exported or not as
+  before). `earwig-proxy off` stops following, `earwig-proxy status` shows
+  the state. `EARWIG_PROXY_ACTIVE=1` is exported while the variables are
+  set (for your prompt; earwig does not change `PROMPT`). Shells started
+  from a following shell follow too.
+
+Limits: only commands started from an opted-in shell after the proxy is
+up. Programs already running, and apps opened from the Finder or Dock, are
+not affected (nothing system-wide changes).
+
+`earwig shell-init zsh --default-on` makes every new shell follow without
+`earwig-proxy on`. Avoid it unless you mean it: every command in every
+shell is then decrypted whenever the shared proxy runs.
+
+Only one shared proxy runs at a time, per user. Its state is a small file,
+`~/Library/Application Support/earwig/shared-proxy.state` (mode 0600 in a
+0700 directory; `$EARWIG_STATE_DIR` moves it), written atomically and
+removed when the proxy stops; one left by a crash is ignored (its pid is
+gone or its port is closed) and replaced by the next start. Shells read it
+with builtins at each prompt (and before each command in zsh) and never
+`eval` or source it: the address must be a loopback `IP:port`, the CA
+paths absolute existing files of plain characters, the owner pid alive,
+else nothing is exported. `earwig proxy --status [--json]` shows it;
+`earwig proxy --stop` stops one started by `earwig proxy` (it checks the
+pid is an `earwig proxy` command first) and refuses to touch one run by
+the window.
+
 **Security.** The proxy is a deliberate man-in-the-middle of your own
 program, so:
 
@@ -285,11 +333,15 @@ Three crates:
   protocol parsers (`net::{packet, reasm, http, h2, hpack, grpc, protobuf,
   dns, tls}`), redaction (`redact`), the proxy's options and helpers
   (`proxy::{ProxyOptions, env_vars, ca_dir, trust_instructions,
-  remove_ca}`), the install plan (`install`) and the AWS ranges
+  remove_ca}`), the shared proxy's state (`proxy::shared`:
+  `shared_status`, `is_running`, `SharedProxyState`; started with
+  `Session::shared_proxy`), the shell code (`proxy::shell::shell_init`),
+  the install plan (`install`) and the AWS ranges
   (`aws_ranges`) are public and do not need the features.
 - `earwig-ui`: egui 0.36 widgets drawing core types (`TableView`,
   `ListenerPicker`, `SessionView`, `ProfileView`, `FlameGraph`,
-  `flows_table`, `functions_table`, `capture_banner`).
+  `flows_table`, `functions_table`, `capture_banner`,
+  `shell_proxy_panel`).
 - `earwig`: this app (eframe window + CLI); features `pcap` and `proxy` on
   by default.
 

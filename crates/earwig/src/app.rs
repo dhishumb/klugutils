@@ -18,6 +18,8 @@ struct EarwigApp {
     open_path: String,
     /// The side panel (listeners, run box) is shown.
     side_open: bool,
+    /// "HTTPS proxy for my shells".
+    shells: shells::ShellProxy,
 }
 
 impl EarwigApp {
@@ -30,6 +32,7 @@ impl EarwigApp {
             caps: capabilities(),
             open_path: open.clone().unwrap_or_default(),
             side_open: true,
+            shells: shells::ShellProxy::new(),
         };
         if let Some(p) = open {
             app.open_export(&p);
@@ -176,9 +179,12 @@ impl eframe::App for EarwigApp {
                         });
                     });
                     self.open_panel(ui);
+                    self.picker.set_reserve_below(self.shells.height + 12.0);
                     if let Some(a) = self.picker.show(ui) {
                         self.handle(a);
                     }
+                    ui.separator();
+                    self.shells.show(ui, &mut self.sessions, &mut self.active);
                 });
         }
         egui::CentralPanel::default().show(root, |ui| {
@@ -229,6 +235,12 @@ impl eframe::App for EarwigApp {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Remove the shared proxy's state file now, so shells let go at
+        // their next prompt (dropping the sessions would too).
+        self.shells.stop(&self.sessions);
+    }
 }
 
 /// Open the window, optionally with an exported session already open.
@@ -255,5 +267,6 @@ pub fn run(open: Option<String>) -> i32 {
     }
 }
 
+mod shells;
 #[doc(hidden)]
 pub mod tour;

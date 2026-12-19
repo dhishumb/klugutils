@@ -966,3 +966,216 @@ fn a_large_download_is_relayed_whole_with_a_bounded_preview() {
     assert!(r.body_preview.as_ref().is_none_or(|p| p.len() <= 64 * 1024));
     assert!(f.bytes_in as usize >= BIG);
 }
+
+fn shared_opts(dir: &TempDir, state: &TempDir, pki: &TestPki) -> crate::SharedProxyOptions {
+    crate::SharedProxyOptions {
+        proxy: proxy_opts(dir, pki),
+        state_dir: Some(state.0.clone()),
+        owner: "test".into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_shared_proxy_publishes_its_state_once_and_removes_it_when_stopped() {
+    use super::shared::{SharedProxyStatus, shared_status, state_path};
+    let dir = TempDir::new("shared-ca");
+    let state = TempDir::new("shared-state");
+    let pki = test_pki();
+    let s = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
+    let addr = s.proxy_addr().unwrap();
+    let st = shared_status(&state.0);
+    let running = st.running().expect("running").clone();
+    assert_eq!(running.address, addr);
+    assert_eq!(running.pid, std::process::id());
+    assert_eq!(running.owner, "test");
+    assert_eq!(running.ca_bundle, dir.0.join(CA_BUNDLE_FILE));
+    assert_eq!(s.shared_proxy_state(), Some(running.clone()));
+    let meta = std::fs::metadata(state_path(&state.0)).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(
+        std::fs::metadata(&state.0).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    // Only one at a time, also within one process.
+    match crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)) {
+        Err(crate::Error::SharedProxyRunning(Some(other))) => assert_eq!(*other, running),
+        other => panic!("second start: {:?}", other.map(|s| s.id().to_string())),
+    }
+    let rx = s.subscribe();
+    // The state file is gone when `stop` returns.
+    s.stop();
+    assert_eq!(shared_status(&state.0), SharedProxyStatus::NotRunning);
+    let mut exited = false;
+    while let Ok(e) = rx.recv_timeout(Duration::from_secs(5)) {
+        if matches!(e.event, crate::Event::Exited(_)) {
+            exited = true;
+            break;
+        }
+    }
+    assert!(exited, "a stopped proxy session ends with `exited`");
+    assert!(TcpStream::connect(addr).is_err());
+    // And the next one can start.
+    let s2 = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
+    assert!(shared_status(&state.0).running().is_some());
+    drop(s2);
+    assert_eq!(shared_status(&state.0), SharedProxyStatus::NotRunning);
+}
+
+#[test]
+fn a_crashed_owner_leaves_a_stale_file_that_the_next_owner_replaces() {
+    use super::shared::{SharedProxyState, SharedProxyStatus, shared_status, write_state_file};
+    let dir = TempDir::new("crash-ca");
+    let state = TempDir::new("crash-state");
+    let pki = test_pki();
+    // An owner that died without cleaning up: its pid is gone.
+    let mut c = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+    let dead = c.id();
+    c.wait().unwrap();
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(dir.0.join(CA_CERT_FILE), "x").unwrap();
+    std::fs::write(dir.0.join(CA_BUNDLE_FILE), "x").unwrap();
+    let old = SharedProxyState::new(
+        "127.0.0.1:9".parse().unwrap(),
+        dead,
+        dir.0.join(CA_CERT_FILE),
+        dir.0.join(CA_BUNDLE_FILE),
+        "crashed",
+    );
+    write_state_file(&state.0, &old).unwrap();
+    assert!(matches!(
+        shared_status(&state.0),
+        SharedProxyStatus::Stale { .. }
+    ));
+    let s = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
+    let now = shared_status(&state.0);
+    assert_eq!(now.running().map(|r| r.pid), Some(std::process::id()));
+    drop(s);
+}
+
+#[test]
+fn flows_through_a_standalone_proxy_name_their_client_process() {
+    use crate::table::{FlowColumn, Query};
+    let dir = TempDir::new("attr");
+    let pki = test_pki();
+    let server = tls_server(&pki);
+    let s = crate::Session::proxy(proxy_opts(&dir, &pki), false).unwrap();
+    let addr = s.proxy_addr().unwrap();
+    let mut c = connect_tls(addr, server.addr.port(), &[earwig_ca(&dir)], &[b"http/1.1"]).unwrap();
+    write!(c, "GET /who HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+    let mut body = Vec::new();
+    let _ = c.read_to_end(&mut body);
+    assert!(wait_for(|| s
+        .flows(&Query::<FlowColumn>::default())
+        .iter()
+        .any(|f| f.response.is_some())));
+    let flows = s.flows(&Query::<FlowColumn>::default());
+    let f = flows.iter().find(|f| f.response.is_some()).unwrap();
+    // This test process is the client.
+    assert_eq!(f.pid, Some(std::process::id()));
+    let me = crate::platform::process_info(std::process::id())
+        .unwrap()
+        .name;
+    assert_eq!(f.process.as_deref(), Some(me.as_str()));
+    assert!(crate::Tabular::cell(f, FlowColumn::Process, 0).contains(&me));
+}
+
+/// End to end: a zsh with the integration on runs curl through the
+/// shared proxy; the flow is decrypted and labelled `curl`; after the
+/// proxy stops, the same zsh's next prompt has a clean environment.
+#[test]
+fn a_zsh_that_opted_in_sends_curl_through_the_shared_proxy_and_lets_go() {
+    use super::shell::{Shell, ShellInitOptions, shell_init};
+    use crate::table::{FlowColumn, Query};
+    if !std::path::Path::new("/bin/zsh").exists() || !std::path::Path::new("/usr/bin/curl").exists()
+    {
+        return;
+    }
+    let dir = TempDir::new("e2e-ca");
+    let state = TempDir::new("e2e-state");
+    let home = TempDir::new("e2e-home");
+    std::fs::create_dir_all(&home.0).unwrap();
+    let pki = test_pki();
+    let server = tls_server(&pki);
+    let s = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
+    let init = shell_init(
+        Shell::Zsh,
+        &ShellInitOptions {
+            state_dir: Some(state.0.clone()),
+            ..Default::default()
+        },
+    );
+    let script = r#"
+eval "$EARWIG_TEST_INIT" || exit 9
+earwig-proxy on
+# The test server is on localhost, which NO_PROXY exempts: clear it for
+# curl alone (the shell's own NO_PROXY stays earwig's).
+NO_PROXY= no_proxy= /usr/bin/curl -sS "https://localhost:$PORT/e2e" -o "$H/body"
+echo "curl_exit=$?"
+: > "$H/curl-done"
+i=0
+while [[ ! -e "$H/stopped" ]] && (( i++ < 400 )); do sleep 0.05; done
+_earwig_precmd
+for n in HTTPS_PROXY SSL_CERT_FILE NODE_EXTRA_CA_CERTS EARWIG_PROXY_ACTIVE; do
+  if (( ${+parameters[$n]} )); then print -r -- "after $n=${(P)n}"; else print -r -- "after $n unset"; fi
+done
+"#;
+    let child = std::process::Command::new("/bin/zsh")
+        .args(["-f", "-c", script])
+        .env_clear()
+        .env("HOME", &home.0)
+        .env("ZDOTDIR", &home.0)
+        .env("PATH", "/usr/bin:/bin")
+        .env("H", &home.0)
+        .env("PORT", server.addr.port().to_string())
+        .env("EARWIG_TEST_INIT", &init)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(
+        wait_for(|| home.0.join("curl-done").exists()),
+        "curl did not finish"
+    );
+    assert!(wait_for(|| s
+        .flows(&Query::<FlowColumn>::default())
+        .iter()
+        .any(|f| f.decrypted && f.response.is_some())));
+    let flows = s.flows(&Query::<FlowColumn>::default());
+    let f = flows
+        .iter()
+        .find(|f| f.decrypted && f.response.is_some())
+        .unwrap();
+    assert_eq!(f.http.as_ref().unwrap().path.as_deref(), Some("/e2e"));
+    assert_eq!(f.process.as_deref(), Some("curl"), "{f:?}");
+    assert!(f.pid.is_some());
+    let body = std::fs::read_to_string(home.0.join("body")).unwrap_or_default();
+    assert!(body == "hello" || body == "h2 hello", "{body:?}");
+
+    s.stop();
+    assert!(!state.0.join(super::shared::STATE_FILE).exists());
+    std::fs::write(home.0.join("stopped"), "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("earwig-proxy: on. Commands started"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("curl_exit=0"), "{stdout}");
+    for n in [
+        "HTTPS_PROXY",
+        "SSL_CERT_FILE",
+        "NODE_EXTRA_CA_CERTS",
+        "EARWIG_PROXY_ACTIVE",
+    ] {
+        assert!(
+            stdout.contains(&format!("after {n} unset")),
+            "{n}: {stdout}"
+        );
+    }
+}

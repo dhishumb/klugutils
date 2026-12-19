@@ -196,6 +196,34 @@ fn run(cmd: &mut Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The process that owns the TCP socket from `local` to `remote`, e.g.
+/// the program on the other end of a loopback connection a local server
+/// accepted (server side: `local` is the peer address, `remote` the
+/// server's). Walks every visible process's sockets (libproc via
+/// netstat2), so call it once per connection, not per packet. `None`
+/// when no visible process has it (gone already, or another user's).
+pub fn tcp_socket_owner(local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+    let infos = get_sockets_info(
+        AddressFamilyFlags::IPV4 | AddressFamilyFlags::IPV6,
+        ProtocolFlags::TCP,
+    )
+    .ok()?;
+    infos.into_iter().find_map(|si| {
+        let ProtocolSocketInfo::Tcp(tcp) = &si.protocol_socket_info else {
+            return None;
+        };
+        let matches = tcp.local_port == local.port()
+            && tcp.remote_port == remote.port()
+            && unmap(tcp.local_addr) == unmap(local.ip())
+            && unmap(tcp.remote_addr) == unmap(remote.ip());
+        if matches {
+            si.associated_pids.first().copied()
+        } else {
+            None
+        }
+    })
+}
+
 /// Listening TCP sockets via `lsof` (fallback).
 pub fn lsof_listen_sockets() -> Result<Vec<ListenSocket>, String> {
     let out = run(Command::new(LSOF).args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcnPTt"]))?;
@@ -745,6 +773,31 @@ mod tests {
     fn vnode_struct_matches_kernel_size() {
         // sizeof(struct vnode_fdinfowithpath) on Darwin
         assert_eq!(std::mem::size_of::<VnodeFdInfoWithPath>(), 1200);
+    }
+
+    #[test]
+    fn the_client_of_a_loopback_connection_is_found_from_the_server_side() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = l.local_addr().unwrap();
+        let child = Command::new("/usr/bin/nc")
+            .args(["127.0.0.1", &server.port().to_string()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+        let Ok(mut child) = child else {
+            return; // no nc: nothing to check against
+        };
+        let (_sock, peer) = l.accept().unwrap();
+        let t = std::time::Instant::now();
+        let owner = tcp_socket_owner(peer, server);
+        let took = t.elapsed();
+        let _ = child.kill();
+        let _ = child.wait();
+        println!("tcp_socket_owner took {took:?}");
+        assert_eq!(owner, Some(child.id()));
+        // Not the server's own end.
+        assert_ne!(owner, Some(std::process::id()));
     }
 
     #[test]

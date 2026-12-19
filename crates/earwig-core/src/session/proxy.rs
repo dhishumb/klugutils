@@ -22,10 +22,17 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    pub(crate) fn start(opts: &ProxyOptions, reveal: bool, ids: Arc<AtomicU64>) -> Result<Running> {
+    /// `attribute`: name each client's process on its flows (for proxies
+    /// without a launched program, whose clients are arbitrary).
+    pub(crate) fn start(
+        opts: &ProxyOptions,
+        reveal: bool,
+        ids: Arc<AtomicU64>,
+        attribute: bool,
+    ) -> Result<Running> {
         let mut o = opts.clone();
         o.reveal_secrets |= reveal;
-        let (proxy, rx) = Proxy::start(o, ids).map_err(Error::Proxy)?;
+        let (proxy, rx) = Proxy::start_with(o, ids, attribute).map_err(Error::Proxy)?;
         Ok(Running { proxy, rx })
     }
 

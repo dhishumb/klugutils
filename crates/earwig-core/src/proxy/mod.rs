@@ -36,6 +36,10 @@ mod ca;
 mod relay;
 #[cfg(feature = "proxy")]
 mod server;
+pub mod shared;
+pub mod shell;
+#[cfg(test)]
+mod shell_tests;
 #[cfg(all(test, feature = "proxy"))]
 mod tests;
 
@@ -118,16 +122,22 @@ pub fn ca_dir() -> PathBuf {
     if let Some(d) = std::env::var_os(CA_DIR_ENV).filter(|d| !d.is_empty()) {
         return PathBuf::from(d);
     }
+    data_dir().join("ca")
+}
+
+/// earwig's data directory: `~/Library/Application Support/earwig` on
+/// macOS (`$XDG_DATA_HOME/earwig` or `~/.local/share/earwig` elsewhere).
+pub(crate) fn data_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
     if cfg!(target_os = "macos") {
-        return home.join("Library/Application Support/earwig/ca");
+        return home.join("Library/Application Support/earwig");
     }
     std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".local/share"))
-        .join("earwig/ca")
+        .join("earwig")
 }
 
 /// The CA certificate's path in `dir` (whether or not it exists yet).
@@ -164,6 +174,50 @@ pub fn proxy_url(addr: SocketAddr) -> String {
     format!("http://{addr}")
 }
 
+/// What one proxy variable is set to (see [`ENV_SPEC`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EnvValue {
+    /// The proxy's URL, `http://127.0.0.1:PORT`.
+    ProxyUrl,
+    /// Hosts that stay direct: [`NO_PROXY_VALUE`].
+    NoProxy,
+    /// The bundle: system roots plus earwig's CA.
+    CaBundle,
+    /// earwig's CA certificate alone.
+    CaCert,
+    /// A fixed value.
+    Fixed(&'static str),
+}
+
+/// Hosts the proxy variables keep direct.
+pub const NO_PROXY_VALUE: &str = "localhost,127.0.0.1,::1";
+
+/// Every variable [`env_vars`] sets, in order, with what it is set to.
+/// The single source for `earwig run --proxy`, `earwig proxy` and the
+/// shell integration ([`shell::shell_init`]).
+pub const ENV_SPEC: &[(&str, EnvValue)] = &[
+    ("HTTPS_PROXY", EnvValue::ProxyUrl),
+    ("https_proxy", EnvValue::ProxyUrl),
+    ("HTTP_PROXY", EnvValue::ProxyUrl),
+    ("http_proxy", EnvValue::ProxyUrl),
+    ("ALL_PROXY", EnvValue::ProxyUrl),
+    ("all_proxy", EnvValue::ProxyUrl),
+    ("NO_PROXY", EnvValue::NoProxy),
+    ("no_proxy", EnvValue::NoProxy),
+    ("SSL_CERT_FILE", EnvValue::CaBundle),
+    ("CURL_CA_BUNDLE", EnvValue::CaBundle),
+    ("REQUESTS_CA_BUNDLE", EnvValue::CaBundle),
+    ("AWS_CA_BUNDLE", EnvValue::CaBundle),
+    ("GIT_SSL_CAINFO", EnvValue::CaBundle),
+    ("PIP_CERT", EnvValue::CaBundle),
+    ("CARGO_HTTP_CAINFO", EnvValue::CaBundle),
+    ("GRPC_DEFAULT_SSL_ROOTS_FILE_PATH", EnvValue::CaBundle),
+    ("DENO_CERT", EnvValue::CaBundle),
+    ("NODE_EXTRA_CA_CERTS", EnvValue::CaCert),
+    ("NODE_USE_ENV_PROXY", EnvValue::Fixed("1")),
+];
+
 /// Per-process settings that send an app's HTTP(S) through the proxy and
 /// make it trust earwig's CA, without any system change.
 ///
@@ -172,34 +226,24 @@ pub fn proxy_url(addr: SocketAddr) -> String {
 /// AWS SDKs and CLI, git, pip, cargo, gRPC); `ca_cert` is the CA alone
 /// (for Node's `NODE_EXTRA_CA_CERTS`, which adds to its roots).
 /// `NODE_USE_ENV_PROXY=1` makes Node 24+ honour the proxy variables.
+/// The list is [`ENV_SPEC`].
 pub fn env_vars(addr: SocketAddr, ca_cert: &Path, bundle: &Path) -> Vec<(String, String)> {
     let url = proxy_url(addr);
     let bundle = bundle.to_string_lossy().into_owned();
     let ca = ca_cert.to_string_lossy().into_owned();
-    let mut v: Vec<(String, String)> = Vec::new();
-    for name in ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"] {
-        v.push((name.into(), url.clone()));
-        v.push((name.to_ascii_lowercase(), url.clone()));
-    }
-    let no_proxy = "localhost,127.0.0.1,::1".to_string();
-    v.push(("NO_PROXY".into(), no_proxy.clone()));
-    v.push(("no_proxy".into(), no_proxy));
-    for name in [
-        "SSL_CERT_FILE",
-        "CURL_CA_BUNDLE",
-        "REQUESTS_CA_BUNDLE",
-        "AWS_CA_BUNDLE",
-        "GIT_SSL_CAINFO",
-        "PIP_CERT",
-        "CARGO_HTTP_CAINFO",
-        "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH",
-        "DENO_CERT",
-    ] {
-        v.push((name.into(), bundle.clone()));
-    }
-    v.push(("NODE_EXTRA_CA_CERTS".into(), ca));
-    v.push(("NODE_USE_ENV_PROXY".into(), "1".into()));
-    v
+    ENV_SPEC
+        .iter()
+        .map(|(name, v)| {
+            let value = match v {
+                EnvValue::ProxyUrl => url.clone(),
+                EnvValue::NoProxy => NO_PROXY_VALUE.to_string(),
+                EnvValue::CaBundle => bundle.clone(),
+                EnvValue::CaCert => ca.clone(),
+                EnvValue::Fixed(f) => (*f).to_string(),
+            };
+            ((*name).to_string(), value)
+        })
+        .collect()
 }
 
 /// What to run, yourself, to trust earwig's CA for the whole user

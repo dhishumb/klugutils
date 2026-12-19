@@ -17,6 +17,8 @@ mod proxy;
 
 use std::ffi::OsStr;
 use std::net::SocketAddr;
+#[cfg(feature = "proxy")]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver};
@@ -40,6 +42,7 @@ use crate::model::{
 use crate::platform;
 use crate::profile::{HeapGrowth, ProfileRequest, heap_growth};
 use crate::proxy::ProxyOptions;
+pub use crate::proxy::shared::SharedProxyOptions;
 use crate::table::{ConnColumn, FlowColumn, FuncColumn, LogColumn, Query, TableData};
 use conns::Tracker;
 use hub::Hub;
@@ -233,7 +236,8 @@ impl Session {
         if let Some(p) = &opts.proxy {
             #[cfg(feature = "proxy")]
             {
-                let run = proxy::Running::start(p, opts.reveal_secrets, Arc::clone(&net.ids))?;
+                let run =
+                    proxy::Running::start(p, opts.reveal_secrets, Arc::clone(&net.ids), false)?;
                 // Only this program's environment changes: nothing
                 // system-wide, and nothing for other processes.
                 cmd.envs(run.env_vars());
@@ -547,16 +551,23 @@ impl Session {
     /// Run only the HTTPS proxy, for programs started elsewhere with its
     /// variables ([`crate::proxy::env_vars`], or `earwig proxy`). The
     /// session watches no process (pid 0): its flows are everything sent
-    /// through the proxy, and it runs until stopped.
+    /// through the proxy, each labelled with the client process
+    /// ([`Flow::pid`], [`Flow::process`]) when a socket lookup finds it.
+    /// It runs until stopped; then it emits `exited` (no code or signal).
     #[cfg(feature = "proxy")]
     pub fn proxy(opts: ProxyOptions, reveal_secrets: bool) -> Result<Session> {
+        Session::proxy_only(&opts, reveal_secrets, "earwig proxy")
+    }
+
+    #[cfg(feature = "proxy")]
+    fn proxy_only(opts: &ProxyOptions, reveal_secrets: bool, name: &str) -> Result<Session> {
         let ids = Arc::new(AtomicU64::new(1));
-        let run = proxy::Running::start(&opts, reveal_secrets, ids)?;
+        let run = proxy::Running::start(opts, reveal_secrets, ids, true)?;
         let info = session_info(
             ProcessInfo {
                 pid: 0,
-                name: "earwig proxy".into(),
-                command: format!("earwig proxy on {}", run.addr()),
+                name: name.into(),
+                command: format!("{name} on {}", run.addr()),
                 path: None,
             },
             false,
@@ -576,8 +587,73 @@ impl Session {
                 thread::sleep(Duration::from_millis(100));
             }
             finish();
+            hub.emit(Event::Exited(ExitInfo {
+                code: None,
+                signal: None,
+            }));
         });
         Ok(s)
+    }
+
+    /// Run the **shared** HTTPS proxy: [`Session::proxy`], plus the state
+    /// file that shells set up with `earwig shell-init` follow (see
+    /// [`crate::proxy::shared`]). Only one runs per state directory: when
+    /// another process (or another session here) runs it, this fails with
+    /// [`Error::SharedProxyRunning`]. Stopping or dropping the session
+    /// removes the state file before `stop` returns, so shells let go at
+    /// their next prompt; if this process dies instead, readers see the
+    /// file as stale.
+    #[cfg(feature = "proxy")]
+    pub fn shared_proxy(opts: SharedProxyOptions) -> Result<Session> {
+        use crate::proxy::shared::{
+            OwnerLock, SharedProxyState, path_is_safe, remove_state_if, shared_status, state_dir,
+            write_state_file,
+        };
+        let dir = opts.state_dir.clone().unwrap_or_else(state_dir);
+        let lock = OwnerLock::try_acquire(&dir)
+            .map_err(|e| Error::Proxy(format!("cannot use {}: {e}", dir.display())))?;
+        let Some(lock) = lock else {
+            return Err(Error::SharedProxyRunning(
+                shared_status(&dir).running().cloned().map(Box::new),
+            ));
+        };
+        let name = if opts.owner.is_empty() {
+            "HTTPS proxy for shells".to_string()
+        } else {
+            format!("HTTPS proxy for shells ({})", opts.owner)
+        };
+        let s = Session::proxy_only(&opts.proxy, opts.reveal_secrets, &name)?;
+        let (Some(addr), Some(st)) = (s.proxy_addr(), s.proxy_status()) else {
+            return Err(Error::Proxy("the proxy did not start".into()));
+        };
+        let ca_cert = PathBuf::from(st.ca_cert.unwrap_or_default());
+        let ca_bundle = PathBuf::from(st.ca_bundle.unwrap_or_default());
+        if !path_is_safe(&ca_cert) || !path_is_safe(&ca_bundle) {
+            return Err(Error::Proxy(format!(
+                "the CA directory {} has characters the shell integration refuses; \
+                 choose another with EARWIG_CA_DIR (letters, digits, space and ._/+@,:%=- only)",
+                ca_cert.parent().unwrap_or(&ca_cert).display()
+            )));
+        }
+        let state = SharedProxyState::new(addr, std::process::id(), ca_cert, ca_bundle, opts.owner);
+        write_state_file(&dir, &state).map_err(|e| {
+            Error::Proxy(format!(
+                "cannot write the state file in {}: {e}",
+                dir.display()
+            ))
+        })?;
+        s.hub.lock().shared = Some(state.clone());
+        s.hub.on_stop(Box::new(move || {
+            remove_state_if(&dir, &state);
+            drop(lock);
+        }));
+        Ok(s)
+    }
+
+    /// For a session from `Session::shared_proxy`: the state file it
+    /// wrote (removed when the session stops).
+    pub fn shared_proxy_state(&self) -> Option<crate::proxy::shared::SharedProxyState> {
+        self.hub.lock().shared.clone()
     }
 
     /// True until the process exits or the session is stopped.

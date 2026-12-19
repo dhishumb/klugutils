@@ -11,7 +11,10 @@
 //!
 //! Writes `target/ui-tour/*.png` (and `assertions.txt`). Nothing is
 //! compared against stored images. The data is fixed (see `support`), no
-//! process is attached or started and nothing touches the network.
+//! process is attached and nothing touches the network. The "HTTPS proxy
+//! for my shells" scenes start the shared proxy in this process with a
+//! temporary state directory and CA (removed afterwards), and pose a
+//! `sleep` child as a proxy run by another earwig.
 
 mod support;
 
@@ -19,7 +22,8 @@ use std::path::{Path, PathBuf};
 
 use earwig::app::tour::Shell;
 use earwig_core::{Session, SessionExport};
-use earwig_ui::{ListenerPicker, ProfileTab, SessionView, Tab};
+use earwig_ui::shell_proxy::TOGGLE_LABEL;
+use earwig_ui::{ListenerPicker, ProfileTab, SessionView, ShellProxyState, Tab};
 use egui::accesskit::Role;
 use egui::{Key, Modifiers, PointerButton, Pos2, Rect, Theme, Vec2};
 use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable};
@@ -77,6 +81,9 @@ const SMALL: &[&str] = &[
     "21c-traffic-decrypted-selected",
     "24-exited-logs",
     "26-empty-traffic",
+    "32-shells-off",
+    "33-shells-running",
+    "34-shells-elsewhere",
 ];
 
 impl Pass {
@@ -247,7 +254,11 @@ fn starting<'a>(h: &'a H, prefix: &'a str) -> Node<'a> {
     all[0]
 }
 
+/// Click the widget labelled `label`, scrolling it into view first (the
+/// listener list is short in a small window).
 fn click(h: &mut H, label: &str) {
+    h.get_by_label(label).scroll_to_me();
+    settle(h);
     h.get_by_label(label).click();
     settle(h);
 }
@@ -550,6 +561,187 @@ fn shell_scenes(p: &mut Pass) {
             && h.state().sessions()[0].tab == Tab::Profile,
     );
     p.shot(&mut h, "05-shell-opened-export");
+}
+
+/// A temporary directory, removed on drop (with any CA made in it).
+struct TourTmp(PathBuf);
+
+impl TourTmp {
+    fn new(name: &str) -> TourTmp {
+        let p = std::env::temp_dir().join(format!("earwig-tour-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        TourTmp(p)
+    }
+}
+
+impl Drop for TourTmp {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// "HTTPS proxy for my shells": off with the setup hint, toggled on (a
+/// real shared proxy in this process, temporary directories), toggled
+/// off, and running in another process.
+fn shell_proxy_scenes(p: &mut Pass) {
+    use earwig_core::proxy::shared::{SharedProxyState, state_path, write_state_file};
+    let tmp = TourTmp::new(&format!("shells-{}", p.tag));
+    let state = tmp.0.join("state");
+    let ca = tmp.0.join("ca");
+    let shell = |login: &str| {
+        Shell::new(
+            ListenerPicker::with_listeners(support::listeners()),
+            support::reduced_caps(),
+            vec![],
+            0,
+        )
+        .with_shell_proxy(state.clone(), ca.clone(), Some(login.to_string()))
+    };
+    let mut h = p.harness(shell("/bin/zsh"));
+    if p.small {
+        p.check(
+            "shells: in a short window the setup starts folded",
+            !has_label(&h, "Once, add this line to ~/.zshrc:"),
+        );
+        click(&mut h, "Shell setup");
+    }
+    p.check(
+        "shells: the toggle is off at start",
+        matches!(h.state().shell_proxy(), ShellProxyState::Off { note: None })
+            && h.get_by_label(TOGGLE_LABEL).accesskit_node().toggled()
+                == Some(egui::accesskit::Toggled::False),
+    );
+    p.check(
+        "shells: the setup line for ~/.zshrc is shown",
+        has_label(&h, "Once, add this line to ~/.zshrc:")
+            && has_label(&h, "eval \"$(earwig shell-init zsh)\""),
+    );
+    p.check(
+        "shells: the login shell is named (zsh)",
+        has_label(&h, "Your login shell: zsh"),
+    );
+    p.reachable(&h, TOGGLE_LABEL);
+    p.reachable(&h, "Copy");
+    p.check(
+        "shells: the run box is still above the panel",
+        h.get_by_label("Run").rect().bottom() <= h.get_by_label(TOGGLE_LABEL).rect().top(),
+    );
+    p.shot(&mut h, "32-shells-off");
+    click(&mut h, "Copy");
+    p.check("shells: Copy says Copied", has_label(&h, "Copied"));
+
+    click(&mut h, TOGGLE_LABEL);
+    let running = matches!(h.state().shell_proxy(), ShellProxyState::Running { .. });
+    p.check(
+        "shells: toggling on starts the shared proxy and writes the state file",
+        running && state_path(&state).exists(),
+    );
+    p.check(
+        "shells: its traffic opens as a tab, shown",
+        h.state().sessions().len() == 1
+            && h.state().active() == 0
+            && h.state().sessions()[0].title() == "HTTPS proxy for shells (earwig window)",
+    );
+    p.check(
+        "shells: the panel says where it runs",
+        has_label_starting(&h, "Running on 127.0.0.1:"),
+    );
+    p.check(
+        "shells: the proxy tab has a Process column for its clients",
+        has_label(&h, "Process"),
+    );
+    p.shot(&mut h, "33-shells-running");
+
+    click(&mut h, TOGGLE_LABEL);
+    p.check(
+        "shells: toggling off stops it and removes the state file at once",
+        matches!(h.state().shell_proxy(), ShellProxyState::Off { .. })
+            && !state_path(&state).exists(),
+    );
+    // The session's `exited` event arrives from its wait thread.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !has_label_containing(&h, "proxy stopped") && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        settle(&mut h);
+    }
+    p.check(
+        "shells: the tab stays, ended ('proxy stopped')",
+        h.state().sessions().len() == 1
+            && !h.state().sessions()[0].session().is_running()
+            && has_label_containing(&h, "proxy stopped"),
+    );
+    p.shot(&mut h, "33b-shells-stopped");
+    // Quitting stops it too.
+    click(&mut h, TOGGLE_LABEL);
+    p.check(
+        "shells: on again",
+        matches!(h.state().shell_proxy(), ShellProxyState::Running { .. }),
+    );
+    h.state_mut().stop_shell_proxy();
+    p.check(
+        "shells: quitting removes the state file",
+        !state_path(&state).exists(),
+    );
+    drop(h);
+
+    // Another earwig runs it: a live process and an accepting port.
+    let mut other = std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    write_state_file(
+        &state,
+        &SharedProxyState::new(
+            addr,
+            other.id(),
+            ca.join("earwig-ca.pem"),
+            ca.join("earwig-ca-bundle.pem"),
+            "earwig proxy",
+        ),
+    )
+    .unwrap();
+    let mut h = p.harness(shell("/bin/zsh"));
+    p.check(
+        "shells: a proxy run elsewhere is shown, not touched",
+        matches!(h.state().shell_proxy(), ShellProxyState::Elsewhere { pid, .. } if *pid == other.id())
+            && has_label_containing(&h, &format!("pid {}", other.id()))
+            && !is_enabled(&h, TOGGLE_LABEL),
+    );
+    click(&mut h, TOGGLE_LABEL);
+    p.check(
+        "shells: the disabled toggle does nothing",
+        h.state().sessions().is_empty() && state_path(&state).exists(),
+    );
+    p.shot(&mut h, "34-shells-elsewhere");
+    drop(h);
+    let _ = other.kill();
+    let _ = other.wait();
+    drop(listener);
+    let _ = std::fs::remove_file(state_path(&state));
+
+    if p.small {
+        return;
+    }
+    // A login shell earwig cannot set up.
+    let mut h = p.harness(shell("/opt/homebrew/bin/fish"));
+    p.check(
+        "shells: an unsupported login shell is named, with zsh's line",
+        has_label(
+            &h,
+            "Your login shell is fish: earwig sets up zsh and bash only.",
+        ),
+    );
+    p.shot(&mut h, "35-shells-fish");
+    let h = p.harness(shell("/bin/bash"));
+    p.check(
+        "shells: bash gets the ~/.bashrc line",
+        has_label(&h, "eval \"$(earwig shell-init bash)\"")
+            && has_label(&h, "Once, add this line to ~/.bashrc:"),
+    );
+    drop(h);
 }
 
 /// Four sessions: full-mode API, reduced-mode node, an exited command and
@@ -1025,6 +1217,7 @@ fn ui_tour() {
     ] {
         let mut p = Pass::new(theme, w, h, small);
         shell_scenes(&mut p);
+        shell_proxy_scenes(&mut p);
         session_scenes(&mut p);
         all_files.append(&mut p.files);
         all_checks.append(&mut p.checks);

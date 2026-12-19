@@ -110,6 +110,12 @@ enum ProxyAction {
 }
 
 #[derive(Clone, Copy, ValueEnum)]
+enum ShellArg {
+    Zsh,
+    Bash,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
 enum RuntimeArg {
     /// Node's inspector when the target is node with it open, else sample.
     Auto,
@@ -274,13 +280,37 @@ enum Cmd {
     },
     /// Open the window with an exported session.
     Open { file: String },
-    /// Run only earwig's HTTPS-decrypting proxy, on 127.0.0.1, for
-    /// programs you start yourself with the variables it prints; then
-    /// stream what goes through it. `earwig proxy ca ...` manages the
-    /// local CA.
+    /// Print shell code that lets a shell follow the shared proxy, for
+    /// `eval` in your rc file: `eval "$(earwig shell-init zsh)"` in
+    /// ~/.zshrc. It defines `earwig-proxy on|off|status` (off by default
+    /// in every shell) and a prompt hook. Changes no file itself.
+    ShellInit {
+        /// The shell: zsh or bash.
+        #[arg(value_enum)]
+        shell: ShellArg,
+        /// Follow the proxy in every new shell without `earwig-proxy on`.
+        /// Warning: then every command in every such shell (git, aws,
+        /// package managers, ...) is decrypted whenever the proxy runs.
+        #[arg(long)]
+        default_on: bool,
+    },
+    /// Run the shared HTTPS-decrypting proxy on 127.0.0.1 and stream what
+    /// goes through it. Shells set up with `earwig shell-init` follow it
+    /// after `earwig-proxy on`; other programs can be started with the
+    /// variables it prints. One runs at a time (`--status`, `--stop`).
+    /// `earwig proxy ca ...` manages the local CA.
     Proxy {
         #[command(subcommand)]
         action: Option<ProxyAction>,
+        /// Say whether a shared proxy runs (and where); exit 0 if it does,
+        /// 1 if not. Changes nothing.
+        #[arg(long, conflicts_with_all = ["stop", "port", "passthrough", "duration", "reveal_secrets"])]
+        status: bool,
+        /// Stop the shared proxy run by another `earwig proxy` (after
+        /// checking that it is one), or remove a stale state file. A proxy
+        /// the window runs is turned off in the window.
+        #[arg(long, conflicts_with_all = ["port", "passthrough", "duration", "reveal_secrets"])]
+        stop: bool,
         /// Port on 127.0.0.1 (default: a free one).
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
@@ -374,6 +404,24 @@ fn main() {
             },
             cli.json,
         ),
+        Some(Cmd::ShellInit { shell, default_on }) => cli::shell_init(
+            match shell {
+                ShellArg::Zsh => earwig_core::proxy::shell::Shell::Zsh,
+                ShellArg::Bash => earwig_core::proxy::shell::Shell::Bash,
+            },
+            default_on,
+            cli.json,
+        ),
+        Some(Cmd::Proxy {
+            action: None,
+            status: true,
+            ..
+        }) => cli::proxy_status(cli.json),
+        Some(Cmd::Proxy {
+            action: None,
+            stop: true,
+            ..
+        }) => cli::proxy_stop(cli.json),
         Some(Cmd::Proxy {
             action: None,
             port,
@@ -381,6 +429,7 @@ fn main() {
             duration,
             reveal_secrets,
             ca_dir,
+            ..
         }) => cli::proxy(
             &ProxyArgs {
                 proxy: true,

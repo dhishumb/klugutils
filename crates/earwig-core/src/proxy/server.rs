@@ -48,6 +48,9 @@ pub enum ProxyEvent {
 
 struct Shared {
     opts: ProxyOptions,
+    /// Name each client connection's process (standalone proxies, whose
+    /// clients are arbitrary programs).
+    attribute: bool,
     addr: SocketAddr,
     ca: LocalCa,
     upstream: Arc<ClientConfig>,
@@ -144,6 +147,17 @@ impl Proxy {
         opts: ProxyOptions,
         ids: Arc<AtomicU64>,
     ) -> Result<(Proxy, Receiver<ProxyEvent>), String> {
+        Proxy::start_with(opts, ids, false)
+    }
+
+    /// [`Proxy::start`], optionally naming each client's process on its
+    /// flows ([`Flow::pid`], [`Flow::process`]) with a socket lookup per
+    /// client connection.
+    pub(crate) fn start_with(
+        opts: ProxyOptions,
+        ids: Arc<AtomicU64>,
+        attribute: bool,
+    ) -> Result<(Proxy, Receiver<ProxyEvent>), String> {
         let dir = opts.ca_dir();
         let ca = LocalCa::load_or_create(&dir)?;
         let native = if opts.system_roots {
@@ -188,6 +202,7 @@ impl Proxy {
         let (tx, rx) = mpsc::channel();
         let shared = Arc::new(Shared {
             opts,
+            attribute,
             addr,
             ca,
             upstream: Arc::new(upstream),
@@ -439,6 +454,22 @@ fn connect(shared: &Shared, host: &str, port: u16) -> Result<TcpStream, String> 
     Err(last)
 }
 
+/// The process on the other end of a client connection: its pid and
+/// name, from a socket lookup (about 5 ms: every process's sockets are
+/// walked), done once per connection after its first request arrives.
+type Client = Option<(u32, String)>;
+
+fn client_process(shared: &Shared, peer: SocketAddr) -> Client {
+    if !shared.attribute {
+        return None;
+    }
+    let pid = crate::platform::tcp_socket_owner(peer, shared.addr)?;
+    let name = crate::platform::process_info(pid)
+        .map(|p| p.name)
+        .unwrap_or_default();
+    Some((pid, name))
+}
+
 /// Flow making for one relayed connection.
 struct ConnFlows<'a> {
     shared: &'a Shared,
@@ -447,6 +478,7 @@ struct ConnFlows<'a> {
     host: String,
     port: u16,
     tls: bool,
+    client: Client,
 }
 
 impl ConnFlows<'_> {
@@ -463,6 +495,12 @@ impl ConnFlows<'_> {
             service: services::classify(Some(&self.host), self.port, Protocol::Tcp),
             proxied: true,
             decrypted: self.tls,
+            pid: self.client.as_ref().map(|c| c.0),
+            process: self
+                .client
+                .as_ref()
+                .map(|c| c.1.clone())
+                .filter(|n| !n.is_empty()),
             ..Flow::default()
         }
     }
@@ -623,15 +661,22 @@ fn handle(mut sock: TcpStream, peer: SocketAddr, shared: &Shared) {
         }
     };
     shared.bump(|s| s.connections += 1);
+    let client = client_process(shared, peer);
     if head.method.eq_ignore_ascii_case("CONNECT") {
-        connect_tunnel(sock, peer, head, shared);
+        connect_tunnel(sock, peer, head, shared, client);
     } else {
-        plain_http(sock, peer, head, shared);
+        plain_http(sock, peer, head, shared, client);
     }
 }
 
 /// `CONNECT host:port`: decrypt, or tunnel a passthrough host.
-fn connect_tunnel(mut sock: TcpStream, peer: SocketAddr, head: Head, shared: &Shared) {
+fn connect_tunnel(
+    mut sock: TcpStream,
+    peer: SocketAddr,
+    head: Head,
+    shared: &Shared,
+    client: Client,
+) {
     let Some((host, port)) = split_host_port(&head.target, 443) else {
         respond(
             &mut sock,
@@ -686,6 +731,7 @@ fn connect_tunnel(mut sock: TcpStream, peer: SocketAddr, head: Head, shared: &Sh
         host: host.clone(),
         port,
         tls: tls && !passthrough,
+        client,
     };
     if passthrough || !tls {
         let mut tap = Tap::new(flows, None, shared.opts.reveal_secrets);
@@ -991,7 +1037,7 @@ fn mitm(
 /// A plain `http://` request: forward it in origin form, one request per
 /// client connection (the response says `Connection: close`), or relay
 /// an upgrade (WebSocket) opaquely after the handshake.
-fn plain_http(mut sock: TcpStream, peer: SocketAddr, head: Head, shared: &Shared) {
+fn plain_http(mut sock: TcpStream, peer: SocketAddr, head: Head, shared: &Shared, client: Client) {
     let Some(rest) = head.target.strip_prefix("http://") else {
         respond(
             &mut sock,
@@ -1054,6 +1100,7 @@ fn plain_http(mut sock: TcpStream, peer: SocketAddr, head: Head, shared: &Shared
         host,
         port,
         tls: false,
+        client,
     };
     let reveal = shared.opts.reveal_secrets;
     let mut tap = Tap::new(flows, None, reveal);

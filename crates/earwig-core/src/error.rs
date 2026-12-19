@@ -22,6 +22,9 @@ pub enum Error {
     Format(String),
     /// The HTTPS proxy could not start (or this build has none).
     Proxy(String),
+    /// A shared proxy (`Session::shared_proxy` (feature `proxy`)) already runs:
+    /// only one at a time. Its state, when it has written it yet.
+    SharedProxyRunning(Option<Box<crate::proxy::shared::SharedProxyState>>),
 }
 
 impl fmt::Display for Error {
@@ -35,6 +38,21 @@ impl fmt::Display for Error {
             Error::Unavailable(m) => write!(f, "{m}"),
             Error::Format(m) => write!(f, "{m}"),
             Error::Proxy(m) => write!(f, "HTTPS proxy: {m}"),
+            Error::SharedProxyRunning(Some(s)) => write!(
+                f,
+                "a shared earwig proxy is already running on {} (pid {}{}); only one runs at a time",
+                s.address,
+                s.pid,
+                if s.owner.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", s.owner)
+                }
+            ),
+            Error::SharedProxyRunning(None) => write!(
+                f,
+                "another earwig process is starting the shared proxy; only one runs at a time"
+            ),
         }
     }
 }

@@ -598,6 +598,11 @@ pub struct Flow {
     /// local CA). A proxied TLS flow without it was tunnelled as is.
     #[serde(default)]
     pub decrypted: bool,
+    /// Name of the process that owns the socket ([`Flow::pid`]), when
+    /// known: set for flows through a standalone or shared proxy, whose
+    /// clients are arbitrary programs (`curl`, `git`, ...).
+    #[serde(default)]
+    pub process: Option<String>,
 }
 
 impl Default for Flow {
@@ -630,6 +635,7 @@ impl Default for Flow {
             grpc: None,
             proxied: false,
             decrypted: false,
+            process: None,
         }
     }
 }
