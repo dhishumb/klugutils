@@ -118,6 +118,20 @@ pub fn socket_path_in(env: &dyn Env) -> PathBuf {
     run_dir_in(env).join("sock")
 }
 
+/// The running plyd's release, `<run_dir>/version`, beside the socket:
+/// `"<version> <protocol>\n"`, written by plyd at start and after each
+/// hot-swap and removed when it stops. `ply __bridge` reads it to learn
+/// the daemon's release without saying `Hello`, which makes a daemon of
+/// another release step aside.
+pub fn version_path() -> PathBuf {
+    version_path_in(&System)
+}
+
+/// [`version_path`] with the environment given.
+pub fn version_path_in(env: &dyn Env) -> PathBuf {
+    run_dir_in(env).join("version")
+}
+
 /// The config file: `PLY_CONFIG`, else `$XDG_CONFIG_HOME/ply/config.toml`,
 /// else `<ply's folder>/config.toml`, else `/tmp/ply-$USER-config.toml`.
 pub fn config_path() -> PathBuf {

@@ -53,6 +53,7 @@ async fn shutdown(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
     mux.lock().await.persist_all().await;
     mux::hang_up_jobs(mux).await;
     let _ = fs::remove_file(sock);
+    sock::withdraw_version(sock);
 }
 
 /// How long SIGTERM or SIGINT may take to end plyd, counted to the
@@ -103,6 +104,7 @@ async fn stop(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
         }
         tracing::warn!("plyd: the shutdown save took over {secs}s; exiting without it");
         let _ = fs::remove_file(&sock_path);
+        sock::withdraw_version(&sock_path);
         // SAFETY: as above.
         unsafe { libc::_exit(1) };
     });
@@ -337,6 +339,10 @@ async fn main() -> Result<()> {
         tracing::info!("adopted {panes} panes in {sessions} sessions");
         handoff::write_status(&format!("ok {}", env!("CARGO_PKG_VERSION")));
     }
+    // Which release answers on the socket, for `ply __bridge`: this
+    // image's, whether it bound the socket or adopted it from the image
+    // it replaced.
+    sock::publish_version(&path);
 
     // The slow sweep (`mux::sweep`) rides this tick rather than a timer
     // of its own: an idle plyd wakes no more often than it did.

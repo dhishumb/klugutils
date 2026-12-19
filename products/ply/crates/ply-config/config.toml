@@ -106,6 +106,13 @@
 # new_pane = "stack"           # a new pane joins the bottom of the stack; "master": it takes the master spot
 # masters = 1                  # master panes a tab starts with (⌘p = / ⌘p - per tab)
 
+[remote]
+# hosts = {}                   # short names for `ply attach --host <name>`: an ssh destination each; a name not here is used as a destination itself
+# A host whose ssh commands don't find `ply` on their PATH (a
+# non-interactive shell's: on macOS often without ~/.local/bin) takes
+# its full path as `ply`. Example:
+#   hosts = { mini = "me@mac-mini", work = { dest = "work-mac", ply = "~/.local/bin/ply" } }
+
 [ai]
 # The ⌘i sidecar (ply-ai). With no provider below it uses a local
 # Ollama at http://localhost:11434 and whichever model you pulled.

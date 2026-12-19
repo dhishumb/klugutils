@@ -608,6 +608,61 @@ async fn a_second_mismatched_hello_during_a_swap_does_not_exit() {
     res.unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
 }
 
+/// `ply __bridge` (a remote window's way in) learns the running daemon's
+/// release from `<run>/version` instead of a `Hello`, which would make a
+/// daemon of another release step aside. The file must name the image
+/// that is running: written at start, rewritten by the image a hot-swap
+/// execs (here over a stand-in for the previous release's line), and gone
+/// once the daemon has stopped.
+#[tokio::test]
+async fn version_file_follows_the_daemon() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut d = Daemon::spawn("v", None).await;
+    let file = d.dir.join("ply/version");
+    let want = format!("{} {}\n", env!("CARGO_PKG_VERSION"), PROTOCOL_VERSION);
+    let wait_for = |want: String| {
+        let file = file.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                if std::fs::read_to_string(&file).ok().as_deref() == Some(want.as_str()) {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "version file never said {want:?}: {:?}",
+                    std::fs::read_to_string(&file)
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+    };
+    let res = timeout(Duration::from_secs(60), async {
+        wait_for(want.clone()).await;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the version file is the owner's only");
+
+        // The previous release's line, then a swap: the new image says
+        // which release it is.
+        std::fs::write(&file, "0.0.0 0\n").unwrap();
+        d.signal(libc::SIGUSR1);
+        assert!(d.wait_status().await.starts_with("ok "), "{}", d.log());
+        wait_for(want.clone()).await;
+
+        // A clean stop takes it away with the socket.
+        d.signal(libc::SIGTERM);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while d.alive() {
+            assert!(Instant::now() < deadline, "daemon did not stop");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(!d.sock().exists(), "socket left behind");
+        assert!(!file.exists(), "version file left behind a stopped daemon");
+    })
+    .await;
+    res.unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
+}
+
 /// Nothing installed: a client from another release still gets today's
 /// behaviour — the daemon persists and exits so it can start its own.
 #[tokio::test]

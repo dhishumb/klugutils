@@ -15,6 +15,7 @@ first. Everything here assumes plyterm 1.5.0 or newer.
 - [Stacked panes](#stacked-panes)
 - [Layouts](#layouts)
 - [Working with sessions](#working-with-sessions)
+- [Remote windows](#remote-windows)
 - [Finding files and text](#finding-files-and-text)
 - [Searching scrollback](#searching-scrollback)
 - [Selecting and yanking](#selecting-and-yanking)
@@ -704,6 +705,88 @@ ply store seal               # seal the key to your recovery recipient now
   `AGE-SECRET-KEY-…` line (or pipe it in).
 - Exit status is 0 on success and 1 on any failure, with one line on
   stderr, e.g. `Error: wrong passphrase, or not a ply export`.
+
+## Remote windows
+
+A window here can show a session that lives on another computer: its
+shells run there, keep running when the window closes or the link
+drops, and are the same panes any window on that computer shows.
+
+```sh
+ply attach --host mini            # the session `default` on mini
+ply attach --host me@mac-mini work
+```
+
+or `attach mini:work` in the palette. `<host>` is a name from
+`[remote] hosts` in your config, or else an ssh destination as you would
+give it to `ssh` (`mini`, `me@mac-mini`, a `~/.ssh/config` alias, a
+Tailscale name).
+
+What it needs:
+
+- **The same ply release on both computers.** A window of another
+  release is refused before the remote plyd hears a word, with the two
+  versions named, e.g. `mini runs ply 3.31.0, this window is ply
+  3.30.0: install the same release on both`. Upgrade both (`./klug
+  update` on each), then attach again. A remote plyd older than the
+  `ply` installed beside it (installed since, not yet swapped to) is
+  refused too: type `upgrade` in a ply window on that computer first.
+- **ssh that logs in without asking.** The window runs `ssh -T -o
+  BatchMode=yes … <host> ply __bridge`, so a password or a host-key
+  question can't be answered there: use an ssh key in your agent, or
+  Tailscale SSH. Run `ssh <host> true` once in a terminal first to
+  accept the host key. ssh's own error (`Permission denied
+  (publickey)`, `Could not resolve hostname`) is what the window shows.
+- **plyd already running there.** A remote window never starts a plyd:
+  started from ssh it would have no access to that computer's keychain.
+  Open ply on that computer once (or leave a window open there); until
+  then the window says `no plyd running on <host> (open ply there once
+  to start it)`.
+- **`ply` on the remote PATH for ssh commands.** ssh runs commands in a
+  non-interactive shell, which on macOS often lacks `~/.local/bin`. If
+  the window says `no \`ply\` on <host> for ssh commands`, give the full
+  path in the config:
+
+  ```toml
+  [remote]
+  hosts = { mini = "me@mac-mini", work = { dest = "work-mac", ply = "~/.local/bin/ply" } }
+  ```
+
+Typed in a terminal, `ply attach --host` tries the host first and, when
+something stops it, says why in that terminal (`ply: can't attach to
+mini: …`) instead of opening a window.
+
+In the window the host is unmistakable: the title is `mini: ply` and the
+tab bar leads with `mini:work`. When the link drops (a laptop asleep, a
+network change) the window says `reconnecting to mini…; its shells keep
+running` and tries again until it is back on the same panes; output
+produced meanwhile is there when it returns. It tries every half second
+at first, every five seconds by the end of the first minute, and from
+then on slows to once a minute; a key pressed in the window, or
+focusing it, tries at once (no more than once a second). After a day
+without an answer it stops and says so.
+
+Only a failure that looks like the network is tried again. If the
+other computer refuses this one (`Permission denied`, `Too many
+authentication failures`, a key no longer accepted) or its host key
+doesn't verify (unknown, or changed), the window tries no more, since
+every try would be a failed login there and enough of them can get this
+computer locked out (fail2ban and the like). It says, for example,
+`mini: ssh refused this machine (me@mini: Permission denied
+(publickey).); fix access, then close this window and attach again`.
+The same for no `ply` there and for another release.
+
+What stays on this computer: links (⌘-click on a URL) open here, the
+clipboard is this computer's, and so are the font, theme and keys.
+What a remote window doesn't do, because it would read this computer's
+disk for files that are on the other one: the file finder (`⌘e`),
+ripgrep (`⌘f`), ⌘-click on a path, the diff viewer, the AI sidecar and
+`fix last`. Each says `not available on a remote window`. `inspect`
+would ask this computer's plyd about the other one's pane: it says to
+run `ply inspect` on that computer. Nor does a remote window restart,
+upgrade or unlock the remote plyd: `restart`, `restart now`, `upgrade`
+and `unlock` say to do it in a window on that computer. Peek, splits, tabs, sessions, copy mode, search and notices
+work as in any window.
 
 ## Finding files and text
 

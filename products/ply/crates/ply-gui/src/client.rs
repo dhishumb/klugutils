@@ -1,17 +1,309 @@
 // Daemon connection task that runs on a dedicated tokio thread and bridges to
 // the winit event loop via EventLoopProxy<UserEvent>.
+//
+// A window's daemon is this machine's plyd on its socket (`Transport::Unix`)
+// or another machine's through `ssh <dest> ply __bridge` (`Transport::Ssh`).
+// Past the handshake both are the same frames over a boxed read / write
+// pair (`Conn`). Everything a window does to *this machine's* daemon —
+// start it, stop a stale one, follow it onto another build — is on the
+// Unix side only.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use ply_protocol::{ClientMsg, Hello, PROTOCOL_VERSION, ServerMsg, read_frame, write_frame};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc::UnboundedReceiver;
 use winit::event_loop::EventLoopProxy;
 
 use crate::app::UserEvent;
+use crate::remote::Host;
+
+/// Where a window's daemon is.
+#[derive(Debug, Clone)]
+pub enum Transport {
+    /// This machine's plyd on its socket: started if it isn't running,
+    /// and followed when it swaps onto another build.
+    Unix(PathBuf),
+    /// Another machine's, through `ssh <dest> ply __bridge`: never
+    /// started, stopped, swapped or followed from here.
+    Ssh(Ssh),
+}
+
+/// A remote window's way to its daemon.
+#[derive(Debug, Clone)]
+pub struct Ssh {
+    pub host: Host,
+    /// The ssh client run: `ssh` on PATH (a test's stand-in otherwise).
+    pub program: OsString,
+    /// When it tries again after the link dropped.
+    pub(crate) pace: Pace,
+}
+
+impl Ssh {
+    pub fn new(host: Host) -> Self {
+        Self {
+            host,
+            program: "ssh".into(),
+            pace: Pace::real(),
+        }
+    }
+
+    /// What the window pokes to try again now, while the link is down:
+    /// a key pressed, the window focused.
+    pub fn poke(&self) -> Arc<tokio::sync::Notify> {
+        self.pace.poke.clone()
+    }
+}
+
+/// Time as a remote window's reconnect sees it: tokio's, or a test's,
+/// which moves only when slept on.
+pub(crate) trait Clock: Send + Sync {
+    /// Since some fixed start.
+    fn now(&self) -> Duration;
+    fn sleep(&self, d: Duration)
+    -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+}
+
+struct TokioClock(std::time::Instant);
+
+impl Clock for TokioClock {
+    fn now(&self) -> Duration {
+        self.0.elapsed()
+    }
+    fn sleep(
+        &self,
+        d: Duration,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+        Box::pin(tokio::time::sleep(d))
+    }
+}
+
+/// A remote window's reconnect schedule and what can hurry it.
+#[derive(Clone)]
+pub(crate) struct Pace {
+    clock: Arc<dyn Clock>,
+    /// Stop after this long without the host.
+    give_up: Duration,
+    /// The window says: try now (no sooner than [`POKE_MIN`] after the
+    /// last try).
+    poke: Arc<tokio::sync::Notify>,
+}
+
+impl std::fmt::Debug for Pace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pace")
+            .field("give_up", &self.give_up)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Pace {
+    fn real() -> Self {
+        Self {
+            clock: Arc::new(TokioClock(std::time::Instant::now())),
+            give_up: REMOTE_GIVE_UP,
+            poke: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+}
+
+type Reader = Box<dyn AsyncRead + Unpin + Send>;
+type Writer = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// A greeted connection to a daemon, either kind.
+pub(crate) struct Conn {
+    reader: Reader,
+    writer: Writer,
+    /// The ssh process behind a remote one.
+    ssh: Option<SshChild>,
+}
+
+impl Conn {
+    fn unix(stream: UnixStream) -> Self {
+        let (r, w) = stream.into_split();
+        Self {
+            reader: Box::new(r),
+            writer: Box::new(w),
+            ssh: None,
+        }
+    }
+
+    /// Close it; a remote one's ssh is stopped and reaped.
+    async fn close(mut self) {
+        let _ = self.writer.shutdown().await;
+        if let Some(ssh) = self.ssh.take() {
+            ssh.end().await;
+        }
+    }
+}
+
+/// What of ssh's stderr is kept: what a window says when ssh ends before
+/// plyd answers, and what tells a refusal from the network (a changed
+/// host key's banner runs past a kilobyte before the line that says so).
+/// The rest is read and dropped, so ssh never blocks on a full pipe and
+/// nothing grows.
+const SSH_STDERR_KEEP: usize = 4096;
+
+/// How long a remote attempt may take: ssh's connect and auth, the
+/// bridge's start and plyd's `Hello`, over a slow link.
+const REMOTE_ANSWER: Duration = Duration::from_secs(20);
+
+/// A remote window stops trying after a day without its host, and says
+/// so: nothing a window holds is kept a day unused.
+const REMOTE_GIVE_UP: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The ssh process behind a remote connection.
+pub(crate) struct SshChild {
+    child: tokio::process::Child,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_task: tokio::task::JoinHandle<()>,
+}
+
+impl SshChild {
+    /// Stop it if it hasn't stopped, and reap it, within a bound: one ssh
+    /// at a time, none left behind.
+    async fn end(mut self) {
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
+        self.stderr_task.abort();
+    }
+
+    /// Why it ended before plyd answered, from its exit status and what it
+    /// wrote on stderr once it has gone (each wait bounded), and whether
+    /// another try could help.
+    async fn failure(&mut self, host: &Host) -> Refused {
+        let code = match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+            Ok(Ok(status)) => status.code(),
+            _ => None,
+        };
+        let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr_task).await;
+        let said = self.stderr.lock().map(|b| b.clone()).unwrap_or_default();
+        match crate::remote::ssh_failure(host, code, &String::from_utf8_lossy(&said)) {
+            (crate::remote::Again::Never, why) => Refused::Final(why),
+            (crate::remote::Again::Later, why) => Refused::Retry(why),
+        }
+    }
+}
+
+/// Read ssh's stderr to its end, keeping the first [`SSH_STDERR_KEEP`]
+/// bytes.
+async fn keep_stderr(mut err: tokio::process::ChildStderr, kept: Arc<Mutex<Vec<u8>>>) {
+    let mut buf = [0u8; 1024];
+    loop {
+        let n = match err.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        if let Ok(mut k) = kept.lock() {
+            let room = SSH_STDERR_KEEP.saturating_sub(k.len());
+            k.extend_from_slice(&buf[..n.min(room)]);
+        }
+    }
+}
+
+/// Run `ssh … <dest> ply __bridge`, its stdin and stdout the connection.
+fn open_ssh(ssh: &Ssh) -> std::result::Result<Conn, String> {
+    let mut child = tokio::process::Command::new(&ssh.program)
+        .args(crate::remote::ssh_args(&ssh.host))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("can't run ssh: {e}"))?;
+    let (Some(stdin), Some(stdout), Some(stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        return Err("ssh started without its pipes".into());
+    };
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let stderr_task = tokio::spawn(keep_stderr(stderr, kept.clone()));
+    Ok(Conn {
+        reader: Box::new(stdout),
+        writer: Box::new(stdin),
+        ssh: Some(SshChild {
+            child,
+            stderr: kept,
+            stderr_task,
+        }),
+    })
+}
+
+/// How a remote attempt didn't get through.
+#[derive(Debug)]
+enum Refused {
+    /// An answer, and it won't change: another release, no plyd there,
+    /// no `ply` there, ssh refused this machine or its host key. Said
+    /// once; never asked again.
+    Final(String),
+    /// No answer (ssh couldn't connect, the link dropped): worth another
+    /// try when reconnecting, on the slowing schedule.
+    Retry(String),
+}
+
+/// One ssh, one `Hello` through the bridge: the connection and the
+/// daemon's release, or why not. The bridge lets through only a `Hello`
+/// of the remote daemon's own release, so `VersionMismatch` can't come
+/// back; any refusal is final — never a second `Hello` to step it aside.
+async fn ssh_hello(ssh: &Ssh) -> std::result::Result<(Conn, String), Refused> {
+    let mut conn = open_ssh(ssh).map_err(Refused::Final)?;
+    let dest = &ssh.host.dest;
+    let reply = tokio::time::timeout(REMOTE_ANSWER, async {
+        write_frame(&mut conn.writer, &our_hello()).await?;
+        read_frame::<_, ServerMsg>(&mut conn.reader).await
+    })
+    .await;
+    let refused = match reply {
+        Ok(Ok(ServerMsg::Hello(h))) => return Ok((conn, h.version)),
+        Ok(Ok(ServerMsg::Error(e))) => Refused::Final(e),
+        Ok(Ok(ServerMsg::VersionMismatch { daemon, client })) => Refused::Final(format!(
+            "{dest} runs ply {daemon}, this window is ply {client}: install the same release on both"
+        )),
+        Ok(Ok(_)) => Refused::Final(format!("{dest} answered something other than Hello")),
+        Ok(Err(_)) => match conn.ssh.as_mut() {
+            Some(child) => child.failure(&ssh.host).await,
+            None => Refused::Retry(format!("ssh {dest} ended")),
+        },
+        Err(_) => Refused::Retry(format!(
+            "{dest} did not answer within {} s",
+            REMOTE_ANSWER.as_secs()
+        )),
+    };
+    conn.close().await;
+    Err(refused)
+}
+
+/// `ply attach --host` typed in a terminal: one ssh and one `Hello`
+/// before any window opens, so what stops it is said in that terminal.
+/// The bridge has checked the release before the daemon heard anything;
+/// the connection is then closed without attaching.
+pub fn preflight(host: &Host) -> std::result::Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("can't start: {e}"))?;
+    rt.block_on(async {
+        match ssh_hello(&Ssh::new(host.clone())).await {
+            Ok((conn, _)) => {
+                conn.close().await;
+                Ok(())
+            }
+            Err(Refused::Final(why) | Refused::Retry(why)) => Err(why),
+        }
+    })
+}
+
+fn our_hello() -> ClientMsg {
+    ClientMsg::Hello(Hello {
+        version: env!("CARGO_PKG_VERSION").into(),
+        protocol_version: PROTOCOL_VERSION,
+    })
+}
 
 /// plyd's socket: `$XDG_RUNTIME_DIR/ply/sock`, else `run/sock` in ply's
 /// folder (`~/.klugutils/data/ply`).
@@ -234,7 +526,7 @@ impl Lost {
 /// the new image — and a second daemon on the same state file is the one
 /// outcome worse than a lost connection.
 /// On success, the daemon's release comes back with the stream.
-async fn reconnect(
+async fn reconnect_unix(
     path: &std::path::Path,
     target: &Reattach,
 ) -> std::result::Result<(UnixStream, String), Lost> {
@@ -296,37 +588,173 @@ pub enum Launch {
     Bare(String),
 }
 
+/// A remote window's first wait after the link dropped.
+const REMOTE_FIRST_WAIT: Duration = Duration::from_millis(500);
+/// For its first minute down it tries at least every 5 s: a laptop
+/// waking or changing networks is the usual case, back in seconds.
+const REMOTE_FAST_FOR: Duration = Duration::from_secs(60);
+const REMOTE_FAST_MAX: Duration = Duration::from_secs(5);
+/// After that, no more than once a minute: a host that is off stays off
+/// for a while, and each try is an ssh to it.
+const REMOTE_SLOW_MAX: Duration = Duration::from_secs(60);
+/// A key in the window tries now, but no sooner than this after the
+/// last try: a held key is not an ssh per repeat.
+const POKE_MIN: Duration = Duration::from_secs(1);
+
+/// The wait before a remote window's next reconnect attempt, after
+/// waiting `prev` (none yet: the first), the link down for `down_for`:
+/// 0.5 s doubling to 5 s for the first minute, then doubling to a minute.
+fn remote_delay(prev: Option<Duration>, down_for: Duration) -> Duration {
+    match prev {
+        None => REMOTE_FIRST_WAIT,
+        Some(p) if down_for < REMOTE_FAST_FOR => (p * 2).min(REMOTE_FAST_MAX),
+        Some(p) => (p * 2).min(REMOTE_SLOW_MAX),
+    }
+}
+
+/// Find a remote daemon again after the link dropped, and re-attach.
+/// Never anything but the bridge: no daemon is started or stopped from
+/// here. A refusal (another release, no plyd there, ssh refusing this
+/// machine or the host's key) is final: one ssh and no more. No answer is
+/// tried again on [`remote_delay`]'s schedule, `retrying` told why each
+/// time, until [`Pace::give_up`].
+async fn reconnect_ssh(
+    ssh: &Ssh,
+    target: &Reattach,
+    retrying: &(dyn Fn(&str) + Send + Sync),
+) -> std::result::Result<(Conn, String), Lost> {
+    let pace = &ssh.pace;
+    let start = pace.clock.now();
+    let mut last: String;
+    let mut delay = None;
+    let mut tried_at: Option<Duration> = None;
+    loop {
+        let wait = remote_delay(delay, pace.clock.now().saturating_sub(start));
+        delay = Some(wait);
+        tokio::select! {
+            biased;
+            () = pace.poke.notified() => {
+                // Asked to try now: once a second at most.
+                let since = tried_at.map(|t| pace.clock.now().saturating_sub(t));
+                if let Some(s) = since.filter(|s| *s < POKE_MIN) {
+                    pace.clock.sleep(POKE_MIN - s).await;
+                }
+            }
+            () = pace.clock.sleep(wait) => {}
+        }
+        let attempt = ssh_hello(ssh).await;
+        tried_at = Some(pace.clock.now());
+        match attempt {
+            Ok((mut conn, daemon)) => {
+                match write_frame(&mut conn.writer, &target.first_msg()).await {
+                    Ok(()) => return Ok((conn, daemon)),
+                    Err(e) => {
+                        conn.close().await;
+                        last = e.to_string();
+                        retrying(&last);
+                    }
+                }
+            }
+            Err(Refused::Final(why)) => return Err(Lost::plain(anyhow::anyhow!(why))),
+            Err(Refused::Retry(why)) => {
+                retrying(&why);
+                last = why;
+            }
+        }
+        if pace.clock.now().saturating_sub(start) >= pace.give_up {
+            break;
+        }
+    }
+    Err(Lost::plain(anyhow::anyhow!(
+        "no answer for {} ({last}); close this window and attach again",
+        if pace.give_up >= REMOTE_GIVE_UP {
+            "a day".to_string()
+        } else {
+            format!("{} minutes", pace.give_up.as_secs() / 60)
+        }
+    )))
+}
+
 pub async fn run(
     proxy: EventLoopProxy<UserEvent>,
+    commands: UnboundedReceiver<ClientMsg>,
+    initial_cols: u16,
+    initial_rows: u16,
+    launch: Launch,
+    auto_attach: bool,
+    transport: Transport,
+) -> Result<()> {
+    let post = move |e: UserEvent| proxy.send_event(e).is_ok();
+    drive(
+        post,
+        commands,
+        initial_cols,
+        initial_rows,
+        launch,
+        auto_attach,
+        transport,
+    )
+    .await
+}
+
+/// The connection's life: connect, attach, pump frames both ways, and
+/// find the daemon again when it drops. `post` hands an event to the
+/// window and says whether the window is still there.
+async fn drive<P>(
+    post: P,
     mut commands: UnboundedReceiver<ClientMsg>,
     initial_cols: u16,
     initial_rows: u16,
     launch: Launch,
     auto_attach: bool,
-) -> Result<()> {
-    let mut stream = connect_and_handshake().await?;
-    // Attach (or create) the named session immediately — or, without
-    // auto-attach, ask for the session list so the picker can populate;
-    // the app sends `ClientMsg::Attach` itself once the user confirms.
-    // A bare launch chooses and attaches in one step, under the lock
-    // other windows starting now wait on.
-    let (session, attached) = match launch {
-        Launch::Bare(base) if auto_attach => {
-            let p = proxy.clone();
-            let name = crate::open_windows::attach_bare(
-                &mut stream,
-                &crate::open_windows::Places::real(),
-                &base,
-                initial_cols,
-                initial_rows,
-                |msg| {
-                    let _ = p.send_event(UserEvent::Server(msg));
-                },
-            )
-            .await?;
-            (Some(name), true)
+    transport: Transport,
+) -> Result<()>
+where
+    P: Fn(UserEvent) -> bool + Clone + Send + Sync + 'static,
+{
+    let (mut conn, session, attached) = match &transport {
+        Transport::Unix(_) => {
+            let mut stream = connect_and_handshake().await?;
+            // Attach (or create) the named session immediately — or,
+            // without auto-attach, ask for the session list so the picker
+            // can populate; the app sends `ClientMsg::Attach` itself once
+            // the user confirms. A bare launch chooses and attaches in one
+            // step, under the lock other windows starting now wait on.
+            let (session, attached) = match launch {
+                Launch::Bare(base) if auto_attach => {
+                    let p = post.clone();
+                    let name = crate::open_windows::attach_bare(
+                        &mut stream,
+                        &crate::open_windows::Places::real(),
+                        &base,
+                        initial_cols,
+                        initial_rows,
+                        |msg| {
+                            let _ = p(UserEvent::Server(msg));
+                        },
+                    )
+                    .await?;
+                    (Some(name), true)
+                }
+                Launch::Named(session) | Launch::Bare(session) => (Some(session), false),
+            };
+            (Conn::unix(stream), session, attached)
         }
-        Launch::Named(session) | Launch::Bare(session) => (Some(session), false),
+        // One try, and whatever stops it is what the window says: there
+        // is nothing on screen yet to keep. No local record (the attach
+        // lock, the open-windows list) is read or written for it.
+        Transport::Ssh(ssh) => match ssh_hello(ssh).await {
+            Ok((conn, daemon)) => {
+                tracing::info!(host = %ssh.host.dest, %daemon, "remote plyd answered");
+                let (Launch::Named(session) | Launch::Bare(session)) = launch;
+                (conn, Some(session), false)
+            }
+            Err(Refused::Final(why) | Refused::Retry(why)) => {
+                tracing::warn!(host = %ssh.host.dest, %why, "remote attach refused");
+                let _ = post(UserEvent::Disconnected(why));
+                return Ok(());
+            }
+        },
     };
     let mut target = Reattach {
         session: session.filter(|_| auto_attach),
@@ -334,15 +762,19 @@ pub async fn run(
         rows: initial_rows,
     };
     if !attached {
-        write_frame(&mut stream, &target.first_msg()).await?;
+        write_frame(&mut conn.writer, &target.first_msg()).await?;
     }
     let target = std::sync::Arc::new(std::sync::Mutex::new(std::mem::take(&mut target)));
 
     loop {
-        let (mut reader, mut writer) = stream.into_split();
-        // Reader task: server -> proxy. Ends by reporting why.
+        let Conn {
+            mut reader,
+            mut writer,
+            ssh,
+        } = conn;
+        // Reader task: server -> window. Ends by reporting why.
         let (lost_tx, mut lost_rx) = tokio::sync::oneshot::channel::<String>();
-        let proxy_for_reader = proxy.clone();
+        let post_r = post.clone();
         let target_r = target.clone();
         let read_task = tokio::spawn(async move {
             let why = loop {
@@ -351,7 +783,7 @@ pub async fn run(
                         if let Ok(mut t) = target_r.lock() {
                             t.note_received(&msg);
                         }
-                        if proxy_for_reader.send_event(UserEvent::Server(msg)).is_err() {
+                        if !post_r(UserEvent::Server(msg)) {
                             break "window closed".to_string();
                         }
                     }
@@ -369,6 +801,9 @@ pub async fn run(
                     let Some(msg) = msg else {
                         let _ = writer.shutdown().await;
                         read_task.abort();
+                        if let Some(ssh) = ssh {
+                            ssh.end().await;
+                        }
                         return Ok(());
                     };
                     if let Ok(mut t) = target.lock() {
@@ -382,7 +817,12 @@ pub async fn run(
             }
         };
         read_task.abort();
-        if proxy.send_event(UserEvent::Reconnecting).is_err() {
+        // The old ssh is gone before a new one starts.
+        drop(writer);
+        if let Some(ssh) = ssh {
+            ssh.end().await;
+        }
+        if !post(UserEvent::Reconnecting) {
             return Ok(());
         }
         // The daemon hung up: after a hot-swap that is the old image
@@ -391,34 +831,51 @@ pub async fn run(
         // the re-attach, to the same pane ids.
         tracing::info!(%lost, "lost plyd; reconnecting");
         let snapshot = target.lock().map(|t| t.clone()).unwrap_or_default();
-        match reconnect(&daemon_socket_path(), &snapshot).await {
-            Ok((s, daemon)) => {
-                tracing::info!(session = ?snapshot.session, %daemon, "reconnected to plyd");
-                stream = s;
-                // A swap onto another build: the window follows it.
-                if proxy
-                    .send_event(UserEvent::DaemonBuild {
+        match &transport {
+            Transport::Unix(path) => match reconnect_unix(path, &snapshot).await {
+                Ok((s, daemon)) => {
+                    tracing::info!(session = ?snapshot.session, %daemon, "reconnected to plyd");
+                    conn = Conn::unix(s);
+                    // A swap onto another build: the window follows it.
+                    if !post(UserEvent::DaemonBuild {
                         version: daemon,
                         lost: None,
-                    })
-                    .is_err()
-                {
+                    }) {
+                        return Ok(());
+                    }
+                }
+                Err(Lost {
+                    why,
+                    daemon: Some(daemon),
+                }) => {
+                    let _ = post(UserEvent::DaemonBuild {
+                        version: daemon,
+                        lost: Some(format!("{lost}; {why}")),
+                    });
                     return Ok(());
                 }
-            }
-            Err(Lost {
-                why,
-                daemon: Some(daemon),
-            }) => {
-                let _ = proxy.send_event(UserEvent::DaemonBuild {
-                    version: daemon,
-                    lost: Some(format!("{lost}; {why}")),
-                });
-                return Ok(());
-            }
-            Err(Lost { why, daemon: None }) => {
-                let _ = proxy.send_event(UserEvent::Disconnected(format!("{lost}; {why}")));
-                return Ok(());
+                Err(Lost { why, daemon: None }) => {
+                    let _ = post(UserEvent::Disconnected(format!("{lost}; {why}")));
+                    return Ok(());
+                }
+            },
+            // Another machine's daemon is never followed: no build of it
+            // is installed here to follow it onto.
+            Transport::Ssh(ssh) => {
+                let p = post.clone();
+                let retrying = move |why: &str| {
+                    let _ = p(UserEvent::RemoteRetry(why.to_string()));
+                };
+                match reconnect_ssh(ssh, &snapshot, &retrying).await {
+                    Ok((c, daemon)) => {
+                        tracing::info!(host = %ssh.host.dest, session = ?snapshot.session, %daemon, "reconnected to the remote plyd");
+                        conn = c;
+                    }
+                    Err(Lost { why, .. }) => {
+                        let _ = post(UserEvent::Disconnected(format!("{why}")));
+                        return Ok(());
+                    }
+                }
             }
         }
     }
@@ -427,6 +884,7 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ply_protocol::PaneId;
 
     /// The GUI's own reconnect, against a real plyd hot-swapping itself:
     /// it re-attaches to the same session and pane, and the shell on the
@@ -476,7 +934,7 @@ mod tests {
                 rows: 24,
             };
             // First contact goes through the same path.
-            let (stream, daemon) = reconnect(&sock, &target).await.unwrap();
+            let (stream, daemon) = reconnect_unix(&sock, &target).await.unwrap();
             assert_eq!(daemon, env!("CARGO_PKG_VERSION"));
             let (mut r, mut w) = stream.into_split();
             let mut out: Vec<u8> = Vec::new();
@@ -517,7 +975,7 @@ mod tests {
             assert!(sent.success());
             while read_frame::<_, ServerMsg>(&mut r).await.is_ok() {}
 
-            let (stream, _) = reconnect(&sock, &target).await.expect("reconnects");
+            let (stream, _) = reconnect_unix(&sock, &target).await.expect("reconnects");
             let (mut r, mut w) = stream.into_split();
             let again = loop {
                 if let ServerMsg::Attached { layout, .. } = read_frame(&mut r).await.unwrap() {
@@ -592,5 +1050,469 @@ mod tests {
             kept: "fresh".into(),
         });
         assert!(matches!(t.first_msg(), ClientMsg::Attach { session, .. } if session == "fresh"));
+    }
+
+    /// The schedule a remote window keeps while its host doesn't answer,
+    /// tries taking no time: the waits, in ms.
+    fn schedule(give_up: Duration) -> Vec<u64> {
+        let (mut now, mut prev, mut out) = (Duration::ZERO, None, Vec::new());
+        loop {
+            let d = remote_delay(prev, now);
+            prev = Some(d);
+            now += d;
+            out.push(d.as_millis() as u64);
+            if now >= give_up {
+                return out;
+            }
+        }
+    }
+
+    /// The first minute: 0.5 s doubling to 5 s. Then doubling to a
+    /// minute, and never more often than that for the rest of the day.
+    #[test]
+    fn a_remote_window_backs_off_to_a_minute() {
+        let d = schedule(REMOTE_GIVE_UP);
+        let mut want = vec![500, 1000, 2000, 4000];
+        want.extend([5000; 11]); // to 62.5 s
+        want.extend([10_000, 20_000, 40_000]);
+        assert_eq!(&d[..want.len()], want);
+        assert!(d[want.len()..].iter().all(|&ms| ms == 60_000), "{d:?}");
+        // A day of a host that is off: about 1,440 ssh runs, not 17,000.
+        assert!(d.len() < 1_500, "{} tries in a day", d.len());
+    }
+
+    /// Time for a reconnect test: it moves only when slept on, at once,
+    /// and remembers each wait.
+    #[derive(Default)]
+    struct FakeClock {
+        now: Arc<std::sync::Mutex<Duration>>,
+        slept: Arc<std::sync::Mutex<Vec<Duration>>>,
+    }
+
+    impl Clock for FakeClock {
+        fn now(&self) -> Duration {
+            *self.now.lock().unwrap()
+        }
+        /// Time passes when the sleep is first polled: a sleep that loses
+        /// a race unpolled never happened.
+        fn sleep(
+            &self,
+            d: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            let (now, slept) = (self.now.clone(), self.slept.clone());
+            Box::pin(async move {
+                *now.lock().unwrap() += d;
+                slept.lock().unwrap().push(d);
+                tokio::task::yield_now().await;
+            })
+        }
+    }
+
+    impl FakeClock {
+        fn slept_ms(&self) -> Vec<u64> {
+            let s = self.slept.lock().unwrap();
+            s.iter().map(|d| d.as_millis() as u64).collect()
+        }
+    }
+
+    fn fake_pace(clock: &Arc<FakeClock>, give_up: Duration) -> Pace {
+        Pace {
+            clock: clock.clone(),
+            give_up,
+            poke: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// A short scratch dir of its own, removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Self {
+            let dir = PathBuf::from(format!("/tmp/p{:x}g{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn count(&self) -> usize {
+            std::fs::read_to_string(self.0.join("count"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+
+        fn ssh_pid(&self) -> i32 {
+            std::fs::read_to_string(self.0.join("ssh.pid"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A stand-in for `ssh`, in `at`: it notes its arguments, how often it
+    /// ran and its pid, then becomes this build's `ply __bridge` on the
+    /// "remote" machine whose runtime dir is `remote` — what the real ssh
+    /// runs on the far side. No network, no ssh. Once a `says` file is
+    /// in `at`, it fails as ssh does instead: that on stderr, exit 255.
+    fn fake_ssh(at: &Scratch, remote: &std::path::Path) -> Ssh {
+        use std::os::unix::fs::PermissionsExt;
+        let script = at.0.join("ssh");
+        let ply = crate::scratch::workspace_bin("ply");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/argv'\necho run >> '{d}/count'\necho $$ > '{d}/ssh.pid'\n\
+                 if [ -f '{d}/says' ]; then cat '{d}/says' >&2; exit 255; fi\n\
+                 exec env -u HOME XDG_RUNTIME_DIR='{r}' PLY_STATE_DIR='{r}' PLY_CONFIG='{r}/config.toml' '{ply}' __bridge\n",
+                d = at.0.display(),
+                r = remote.display(),
+                ply = ply.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Ssh {
+            host: Host {
+                label: "box".into(),
+                dest: "me@box".into(),
+                ply: "ply".into(),
+            },
+            program: script.into_os_string(),
+            pace: Pace::real(),
+        }
+    }
+
+    /// The window's side of `drive`: what it was told, and its keys.
+    fn window() -> (
+        impl Fn(UserEvent) -> bool + Clone + Send + Sync + 'static,
+        tokio::sync::mpsc::UnboundedReceiver<UserEvent>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (move |e| tx.send(e).is_ok(), rx)
+    }
+
+    /// A process that is gone and reaped: not even a zombie answers.
+    fn reaped(pid: i32) -> bool {
+        let alive = unsafe { libc::kill(pid, 0) };
+        alive != 0
+    }
+
+    /// A remote host with no plyd: the window is told so, in the bridge's
+    /// words, after one ssh — no second `Hello`, and no daemon started,
+    /// there or here. Starting one on another machine from here would
+    /// start it without that machine's keychain session.
+    #[tokio::test]
+    async fn remote_window_never_spawns_plyd() {
+        let at = Scratch::new("n");
+        let remote = at.0.join("remote");
+        std::fs::create_dir_all(&remote).unwrap();
+        let ssh = fake_ssh(&at, &remote);
+        let want_argv = crate::remote::ssh_args(&ssh.host);
+        let (post, mut told) = window();
+        let (_keys, commands) = tokio::sync::mpsc::unbounded_channel();
+        let ran = tokio::time::timeout(
+            Duration::from_secs(30),
+            drive(
+                post,
+                commands,
+                80,
+                24,
+                Launch::Named("main".into()),
+                true,
+                Transport::Ssh(ssh),
+            ),
+        )
+        .await
+        .expect("timed out");
+        assert!(ran.is_ok(), "{ran:?}");
+        let mut said = Vec::new();
+        while let Ok(e) = told.try_recv() {
+            match e {
+                UserEvent::Disconnected(why) => said.push(why),
+                UserEvent::Server(m) => panic!("a frame from nowhere: {m:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(
+            said[0].starts_with("no plyd running on ")
+                && said[0].ends_with("(open ply there once to start it)"),
+            "{said:?}"
+        );
+        assert_eq!(at.count(), 1, "the refusal was asked again");
+        let argv = std::fs::read_to_string(at.0.join("argv")).unwrap();
+        assert_eq!(argv.lines().collect::<Vec<_>>(), want_argv);
+        assert!(
+            !remote.join("ply/sock").exists(),
+            "a plyd was started there"
+        );
+        assert!(reaped(at.ssh_pid()), "ssh left behind");
+    }
+
+    /// The link drops (the ssh behind the window killed): the window says
+    /// it is reconnecting, runs ssh again — one at a time, the old one
+    /// reaped — and is back on the same session and the same pane, whose
+    /// shell answers.
+    #[tokio::test]
+    async fn reconnect_after_transport_drop() {
+        let d = crate::scratch::Daemon::start("rc").await;
+        let at = Scratch::new("f");
+        let ssh = fake_ssh(&at, &d.dir);
+        let (post, mut told) = window();
+        let (keys, commands) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(drive(
+            post,
+            commands,
+            80,
+            24,
+            Launch::Named("rc".into()),
+            true,
+            Transport::Ssh(ssh),
+        ));
+        let run = async {
+            async fn attached(
+                told: &mut tokio::sync::mpsc::UnboundedReceiver<UserEvent>,
+            ) -> PaneId {
+                loop {
+                    match told.recv().await {
+                        Some(UserEvent::Server(ServerMsg::Attached { session, layout })) => {
+                            assert_eq!(session, "rc");
+                            return layout.focused;
+                        }
+                        Some(UserEvent::Disconnected(why)) => panic!("gave up: {why}"),
+                        None => panic!("drive ended"),
+                        _ => {}
+                    }
+                }
+            }
+            async fn shows(
+                told: &mut tokio::sync::mpsc::UnboundedReceiver<UserEvent>,
+                pane: PaneId,
+                needle: &str,
+            ) {
+                let mut seen = Vec::new();
+                loop {
+                    match told.recv().await {
+                        Some(UserEvent::Server(
+                            ServerMsg::PaneOutput { pane: p, bytes }
+                            | ServerMsg::PaneReplay { pane: p, bytes },
+                        )) if p == pane => {
+                            seen.extend_from_slice(&bytes);
+                            if seen.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                                return;
+                            }
+                        }
+                        Some(UserEvent::Disconnected(why)) => panic!("gave up: {why}"),
+                        None => panic!("drive ended"),
+                        _ => {}
+                    }
+                }
+            }
+            let pane = attached(&mut told).await;
+            keys.send(ClientMsg::SendInput {
+                pane,
+                bytes: b"printf 'PLY%s\\n' ONE\n".to_vec(),
+            })
+            .unwrap();
+            shows(&mut told, pane, "PLYONE").await;
+
+            let first = at.ssh_pid();
+            assert_eq!(unsafe { libc::kill(first, libc::SIGKILL) }, 0);
+            loop {
+                match told.recv().await {
+                    Some(UserEvent::Reconnecting) => break,
+                    Some(UserEvent::Disconnected(why)) => panic!("gave up: {why}"),
+                    None => panic!("drive ended"),
+                    _ => {}
+                }
+            }
+            let again = attached(&mut told).await;
+            assert_eq!(again, pane, "another pane after the reconnect");
+            assert!(reaped(first), "the dropped ssh was not reaped");
+            keys.send(ClientMsg::SendInput {
+                pane,
+                bytes: b"printf 'PLY%s\\n' TWO\n".to_vec(),
+            })
+            .unwrap();
+            shows(&mut told, pane, "PLYTWO").await;
+            assert_eq!(at.count(), 2, "one ssh per connection");
+            let second = at.ssh_pid();
+            assert_ne!(second, first);
+            // The window closes: drive ends and takes its ssh with it.
+            drop(keys);
+            task.await.unwrap().unwrap();
+            assert!(reaped(second), "ssh left behind the closed window");
+        };
+        let mut d = d;
+        tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
+        assert!(d.alive(), "{}", d.log());
+    }
+
+    /// The link drops, and the host now refuses this machine (a key
+    /// revoked): one more ssh, one failed login there, and none after —
+    /// not one every few seconds for a day, which is a lockout of this
+    /// machine by the other's fail2ban. The window says what to fix.
+    #[tokio::test]
+    async fn auth_failure_after_a_drop_stops_trying() {
+        let d = crate::scratch::Daemon::start("af").await;
+        let at = Scratch::new("a");
+        let clock = Arc::new(FakeClock::default());
+        let mut ssh = fake_ssh(&at, &d.dir);
+        // Under an hour of fake time: a loop that kept trying would end
+        // in seconds, with the count to show it.
+        ssh.pace = fake_pace(&clock, Duration::from_secs(3600));
+        let (post, mut told) = window();
+        let (_keys, commands) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(drive(
+            post,
+            commands,
+            80,
+            24,
+            Launch::Named("af".into()),
+            true,
+            Transport::Ssh(ssh),
+        ));
+        let run = async {
+            loop {
+                match told.recv().await {
+                    Some(UserEvent::Server(ServerMsg::Attached { .. })) => break,
+                    Some(UserEvent::Disconnected(why)) => panic!("gave up: {why}"),
+                    None => panic!("drive ended"),
+                    _ => {}
+                }
+            }
+            std::fs::write(
+                at.0.join("says"),
+                "me@box: Permission denied (publickey).\n",
+            )
+            .unwrap();
+            assert_eq!(unsafe { libc::kill(at.ssh_pid(), libc::SIGKILL) }, 0);
+            let mut retried = 0;
+            let why = loop {
+                match told.recv().await {
+                    Some(UserEvent::Disconnected(why)) => break why,
+                    Some(UserEvent::RemoteRetry(_)) => retried += 1,
+                    None => panic!("drive ended without a word"),
+                    _ => {}
+                }
+            };
+            // drive is over: nothing is left to run ssh again.
+            task.await.unwrap().unwrap();
+            (why, retried)
+        };
+        let mut d = d;
+        let (why, retried) = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
+        assert_eq!(
+            at.count(),
+            2,
+            "ssh ran again after the host refused this machine"
+        );
+        assert_eq!(retried, 0, "a refusal was taken for the network");
+        assert_eq!(clock.slept_ms(), [500], "waited past the refusal");
+        assert_eq!(
+            why,
+            "ssh refused this machine (me@box: Permission denied (publickey).); fix access, then close this window and attach again"
+        );
+        assert!(d.alive(), "{}", d.log());
+    }
+
+    /// A host that doesn't answer (the network) is tried again on the
+    /// slowing schedule — every few seconds for a minute, then at most
+    /// once a minute — one ssh per try, until the window gives up.
+    #[tokio::test]
+    async fn network_failure_slows_to_once_a_minute() {
+        let at = Scratch::new("w");
+        std::fs::write(
+            at.0.join("says"),
+            "ssh: connect to host box port 22: Connection refused\n",
+        )
+        .unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let mut ssh = fake_ssh(&at, &at.0);
+        let give_up = Duration::from_secs(15 * 60);
+        ssh.pace = fake_pace(&clock, give_up);
+        let target = Reattach {
+            session: Some("main".into()),
+            cols: 80,
+            rows: 24,
+        };
+        let said = Mutex::new(Vec::new());
+        let retrying = |why: &str| said.lock().unwrap().push(why.to_string());
+        let lost = tokio::time::timeout(
+            Duration::from_secs(60),
+            reconnect_ssh(&ssh, &target, &retrying),
+        )
+        .await
+        .expect("timed out");
+        let Err(Lost { why, .. }) = lost else {
+            panic!("connected to nothing")
+        };
+        assert_eq!(
+            why.to_string(),
+            "no answer for 15 minutes (ssh me@box: ssh: connect to host box port 22: Connection refused); close this window and attach again"
+        );
+        let slept = clock.slept_ms();
+        assert_eq!(slept, schedule(give_up), "not the schedule");
+        assert_eq!(at.count(), slept.len(), "one ssh per wait");
+        assert_eq!(said.lock().unwrap().len(), slept.len());
+        // After the first minute, a minute apart.
+        let mut t = 0;
+        let late: Vec<u64> = slept
+            .iter()
+            .filter(|&&ms| {
+                t += ms;
+                t > 62_500
+            })
+            .copied()
+            .collect();
+        assert_eq!(&late[..3], [10_000, 20_000, 40_000]);
+        assert!(late[3..].iter().all(|&ms| ms == 60_000), "{late:?}");
+        assert!(slept.len() < 40, "{} tries in 15 minutes", slept.len());
+        assert!(reaped(at.ssh_pid()), "ssh left behind");
+    }
+
+    /// A key in the window while it is down tries at once — but never
+    /// more than once a second, however fast the keys come.
+    #[tokio::test]
+    async fn a_key_tries_now_but_at_most_once_a_second() {
+        let at = Scratch::new("k");
+        std::fs::write(
+            at.0.join("says"),
+            "ssh: connect to host box port 22: Operation timed out\n",
+        )
+        .unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let mut ssh = fake_ssh(&at, &at.0);
+        ssh.pace = fake_pace(&clock, Duration::from_secs(60));
+        let poke = ssh.poke();
+        let target = Reattach::default();
+        // A key held down: a poke before every wait.
+        let retrying = |_: &str| poke.notify_one();
+        poke.notify_one();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(20),
+            reconnect_ssh(&ssh, &target, &retrying),
+        )
+        .await;
+        assert!(
+            ended.is_ok(),
+            "a held key ran ssh without pause: {} runs",
+            at.count()
+        );
+        let slept = clock.slept_ms();
+        // The first poke had no try before it: straight in. Every later
+        // one waits out the rest of the second since the last try.
+        assert!(slept.iter().all(|&ms| ms == 1000), "{slept:?}");
+        assert_eq!(at.count(), slept.len() + 1);
     }
 }

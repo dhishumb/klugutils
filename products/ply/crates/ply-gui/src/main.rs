@@ -7,6 +7,7 @@ use winit::event_loop::{ControlFlow, EventLoop};
 mod age;
 mod app;
 mod app_bundle;
+mod bridge;
 mod cli;
 mod client;
 mod copy_mode;
@@ -32,8 +33,11 @@ mod osc52;
 mod palette;
 mod peek;
 mod quad;
+mod remote;
 mod render;
 mod restart;
+#[cfg(test)]
+mod scratch;
 mod selection;
 mod sidebar;
 mod spawn_plyd;
@@ -84,9 +88,11 @@ fn main() -> Result<()> {
     }
     // After flag handling so `--version` / `--help` never touch $HOME.
     // Nor does `config-template`: the installer runs it to write a config.
+    // Nor `__bridge`: a remote window's way in, whose stderr is what that
+    // window shows when it can't get through.
     if !matches!(
         args.get(1).map(|s| s.as_str()),
-        Some("--version" | "-V" | "--help" | "-h" | "config-template")
+        Some("--version" | "-V" | "--help" | "-h" | "config-template" | "__bridge")
     ) {
         // Files never moved to ~/.klugutils/data/ply: say where they are,
         // once, and carry on with the new folder (nothing is moved here).
@@ -102,15 +108,45 @@ fn main() -> Result<()> {
         eprintln!("ply: no window opened from a script; `ply attach <name>` opens one");
         std::process::exit(2);
     }
-    let is_gui_launch = matches!(args.get(1).map(|s| s.as_str()), None | Some("attach"));
-    if is_gui_launch && !foreground && detach_from_shell(&args[1..])? {
-        // Typed in a terminal: say it there too, when a running plyd has
-        // its saved sessions locked (none is started to find out; the
-        // window says it either way).
-        if cli::locked_if_running(std::time::Duration::from_secs(2)) == Some(true) {
-            eprintln!("{}", locked::CLI_LINE);
+    refuse_host_elsewhere(&args)?;
+    let attach = match args.get(1).map(String::as_str) {
+        Some("attach") => Some(AttachArgs::parse(&args[2..])?),
+        _ => None,
+    };
+    // A remote window's host, resolved before anything is opened: a bad
+    // one is said here, not in a window.
+    let remote = match attach.as_ref().and_then(|a| a.host.as_deref()) {
+        Some(name) => {
+            let cfg = ply_config::load(&ply_config::default_path());
+            Some(
+                remote::resolve(name, &cfg.remote)
+                    .map_err(|e| anyhow::anyhow!("ply attach: {e}"))?,
+            )
         }
-        return Ok(());
+        None => None,
+    };
+    let is_gui_launch = matches!(args.get(1).map(|s| s.as_str()), None | Some("attach"));
+    if is_gui_launch && !foreground {
+        // Typed in a terminal, a remote attach is tried here first, so
+        // that what stops it (another release, no plyd there, ssh's own
+        // error) is said in the terminal, not only in a window.
+        if let Some(host) = &remote
+            && typed_in_a_shell()
+        {
+            check_remote(host)?;
+        }
+        if detach_from_shell(&args[1..])? {
+            // Typed in a terminal: say it there too, when a running plyd
+            // has its saved sessions locked (none is started to find out;
+            // the window says it either way). This machine's plyd: not a
+            // remote window's business.
+            if remote.is_none()
+                && cli::locked_if_running(std::time::Duration::from_secs(2)) == Some(true)
+            {
+                eprintln!("{}", locked::CLI_LINE);
+            }
+            return Ok(());
+        }
     }
     match args.get(1).map(|s| s.as_str()) {
         Some("ls") | Some("list") => {
@@ -130,9 +166,13 @@ fn main() -> Result<()> {
         Some("window") => heal::window(&args[2..]),
         // `ply run --keep`'s wrapper, run inside the pane; not for people.
         Some("__keep") => std::process::exit(cli::keep(&args[2..])?),
+        // A remote window's far end, run by its ssh; not for people.
+        Some("__bridge") => std::process::exit(bridge::main()),
         Some("attach") => {
-            let name = args.get(2).cloned().unwrap_or_else(|| "default".into());
-            run_gui_with_mode(client::Launch::Named(name), StartupMode::AutoAttach)
+            let name = attach
+                .and_then(|a| a.session)
+                .unwrap_or_else(|| "default".into());
+            run_gui_with_mode(client::Launch::Named(name), StartupMode::AutoAttach, remote)
         }
         Some("rename") => {
             let old = args
@@ -270,7 +310,7 @@ fn main() -> Result<()> {
                     client::Launch::Bare(load_last_session().unwrap_or_else(|| "default".into()))
                 }
             };
-            run_gui_with_mode(launch, StartupMode::AutoAttach)
+            run_gui_with_mode(launch, StartupMode::AutoAttach, None)
         }
     }
 }
@@ -349,6 +389,9 @@ fn print_help() {
         "    ply                       open the last-used session (or $PLY_SESSION) in a new window; another window on it: one with none"
     );
     println!("    ply attach <name>         attach to / create a named session");
+    println!(
+        "    ply attach --host <host> [name]  a window on another computer's session, over ssh (its plyd already running, the same ply release on both); <host>: a name in [remote] hosts or an ssh destination"
+    );
     println!(
         "    ply -f | --foreground …   run the window attached to this terminal (logs on stderr)"
     );
@@ -849,7 +892,84 @@ pub enum StartupMode {
     AutoAttach,
 }
 
-fn run_gui_with_mode(launch: client::Launch, _mode: StartupMode) -> Result<()> {
+/// `ply attach [--host <host>] [name]`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct AttachArgs {
+    host: Option<String>,
+    session: Option<String>,
+}
+
+impl AttachArgs {
+    fn parse(args: &[String]) -> Result<Self> {
+        const USAGE: &str = "usage: ply attach [--host <host>] [name]";
+        let mut out = Self::default();
+        let mut it = args.iter();
+        while let Some(a) = it.next() {
+            let host = if a == "--host" {
+                Some(it.next().cloned().ok_or_else(|| anyhow::anyhow!(USAGE))?)
+            } else {
+                a.strip_prefix("--host=").map(String::from)
+            };
+            match host {
+                Some(_) if out.host.is_some() => bail!("ply attach: --host given twice"),
+                Some(h) => out.host = Some(h),
+                None if out.session.is_none() => out.session = Some(a.clone()),
+                None => bail!("ply attach: one session name only ({USAGE})"),
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// `--host` is `ply attach`'s alone: a command that talks to plyd would
+/// otherwise talk to this machine's, quietly. Words after `--` are a
+/// command's own (`ply run -- ssh --host …`), and so is `ply send`'s text
+/// after the session.
+fn refuse_host_elsewhere(args: &[String]) -> Result<()> {
+    let Some(cmd) = args.get(1).map(String::as_str) else {
+        return Ok(());
+    };
+    if matches!(cmd, "attach" | "__bridge" | "__keep") {
+        return Ok(());
+    }
+    let is_host = |a: &String| a == "--host" || a.starts_with("--host=");
+    let has_host = if cmd == "send" {
+        args[2..]
+            .iter()
+            .take_while(|a| a.starts_with('-'))
+            .any(is_host)
+    } else {
+        args[2..].iter().take_while(|a| *a != "--").any(is_host)
+    };
+    if has_host {
+        bail!(
+            "ply {cmd}: --host is for `ply attach` only; run `ply {cmd}` on that host (ssh <host> ply {cmd} …)"
+        );
+    }
+    Ok(())
+}
+
+/// A person at a terminal typed this (not the app shim, a script or the
+/// window manager): what `detach_from_shell` hands off from.
+fn typed_in_a_shell() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdin().is_terminal() && std::env::var_os("PLY_FOREGROUND").is_none()
+}
+
+/// Try the remote host once from the terminal; refuse there, with why.
+fn check_remote(host: &remote::Host) -> Result<()> {
+    if let Err(why) = client::preflight(host) {
+        eprintln!("ply: can't attach to {}: {why}", host.label);
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_gui_with_mode(
+    launch: client::Launch,
+    _mode: StartupMode,
+    remote: Option<remote::Host>,
+) -> Result<()> {
     let config_path = ply_config::default_path();
     let config = Arc::new(ply_config::load(&config_path));
     // config.example.toml beside the config, when this build's template
@@ -897,6 +1017,17 @@ fn run_gui_with_mode(launch: client::Launch, _mode: StartupMode) -> Result<()> {
         tracing::warn!(error = ?e, "no `ply window heal` for this window");
     }
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    // This machine's plyd, or another's over ssh: a remote window never
+    // starts, stops, swaps or follows a daemon.
+    let (transport, label) = match remote {
+        Some(host) => {
+            let label = host.label.clone();
+            let ssh = client::Ssh::new(host);
+            let poke = ssh.poke();
+            (client::Transport::Ssh(ssh), Some((label, poke)))
+        }
+        None => (client::Transport::Unix(client::daemon_socket_path()), None),
+    };
 
     std::thread::Builder::new()
         .name("ply-client".into())
@@ -918,12 +1049,66 @@ fn run_gui_with_mode(launch: client::Launch, _mode: StartupMode) -> Result<()> {
                 INITIAL_ROWS,
                 launch,
                 true, // always auto-attach
+                transport,
             )) {
                 tracing::error!(error = ?e, "client task exited");
             }
         })?;
 
-    let mut app = App::new(commands_tx, config, proxy_for_app);
+    let mut app = App::new(commands_tx, config, proxy_for_app, label);
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(s: &str) -> Vec<String> {
+        s.split_whitespace().map(String::from).collect()
+    }
+
+    #[test]
+    fn attach_takes_a_host_and_a_session_in_either_order() {
+        let parse = |s: &str| AttachArgs::parse(&words(s));
+        assert_eq!(parse("").unwrap(), AttachArgs::default());
+        assert_eq!(parse("work").unwrap().session.as_deref(), Some("work"));
+        for s in ["--host mini work", "work --host mini", "--host=mini work"] {
+            let a = parse(s).unwrap();
+            assert_eq!(
+                (a.host.as_deref(), a.session.as_deref()),
+                (Some("mini"), Some("work")),
+                "{s}"
+            );
+        }
+        assert!(parse("--host").is_err());
+        assert!(parse("--host a --host b").is_err());
+        assert!(parse("one two").is_err());
+    }
+
+    /// `--host` anywhere but `ply attach` is refused, never quietly sent
+    /// to this machine's plyd; a command's own words are left alone.
+    #[test]
+    fn host_is_for_attach_only() {
+        let check = |s: &str| refuse_host_elsewhere(&words(&format!("ply {s}")));
+        for s in [
+            "ls --host mini",
+            "delete main --host mini",
+            "rename a b --host=mini",
+            "send --host mini main hi",
+            "run main --host mini -- top",
+            "daemon stop --host mini",
+        ] {
+            let e = check(s).expect_err(s).to_string();
+            assert!(e.contains("--host is for `ply attach` only"), "{e}");
+        }
+        for s in [
+            "attach --host mini",
+            "send main ssh --host mini",
+            "run main -- ssh --host mini",
+            "ls",
+        ] {
+            assert!(check(s).is_ok(), "{s}");
+        }
+    }
 }

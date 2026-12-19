@@ -41,6 +41,27 @@ Two long-running processes plus on-demand workers:
 - **ply-ai** is just another process the daemon spawns into a pane.
   No special integration — the GUI uses the existing `SplitPane`
   protocol with a `cmd` override.
+- **Remote windows** (`ply attach --host H`): the window's transport is
+  `ssh -T -o BatchMode=yes … H ply __bridge` instead of the Unix socket
+  (`client::Transport`); the frames are the same. `ply __bridge`
+  (`bridge.rs`) on H reads the window's `Hello` and refuses with one
+  `Error` frame, before connecting, unless the window, the bridge and the
+  running plyd are one release: plyd publishes `<version> <protocol>`
+  in `version` beside its socket at start and after a hot-swap adopt,
+  and removes it on shutdown (a file older than the socket is a dead
+  daemon's and is not trusted). A mismatched `Hello` must never reach a
+  plyd, which would step aside. Past the gate the bridge copies bytes
+  both ways, adding none. A remote window never starts, stops, swaps or
+  follows a daemon, never touches this machine's attach lock,
+  open-windows record or last session, and refuses the actions that read
+  this machine's disk for a remote pane (`remote::refusal`). A dropped
+  link reconnects with one ssh at a time (`client::remote_delay`: 0.5 s
+  doubling to 5 s for the first minute, then to one a minute, for up to
+  a day; a key in the window tries now, once a second at most) and
+  re-attaches the same session. A refusal is final: the bridge's, and
+  ssh's own when it reads as an authentication or host-key failure
+  (`remote::ssh_failure`), so a revoked key is one failed login on the
+  other machine, not thousands.
 
 ## Crate map
 
