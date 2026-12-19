@@ -1012,7 +1012,7 @@ Hosts no phishing or malware warning stops: not the block lists, not the look-al
 
 ### completion.cmd_history_max_items
 
-Number of commands to save in the command history. 0: no history / -1: unlimited
+Number of commands to save in the command history. 0: no history / -1: up to 5000.
 
 - Type: `Int`
 - Default: `100`
@@ -1203,7 +1203,7 @@ Automatically abort insecure (HTTP) downloads originating from secure (HTTPS) pa
 
 ### downloads.remove_finished
 
-Duration (in milliseconds) to wait before removing finished downloads. If set to -1, downloads are never removed.
+Duration (in milliseconds) to wait before removing finished downloads. If set to -1, a finished download stays in the list for a day; the list keeps at most 200 finished ones whatever the value.
 
 - Type: `Int`
 - Default: `-1`
@@ -1918,7 +1918,7 @@ Force pinned tabs to stay at fixed URL.
 
 ### tabs.undo_stack_size
 
-Number of closed tabs (per window) and closed windows to remember for :undo (-1 for no maximum).
+Number of closed tabs (per window) and closed windows to remember for :undo (-1: up to 1000). A closed tab not restored within a day is forgotten.
 
 - Type: `Int`
 - Default: `100`

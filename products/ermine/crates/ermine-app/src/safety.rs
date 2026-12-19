@@ -16,12 +16,18 @@ use ermine_core::safety::lists::{self, Lists};
 use ermine_core::safety::lookalike::{self, Targets};
 use ermine_core::safety::{Kind, signin};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
 
 /// A site visited this many times (all its URLs together) is a look-alike target.
 pub const FREQUENT: u32 = 5;
+
+/// Sites whose visits are counted at most. Past it the least visited of those under
+/// `FREQUENT` go: a target (a site the user really visits) is never dropped for room.
+const MAX_SITES: usize = 50_000;
+/// Look-alike targets from the history at most (the most visited are kept).
+const MAX_FREQUENT: usize = 5_000;
 
 const LOOKALIKE: &str = "content.safety.lookalike";
 
@@ -32,8 +38,9 @@ struct Shared {
     allow: Vec<String>,
     /// `content.safety.signin_hosts` as written.
     signin_hosts: Vec<String>,
-    /// "Continue once" this run: (host, what was waived).
-    exempt: HashSet<(String, Kind)>,
+    /// "Continue once": (host, what was waived), with when, for a day at most
+    /// (`ermine_core::aging`) and `MAX_EXEMPT` at once.
+    exempt: HashMap<(String, Kind), std::time::Instant>,
 }
 
 static SHARED: LazyLock<RwLock<Shared>> = LazyLock::new(|| RwLock::new(Shared::default()));
@@ -46,8 +53,10 @@ struct Nav {
     patterns: Option<Config>,
     /// `content.retention.keep` as sites.
     keep: Vec<String>,
-    /// Visits per site (by hash of the registrable domain) from the history.
-    visits: HashMap<u64, u32>,
+    /// Visits per site (by hash of the registrable domain) from the history, with when
+    /// the site was last counted. At most `MAX_SITES`; a site under `FREQUENT` visits
+    /// unvisited for a day is released (`sweep_visits`), a frequent one never is.
+    visits: HashMap<u64, (u32, std::time::Instant)>,
     /// Sites visited `FREQUENT` times or more.
     frequent: Vec<String>,
     targets: Targets,
@@ -139,11 +148,18 @@ pub fn history_loaded<'a>(entries: impl Iterator<Item = (&'a str, u32)>) {
         *visits.entry(h).or_default() += n;
         sites.entry(h).or_insert(site);
     }
-    let frequent: Vec<String> = visits
+    let mut frequent: Vec<(u32, String)> = visits
         .iter()
         .filter(|(_, n)| **n >= FREQUENT)
-        .filter_map(|(h, _)| sites.get(h).cloned())
+        .filter_map(|(h, n)| sites.get(h).map(|s| (*n, s.clone())))
         .collect();
+    frequent.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    frequent.truncate(MAX_FREQUENT);
+    let frequent: Vec<String> = frequent.into_iter().map(|(_, s)| s).collect();
+    let now = std::time::Instant::now();
+    let mut visits: HashMap<u64, (u32, std::time::Instant)> =
+        visits.into_iter().map(|(h, n)| (h, (n, now))).collect();
+    bound_visits(&mut visits);
     tracing::debug!(
         sites = visits.len(),
         frequent = frequent.len(),
@@ -167,13 +183,52 @@ pub fn visited(url: &str) {
     }
     NAV.with(|n| {
         let mut n = n.borrow_mut();
-        let count = n.visits.entry(lists::hash(&site)).or_default();
-        *count += 1;
-        if *count == FREQUENT {
+        let now = std::time::Instant::now();
+        let entry = n.visits.entry(lists::hash(&site)).or_insert((0, now));
+        entry.0 += 1;
+        entry.1 = now;
+        let count = entry.0;
+        if count == FREQUENT && n.frequent.len() < MAX_FREQUENT {
             n.targets.add(&site, true);
             n.frequent.push(site);
         }
+        if n.visits.len() > MAX_SITES {
+            bound_visits(&mut n.visits);
+        }
     });
+}
+
+/// Keep `visits` at most `MAX_SITES` (down to 90%, so the next sites do not each cost a
+/// scan): the least visited under `FREQUENT` go first, the least recently counted among
+/// equals. Frequent sites are never dropped.
+fn bound_visits(visits: &mut HashMap<u64, (u32, std::time::Instant)>) {
+    if visits.len() <= MAX_SITES {
+        return;
+    }
+    let target = MAX_SITES * 9 / 10;
+    let mut rare: Vec<(u32, std::time::Instant, u64)> = visits
+        .iter()
+        .filter(|(_, (n, _))| *n < FREQUENT)
+        .map(|(h, (n, t))| (*n, *t, *h))
+        .collect();
+    rare.sort();
+    let extra = visits.len().saturating_sub(target).min(rare.len());
+    for (_, _, h) in &rare[..extra] {
+        visits.remove(h);
+    }
+}
+
+/// The one-day rule for the visit counts: a site counted fewer than `FREQUENT` times and
+/// not visited for a day is released (counted again from its next visit); targets stay.
+/// How many went.
+pub fn sweep_visits(now: std::time::Instant) -> usize {
+    NAV.with(|n| {
+        let mut n = n.borrow_mut();
+        let before = n.visits.len();
+        n.visits
+            .retain(|_, (c, t)| *c >= FREQUENT || !ermine_core::aging::expired(*t, now));
+        before - n.visits.len()
+    })
 }
 
 /// The history was cleared.
@@ -218,17 +273,52 @@ pub fn signin_hosts() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// "Continue once": `kind` is waived for `host` until Ermine quits.
+/// "Continue once" waivers held at most; past it the oldest goes.
+const MAX_EXEMPT: usize = 256;
+
+/// "Continue once": `kind` is waived for `host` until Ermine quits, or for a day (the
+/// one-day rule: [`sweep`] releases it, and the warning comes again).
 pub fn exempt(host: &str, kind: Kind) {
+    exempt_at(host, kind, std::time::Instant::now());
+}
+
+fn exempt_at(host: &str, kind: Kind, now: std::time::Instant) {
     if let Ok(mut s) = SHARED.write() {
-        s.exempt.insert((host.to_string(), kind));
+        s.exempt.insert((host.to_string(), kind), now);
+        while s.exempt.len() > MAX_EXEMPT {
+            let Some(oldest) = s
+                .exempt
+                .iter()
+                .min_by_key(|(_, t)| **t)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            s.exempt.remove(&oldest);
+        }
     }
 }
 
 pub fn exempted(host: &str, kind: Kind) -> bool {
     SHARED
         .read()
-        .is_ok_and(|s| s.exempt.contains(&(host.to_string(), kind)))
+        .is_ok_and(|s| s.exempt.contains_key(&(host.to_string(), kind)))
+}
+
+/// The one-day rule for the waivers: those given a day ago go. How many went.
+pub fn sweep(now: std::time::Instant) -> usize {
+    let Ok(mut s) = SHARED.write() else {
+        return 0;
+    };
+    let before = s.exempt.len();
+    s.exempt
+        .retain(|_, t| !ermine_core::aging::expired(*t, now));
+    before - s.exempt.len()
+}
+
+/// Waivers held now (`ermine://version`).
+pub fn exempt_count() -> usize {
+    SHARED.read().map_or(0, |s| s.exempt.len())
 }
 
 /// What a navigation check found.
@@ -269,7 +359,7 @@ pub fn navigation(url: &str, main_frame: bool) -> Verdict {
             return Verdict::Go;
         }
         if !s.lists.all().is_empty()
-            && !s.exempt.contains(&(host.clone(), Kind::List))
+            && !s.exempt.contains_key(&(host.clone(), Kind::List))
             && let Some(hit) = s.lists.url(url)
         {
             if !main_frame {
@@ -278,7 +368,7 @@ pub fn navigation(url: &str, main_frame: bool) -> Verdict {
             let list = s.lists.all()[hit.0].title.clone();
             return Verdict::Warn(host, Found::List { list });
         }
-        if !main_frame || s.exempt.contains(&(host.clone(), Kind::Lookalike)) {
+        if !main_frame || s.exempt.contains_key(&(host.clone(), Kind::Lookalike)) {
             return Verdict::Go;
         }
     }
@@ -327,7 +417,7 @@ pub fn block_subresource(url: &str) -> bool {
     }
     s.lists.host(host).is_some()
         && !spared(&s, host)
-        && !s.exempt.contains(&(host.to_string(), Kind::List))
+        && !s.exempt.contains_key(&(host.to_string(), Kind::List))
 }
 
 /// What the lists hold, for `ermine://security`: (source, title, hosts, URLs, updated,
@@ -465,6 +555,50 @@ mod tests {
 
     /// The tests that set the global lists take turns.
     static SHARED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The visit counts behind the look-alike targets: a rarely visited site goes after a
+    /// day unvisited, a target (visited `FREQUENT` times) never does, and however many
+    /// sites are visited the map stays under `MAX_SITES` with the targets in it.
+    #[test]
+    fn visit_counts_age_out_and_are_bounded_but_targets_stay() {
+        let urls: Vec<(String, u32)> = vec![
+            ("https://often.com/".into(), 9),
+            ("https://once.com/".into(), 1),
+        ];
+        history_loaded(urls.iter().map(|(u, n)| (u.as_str(), *n)));
+        assert_eq!(lookalike_counts().1, 2);
+        let later = std::time::Instant::now() + ermine_core::aging::MAX_AGE;
+        assert_eq!(sweep_visits(later), 1);
+        assert_eq!(lookalike_counts(), (lookalike_counts().0, 1, 1));
+        for i in 0..(MAX_SITES + 10_000) {
+            visited(&format!("https://site{i}.com/"));
+        }
+        let (_, sites, frequent) = lookalike_counts();
+        assert!(sites <= MAX_SITES, "{sites}");
+        assert_eq!(frequent, 1);
+        NAV.with(|n| assert!(n.borrow().visits.contains_key(&lists::hash("often.com"))));
+    }
+
+    /// A "Continue once" waiver goes after a day (the warning comes again), a newer one
+    /// stays, and however many sites are waived the set stays bounded.
+    #[test]
+    fn waivers_age_out_and_are_bounded() {
+        let _turn = SHARED_TESTS.lock().unwrap();
+        let t0 = std::time::Instant::now();
+        let day = ermine_core::aging::MAX_AGE;
+        exempt_at("old.example", Kind::List, t0);
+        exempt_at("new.example", Kind::List, t0 + day / 2);
+        assert!(exempted("old.example", Kind::List));
+        assert!(sweep(t0 + day) >= 1);
+        assert!(!exempted("old.example", Kind::List));
+        assert!(exempted("new.example", Kind::List));
+        for i in 0..2000 {
+            exempt_at(&format!("s{i}.example"), Kind::Lookalike, t0 + day);
+        }
+        assert!(exempt_count() <= MAX_EXEMPT);
+        sweep(t0 + 10 * day);
+        assert_eq!(exempt_count(), 0);
+    }
 
     fn verdict(url: &str) -> &'static str {
         match navigation(url, true) {

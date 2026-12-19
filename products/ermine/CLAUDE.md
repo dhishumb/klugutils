@@ -61,7 +61,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   picker's argv and output for `fileselect.*`),
   `editor` (which argv `editor.command` runs: the setting, or while it is
   qutebrowser's `gvim` default `$VISUAL`/`$EDITOR` with GUI wait flags, a terminal editor in
-  Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`),
+  Ghostty (macOS) or a Ply tab/st/xterm/alacritty/kitty (Linux), gvim, `open -W -n
+  -t`/`xdg-open` (refused when the file's default application is `Terminal=true`); pure,
+  the shell passes env, `which`, the Ply session and the xdg-open finding, which
+  `process::resolve_editor_with_lookups` gets on a thread),
   `check` (`ermine --check-config`: `Config::load_toml_report`'s typed warnings plus every
   binding's command; `main.rs` only reads the files and prints; the shell reuses
   `binding_problems` to warn at startup about bindings to removed commands), `removed`
@@ -308,6 +311,24 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   CEF's IO/UI thread callbacks can read it. `docs/SSO.md` is the user-facing guide.
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
+  The copy is bounded (`MAX_IN_MEMORY`, the sweep's `KEEP_RECENT`/`KEEP_VISITS`): what it
+  let go of completes through `search_older` (worker, `Completion::add_history`),
+  retention reads sites with `sites`, and `safety::history_loaded` counts the full load
+  before `set_loaded` trims it.
+- `crates/ermine-core/src/aging.rs` + `crates/ermine-app/src/shell/aging.rs` — the one-day
+  rule: every long-lived in-memory structure has a fixed bound and releases what was not
+  used for `MAX_AGE` (24 h). `AgedList`/`AgedMap` take `now` on every call (the clock is
+  injected); the shell's `Sweep` is armed in `after()` (`arm_sweep`, only while
+  `holds_aging`), is one `next_wakeup` deadline, at most hourly, and `sweep_aged(now)`
+  walks every window's structures plus the global ones (`safety::sweep`,
+  `safety::sweep_visits`, `Appearances::sweep`, `History::sweep`). It does no CEF work.
+  The rule is for what is held for convenience, never the user's content: what the user
+  typed or set and has no other copy of (command history, marks, macros) is
+  `AgedList::kept`/`AgedMap::kept`, bounded but never let go for age
+  (`user_made_entries_survive_the_day`). A new long-lived structure gets a bound, a
+  `sweep`, a line in `holds_aging` and a test (released after a day, kept when used,
+  bound after N inserts), or, when the user made it, `kept` and a test that a day-old
+  entry stays.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
   (`_autosave` on quit when `auto_save.session`). A tab with several panes adds
   `panes`/`focused`/`layout`/`ratio`/`masters`; a single-pane tab is written as 0.25 wrote
@@ -535,7 +556,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   watcher writes a sentinel line to stop it. The editor is polled for mtime changes every
   250 ms while it runs (saves apply live) and read once more on a clean exit; an editor that
   exits cleanly within 2 s was a launcher (`xdg-open`, a forking terminal), so polling goes on
-  until 30 min without a change. Editors run with `process::editor_path()` (own `$PATH` plus
+  until 30 min without a change. A terminal that returns at once on purpose (`ply run`,
+  `Terminal::returns_at_once`) runs the editor under `/bin/sh -c DONE_SCRIPT`, which writes
+  its exit status to the `{done}` file `edit_file` fills in; the watcher waits for that
+  file (at most a day) instead. `ply ls --json` is asked only when plyd's socket answers:
+  `ply ls` starts a plyd otherwise. Editors run with `process::editor_path()` (own `$PATH` plus
   the login shell's): a Dock launch has no `$EDITOR` and a bare `$PATH`, so
   `process::read_login_env` asks `$SHELL -lic` once at startup (own session, 5 s cap; skipped
   when `$VISUAL`/`$EDITOR` are set). Ghostty's argv is `open -W -na Ghostty.app --args

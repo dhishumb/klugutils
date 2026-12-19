@@ -4,6 +4,8 @@
 #
 #   cargo xtask bundle && tests/smoke.sh [BUNDLE_DIR]      # default: bundle/
 #   SMOKE_DISPLAY=:98 tests/smoke.sh                       # when :99 is taken
+#   SMOKE_PLY_BIN=DIR tests/smoke.sh                       # DIR has ply and plyd: also
+#                                                          # :config-edit in a Ply tab
 #
 # Starts its own Xvfb and a fresh ERMINE_DIR, prints PASS/FAIL per check and exits non-zero
 # on any failure (with the tail of Ermine's log).
@@ -1899,8 +1901,8 @@ else
     fail "private tab history: tabs $(tab_kinds) ($(tab_count) of $((pt_before + 1))); $(cli eval 'document.body.innerText.match(/\/land\/pt-[a-z]+/g)')"
 fi
 cli :tab-close >/dev/null
-if [[ $(jcli version | pyj '",".join(v["features"])') == "private-tabs,single-window" ]]; then
-    pass "version: features private-tabs, single-window"
+if [[ $(jcli version | pyj '",".join(v["features"])') == "private-tabs,single-window,search-results,hidden-start,search-answers" ]]; then
+    pass "version: features private-tabs, single-window, search-results, hidden-start, search-answers"
 else
     fail "version: features: $(jcli version)"
 fi
@@ -3265,6 +3267,181 @@ fi
 if grep -q 'panicked' "$pw_log"; then
     fail "passwords log has a panic: $(grep -m1 'panicked' "$pw_log")"
 fi
+
+# --- the external editor on Linux (3.15.3): `$EDITOR` a terminal editor opens in a
+# terminal, and with no terminal and a default application that runs in one (megabox's
+# vim.desktop) the statusbar says so instead of xdg-open opening nothing. Ermine's $PATH is
+# a folder of links to the system's programs without any terminal or Ply (never the
+# user's Ply session on megabox); a check links the terminal it wants into it.
+ed_home=$work/edit
+ed_bin=$ed_home/bin
+mkdir -p "$ed_bin" "$ed_home/data/applications" "$ed_home/xdgconfig" "$ed_home/home"
+printf '"content.safety.lists" = []\n"extras.enabled" = false\n' >"$ed_home/config.toml"
+ed_terminals='st xterm alacritty kitty foot wezterm ghostty urxvt x-terminal-emulator ply plyd gvim'
+for dir in /usr/local/bin /usr/bin /bin; do
+    for f in "$dir"/*; do
+        name=${f##*/}
+        [[ -e $ed_bin/$name || " $ed_terminals " == *" $name "* ]] && continue
+        ln -s "$f" "$ed_bin/$name" 2>/dev/null
+    done
+done
+# The "editor": notes the file it got and whether it had a terminal, then edits it (a
+# comment for config.toml, a new URL for edit-url's file); while `block` exists it waits
+# first. Its paths are written in: a Ply pane gets plyd's environment, not Ermine's.
+cat >"$ed_home/fake-editor" <<SH
+#!/bin/sh
+trap 'echo hup >>"$ed_home/mark"; exit 1' HUP
+printf 'file=%s tty=%s\n' "\$1" "\$(tty 2>/dev/null || echo none)" >>"$ed_home/mark"
+while [ -e "$ed_home/block" ]; do sleep 0.2; done
+case \$1 in
+*.toml) printf '\n# edited in a terminal\n' >>"\$1" ;;
+*) printf '%s\n' "$pages/land/edited-url" >"\$1" ;;
+esac
+SH
+chmod +x "$ed_home/fake-editor"
+# A default application for text that runs in a terminal, as vim.desktop does. xdg-mime
+# takes a mimeapps.list default only when its Exec program is installed: `cat` is.
+printf '[Desktop Entry]\nType=Application\nName=Term\nExec=cat %%F\nTerminal=true\nMimeType=text/plain;\n' \
+    >"$ed_home/data/applications/termvim.desktop"
+printf '[Default Applications]\ntext/plain=termvim.desktop\napplication/toml=termvim.desktop\n' \
+    >"$ed_home/xdgconfig/mimeapps.list"
+ed_cli() { ERMINE_DIR=$ed_home cli "$@"; }
+# HOME is a folder of its own, so the Ply check below finds only the Ply it starts there.
+EDITOR=$ed_home/fake-editor VISUAL= HOME=$ed_home/home \
+    PATH=$ed_bin XDG_DATA_HOME=$ed_home/data XDG_CONFIG_HOME=$ed_home/xdgconfig \
+    XDG_CURRENT_DESKTOP= ERMINE_DIR=$ed_home "$bundle/ermine" about:blank ':later 180000 quit' \
+    >>"$ed_home/ermine.log" 2>&1 &
+ed_pid=$!
+ERMINE_DIR=$ed_home retry 60 has_tabs 1
+ed_marked() { grep -q "$1" "$ed_home/mark" 2>/dev/null; }
+# The statusbar messages, through the `message` event: an editor's failure is shown, not
+# logged. ed_said LINE TEXT: a message after line LINE has TEXT.
+ed_msgs=$ed_home/messages.jsonl
+ERMINE_DIR=$ed_home python3 -I -B - "$root/sdks/python" >"$ed_msgs" 2>"$ed_home/messages.err" <<'PY' &
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import ermine
+e = ermine.connect()
+e.on("message")(lambda d: print(json.dumps(d, sort_keys=True), flush=True))
+print(json.dumps({"ready": True}), flush=True)
+e.wait()
+PY
+ed_msgs_pid=$!
+retry 10 grep -q ready "$ed_msgs" || fail ":config-edit: no message subscriber: $(head -c 300 "$ed_home/messages.err")"
+ed_said() { tail -n +$(($1 + 1)) "$ed_msgs" | grep -q "$2"; }
+# A Ply tab comes first, when the run names a Ply build (`SMOKE_PLY_BIN`, a folder with
+# `ply` and `plyd`; skipped otherwise, so a run on megabox never meets the user's Ply). Its
+# plyd and window live in this check's HOME and close with it. The editor runs in a new
+# tab of the live session, Ermine reads the file when the tab's command ends (the done
+# file, `ply run` returns at once), and a tab closed under the editor is a failed edit.
+if [[ -n ${SMOKE_PLY_BIN:-} && -x $SMOKE_PLY_BIN/ply ]]; then
+    ed_ply() { HOME=$ed_home/home PATH=$SMOKE_PLY_BIN:$PATH "$SMOKE_PLY_BIN/ply" "$@"; }
+    ed_ply run edit --new --tab -- /bin/sh -c 'sleep 600' >/dev/null 2>"$ed_home/ply.err"
+    ed_ply_live() { ed_ply ls --json 2>/dev/null | pyj 'any(s["name"] == "edit" and s["live"] for s in v)' | grep -q True; }
+    if retry 30 ed_ply_live; then
+        ln -sf "$SMOKE_PLY_BIN/ply" "$ed_bin/ply"
+        rm -f "$ed_home/mark"
+        n=$(wc -l <"$ed_home/ermine.log")
+        m=$(wc -l <"$ed_msgs")
+        ed_cli :config-edit >/dev/null
+        if retry 20 ed_marked "file=$ed_home/config.toml tty=/dev/pts/" &&
+            retry 10 grep -q "# edited in a terminal" "$ed_home/config.toml" &&
+            ! tail -n +$((n + 1)) "$ed_home/ermine.log" | grep -q "config-edit:" &&
+            ! ed_said "$m" "Editor did quit\|Editor was killed"; then
+            pass ":config-edit: \$EDITOR ran in a new tab of the live Ply session"
+        else
+            fail ":config-edit in Ply: mark '$(cat "$ed_home/mark" 2>/dev/null)'; log: $(tail -n +$((n + 1)) "$ed_home/ermine.log" | grep -m2 'config-edit\|Editor'); ply: $(head -c 300 "$ed_home/ply.err")"
+        fi
+        # The tab closed while the editor still runs: the shell's trap reports 129.
+        touch "$ed_home/block"
+        rm -f "$ed_home/mark"
+        n=$(wc -l <"$ed_home/ermine.log")
+        m=$(wc -l <"$ed_msgs")
+        ed_cli :config-edit >/dev/null
+        ed_pane=
+        if retry 20 ed_marked "tty=/dev/pts/"; then
+            ed_pane=$(ed_ply ls --json | pyj '[p["id"] for s in v for t in s["tabs"] for p in t["panes"] if p["name"] == "ermine edit"][0]')
+            ed_ply close-pane "$ed_pane" --session edit >/dev/null 2>&1
+        fi
+        if [[ -n $ed_pane ]] && retry 15 ed_said "$m" "Editor did quit abnormally (status 129)" &&
+            retry 5 ed_marked "^hup"; then
+            pass ":config-edit in Ply: closing the editor's tab is reported (status 129), and the editor got SIGHUP"
+        else
+            fail ":config-edit in Ply, tab closed: pane '$ed_pane', mark '$(tr '\n' ' ' <"$ed_home/mark" 2>/dev/null)', messages: $(tail -n +$((m + 1)) "$ed_msgs" | head -c 300)"
+        fi
+        rm -f "$ed_home/block" "$ed_bin/ply"
+    else
+        fail ":config-edit in Ply: no live session; $(head -c 300 "$ed_home/ply.err")"
+    fi
+    # The window (`ply attach`) outlives `daemon stop` (Ply 3.29.2): it is this check's own,
+    # so it goes too.
+    ed_ply daemon stop --force >/dev/null 2>&1
+    pkill -f "^$SMOKE_PLY_BIN/ply attach edit" 2>/dev/null
+    ed_ply_gone() { ! pgrep -f "^$SMOKE_PLY_BIN/" >/dev/null; }
+    retry 10 ed_ply_gone || {
+        fail ":config-edit in Ply: still running after the stop: $(pgrep -af "^$SMOKE_PLY_BIN/" | head -3)"
+        pkill -f "^$SMOKE_PLY_BIN/"
+    }
+fi
+ed_tried=
+for term in st xterm alacritty kitty; do
+    path=$(command -v "$term") || continue
+    ed_tried+=" $term"
+    ln -sf "$path" "$ed_bin/$term"
+    rm -f "$ed_home/mark"
+    n=$(wc -l <"$ed_home/ermine.log")
+    m=$(wc -l <"$ed_msgs")
+    ed_cli :config-edit >/dev/null
+    if retry 20 ed_marked "file=$ed_home/config.toml tty=/dev/pts/" &&
+        retry 10 grep -q "# edited in a terminal" "$ed_home/config.toml" &&
+        ! tail -n +$((n + 1)) "$ed_home/ermine.log" | grep -q "config-edit:" &&
+        ! ed_said "$m" "Editor did quit\|Editor was killed"; then
+        pass ":config-edit: \$EDITOR, a terminal editor, ran on config.toml inside $term"
+    else
+        fail ":config-edit in $term: mark '$(cat "$ed_home/mark" 2>/dev/null)'; log: $(tail -n +$((n + 1)) "$ed_home/ermine.log" | grep -m2 'config-edit\|Editor')"
+    fi
+    rm -f "$ed_bin/$term"
+done
+[[ -z $ed_tried ]] && fail ":config-edit: none of st, xterm, alacritty, kitty is installed to run the editor in"
+# edit-url through the same path, in the first terminal found: the URL the editor wrote
+# opens in the tab.
+if [[ -n $ed_tried ]]; then
+    term=${ed_tried# }
+    term=${term%% *}
+    ln -sf "$(command -v "$term")" "$ed_bin/$term"
+    rm -f "$ed_home/mark"
+    ed_cli ":edit-url" >/dev/null
+    if retry 20 ed_marked "tty=/dev/pts/" &&
+        ERMINE_DIR=$ed_home retry 15 eval_is 'location.pathname' '/land/edited-url'; then
+        pass ":edit-url: the URL the terminal editor wrote opened ($term)"
+    else
+        fail ":edit-url in $term: mark '$(cat "$ed_home/mark" 2>/dev/null)', page $(ERMINE_DIR=$ed_home cli eval location.href 2>&1)"
+    fi
+    rm -f "$ed_bin/$term"
+fi
+# No terminal, no gvim, and xdg-open's handler for the file runs in a terminal: an error in
+# the statusbar that says what was tried and what to set; the editor never ran.
+rm -f "$ed_home/mark"
+n=$(wc -l <"$ed_home/ermine.log")
+ed_cli :config-edit >/dev/null
+ed_error() { tail -n +$((n + 1)) "$ed_home/ermine.log" | grep -q "config-edit: no editor found"; }
+if retry 15 ed_error; then
+    line=$(tail -n +$((n + 1)) "$ed_home/ermine.log" | grep -m1 "config-edit: no editor found")
+    if [[ $line == *"no terminal was found"* && $line == *"xdg-open: the default application for "*", termvim.desktop, runs in a terminal"* &&
+        $line == *"set editor.command"* && ! -e $ed_home/mark ]]; then
+        pass ":config-edit with no terminal and a terminal-only default application: the statusbar says why"
+    else
+        fail ":config-edit with no terminal: message '${line#*WARN }', mark $(cat "$ed_home/mark" 2>/dev/null)"
+    fi
+else
+    fail ":config-edit with no terminal: no 'no editor found' message; log: $(tail -n +$((n + 1)) "$ed_home/ermine.log" | grep -m3 -i 'editor')"
+fi
+ed_cli :quit >/dev/null 2>&1
+deadline=$((SECONDS + 15))
+while kill -0 "$ed_pid" 2>/dev/null && ((SECONDS < deadline)); do
+    sleep 0.2
+done
+kill "$ed_msgs_pid" 2>/dev/null
 
 # --- install.sh stops the helpers an earlier Ermine left running from the bundle it
 # replaces (parent gone), and nothing else: fake processes, no CEF (tests/install-sweep.sh).

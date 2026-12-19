@@ -182,16 +182,41 @@ impl Shell {
         });
     }
 
-    /// The editor argv for `what` (`config-edit`, `edit-text`, ...): `editor.command`, or,
-    /// while it is qutebrowser's `gvim` default, `$VISUAL`/`$EDITOR` and the other fallbacks
-    /// of `ermine_core::editor::resolve`. The error names the command and says what to set.
-    pub(super) fn editor_command(&self, what: &str) -> Result<Vec<String>, String> {
+    /// Run `then` with the editor argv for `what` (`config-edit`, `edit-text`, `edit-url`,
+    /// `cmd-edit`) on `file`: `editor.command`, or, while it is qutebrowser's `gvim`
+    /// default, `$VISUAL`/`$EDITOR` and the other fallbacks of
+    /// `ermine_core::editor::resolve`; when there is none, the error (it names the command,
+    /// what was tried and what to set) goes to the statusbar. On Linux the default asks
+    /// other programs (`ply ls --json`, `xdg-mime`): that runs on a thread, each program
+    /// bounded, so a hung one never stops the browser, and `then` runs on the main thread
+    /// once it is known.
+    pub(super) fn with_editor_command(
+        &mut self,
+        what: &'static str,
+        file: Option<std::path::PathBuf>,
+        then: impl FnOnce(&mut Shell, Vec<String>) + Send + 'static,
+    ) {
         let configured = self.core.config.get_str_list("editor.command");
         let env = process::editor_env();
-        let resolved = ermine_core::editor::resolve(&configured, &env, &process::which)
-            .map_err(|e| format!("{what}: {e}"));
-        tracing::debug!(?configured, ?env, ?resolved, "editor");
-        resolved
+        let done = move |s: &mut Shell, resolved: Result<Vec<String>, String>| match resolved {
+            Ok(command) => then(s, command),
+            Err(e) => s.error(format!("{what}: {e}")),
+        };
+        if env.macos || !ermine_core::editor::is_default(&configured) {
+            let resolved = ermine_core::editor::resolve(&configured, &env, &process::which);
+            tracing::debug!(?configured, ?env, ?resolved, "editor");
+            return done(self, resolved);
+        }
+        let spawned = std::thread::Builder::new()
+            .name("editor-lookup".into())
+            .spawn(move || {
+                let resolved =
+                    process::resolve_editor_with_lookups(&configured, env, file.as_deref());
+                super::call_on_main(move |s| done(s, resolved));
+            });
+        if let Err(e) = spawned {
+            self.error(format!("{what}: {e}"));
+        }
     }
 
     /// `edit-text`: the focused field's value goes to the editor; saves write it back.
@@ -226,11 +251,11 @@ impl Shell {
                 });
             });
             let remove = s.core.config.get_bool("editor.remove_file");
-            if let Err(e) = s.editor_command("edit-text").and_then(|command| {
-                process::edit_text(command, &text, caret, remove, on_update, None)
-            }) {
-                s.error(e);
-            }
+            s.with_editor_command("edit-text", None, move |s, command| {
+                if let Err(e) = process::edit_text(command, &text, caret, remove, on_update, None) {
+                    s.error(e);
+                }
+            });
         });
     }
 
@@ -268,12 +293,11 @@ impl Shell {
             s.run_command_line(&format!("open {flags} {new}"), None);
         });
         let remove = self.core.config.get_bool("editor.remove_file");
-        if let Err(e) = self
-            .editor_command("edit-url")
-            .and_then(|command| process::edit_text(command, &url, None, remove, on_update, None))
-        {
-            self.error(e);
-        }
+        self.with_editor_command("edit-url", None, move |s, command| {
+            if let Err(e) = process::edit_text(command, &url, None, remove, on_update, None) {
+                s.error(e);
+            }
+        });
     }
 
     /// `config-edit`: open `config.toml` in the editor; re-source on save unless `--no-source`.
@@ -293,16 +317,23 @@ impl Shell {
                 s.run_command_line("config-source", None);
             }
         });
-        if let Err(e) = self.editor_command("config-edit").and_then(|command| {
-            process::edit_file(command, path, None, &initial, false, on_update, None)
-        }) {
-            self.error(e);
-        }
+        self.with_editor_command("config-edit", Some(path.clone()), move |s, command| {
+            if let Err(e) =
+                process::edit_file(command, path, None, &initial, false, on_update, None)
+            {
+                s.error(e);
+            }
+        });
     }
 
     /// `:spawn --output`: keep the output and show `ermine://spawn-output` in a new tab.
     pub fn show_output_page(&mut self, cmdline: &str, stdout: &str, stderr: &str) {
-        self.spawn_output = Some((cmdline.to_string(), stdout.to_string(), stderr.to_string()));
+        self.spawn_output = Some((
+            std::cell::Cell::new(std::time::Instant::now()),
+            cmdline.to_string(),
+            stdout.to_string(),
+            stderr.to_string(),
+        ));
         let pos = self.new_tab_index(false);
         self.open_tab("ermine://spawn-output", false, pos);
     }

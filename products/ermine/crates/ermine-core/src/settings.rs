@@ -1227,7 +1227,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "Number of commands to save in the command history. 0: no history / -1: unlimited",
+        desc: "Number of commands to save in the command history. 0: no history / -1: up to 5000.",
     },
     SettingSpec {
         name: "completion.height",
@@ -1497,7 +1497,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "Duration (in milliseconds) to wait before removing finished downloads. If set to -1, downloads are never removed.",
+        desc: "Duration (in milliseconds) to wait before removing finished downloads. If set to -1, a finished download stays in the list for a day; the list keeps at most 200 finished ones whatever the value.",
     },
     SettingSpec {
         name: "editor.command",
@@ -2486,7 +2486,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "Number of closed tabs (per window) and closed windows to remember for :undo (-1 for no maximum).",
+        desc: "Number of closed tabs (per window) and closed windows to remember for :undo (-1: up to 1000). A closed tab not restored within a day is forgotten.",
     },
     SettingSpec {
         name: "tabs.wrap",

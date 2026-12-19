@@ -62,6 +62,7 @@ impl Shell {
                 format!("{}\n{}", mark_url(&url), key)
             };
             s.marks.insert(
+                std::time::Instant::now(),
                 id,
                 Mark {
                     url: mark_url(&url),
@@ -82,7 +83,7 @@ impl Shell {
         } else {
             format!("{here}\n{key}")
         };
-        let Some(mark) = self.marks.get(&id).cloned() else {
+        let Some(mark) = self.marks.get(std::time::Instant::now(), &id).cloned() else {
             return self.error(format!("Mark {key} is not set"));
         };
         if mark.url != here {

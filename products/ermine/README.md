@@ -25,7 +25,8 @@ each release.
 - Caret mode, marks, macros, the which-key sheet and a searchable list of every binding.
 - `:spawn`, qutebrowser userscripts, greasemonkey scripts, user stylesheets.
 - Ad blocking (EasyList and host lists), downloads with a progress bar.
-- Your editor for text fields and the config (`$VISUAL`/`$EDITOR`, Ghostty on macOS).
+- Your editor for text fields and the config (`$VISUAL`/`$EDITOR`; a terminal editor in
+  Ghostty on macOS, in a Ply tab or another terminal on Linux).
 - `ermine://` pages: start page, help, bookmarks, tabs, history, settings, log.
 - `config.toml` with per-site overrides, `:set` saved to `autoconfig.toml`,
   `ermine --check-config`.

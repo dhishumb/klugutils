@@ -647,6 +647,12 @@ impl Shell {
              <a href=\"ermine://history?limit=10000\">Show more</a></p>",
             entries.len()
         );
+        if self.history.has_older() {
+            body.push_str(
+                "<p class=\"desc\">Older pages are kept on disk, not in memory: \
+                 <code>:open</code> still completes them.</p>",
+            );
+        }
         if let Err(e) = crate::store::key() {
             body.push_str(&format!(
                 "<p class=\"desc\">History is off: {}</p>",
@@ -968,12 +974,13 @@ impl Shell {
     }
 
     fn page_spawn_output(&self) -> Page {
-        let Some((cmdline, stdout, stderr)) = &self.spawn_output else {
+        let Some((used, cmdline, stdout, stderr)) = &self.spawn_output else {
             return page(
                 "Command output",
                 "<h1>Command output</h1><p class=\"empty\">Nothing has been run with <code>:spawn --output</code> yet.</p>",
             );
         };
+        used.set(std::time::Instant::now());
         let body = format!(
             "<h1>{}</h1><h2>stdout</h2><pre>{}</pre><h2>stderr</h2><pre>{}</pre>",
             esc(cmdline),

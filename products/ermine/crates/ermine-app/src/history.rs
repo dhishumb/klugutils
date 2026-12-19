@@ -4,6 +4,13 @@
 //! thread; the main thread only pushes operations and keeps the in-memory completion list.
 //! The worker exits after `IDLE_EXIT` without work and the next operation starts a new one,
 //! so an idle browser keeps no thread (or open database) for history.
+//!
+//! The in-memory copy is bounded (the one-day rule, `ermine_core::aging`): at most
+//! [`MAX_IN_MEMORY`] URLs, the most recently visited; [`History::sweep`] releases a URL last
+//! visited over a day ago unless it is one of the [`KEEP_RECENT`] most recent or visited
+//! [`KEEP_VISITS`] times. What the copy no longer holds stays in the database: `:open`
+//! completion asks for it there ([`History::search_older`]), and retention reads the sites
+//! from there ([`History::sites`]).
 
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
@@ -13,6 +20,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How long the worker waits for an operation before it exits.
 const IDLE_EXIT: Duration = Duration::from_secs(20);
+
+/// URLs the in-memory copy holds at most (the most recently visited).
+pub const MAX_IN_MEMORY: usize = 20_000;
+/// The sweep keeps this many most recent URLs however old.
+pub const KEEP_RECENT: usize = 2_000;
+/// The sweep keeps a URL visited this many times (the start page's "Most visited").
+pub const KEEP_VISITS: u32 = 5;
+/// Rows an older-history search returns at most.
+pub const OLDER_LIMIT: usize = 200;
 
 /// The running worker's sender, if one runs. The worker takes the lock for its last look
 /// at its queue before it exits, and `send` holds it while it sends, so an operation never
@@ -53,7 +69,25 @@ enum Op {
         matches: UrlFilter,
         done: ForgetDone,
     },
+    /// `(url, title)` of the URLs last visited before `before` whose URL or title contains
+    /// `needle` (lowercased), most recent first, at most `limit`.
+    Search {
+        needle: String,
+        before: i64,
+        limit: usize,
+        done: SearchDone,
+    },
+    /// Every URL with its last visit (retention's start, when the copy is not whole).
+    Urls {
+        done: UrlsDone,
+    },
 }
+
+/// Who hears what an older-history search found: `(url, title)`, most recent first.
+type SearchDone = Box<dyn FnOnce(Vec<(String, String)>) + Send>;
+
+/// Who hears every URL with its last visit.
+type UrlsDone = Box<dyn FnOnce(Vec<(String, i64)>) + Send>;
 
 /// Who hears how many visit rows each forgotten URL had.
 type ForgetDone = Box<dyn FnOnce(Vec<(String, usize)>) + Send>;
@@ -69,6 +103,9 @@ pub struct History {
     /// Completion entries by URL; the worker sends the initial load as `UserEvent::HistoryLoaded`.
     entries: HashMap<String, Entry>,
     pub loaded: bool,
+    /// The newest last visit the copy let go of (0: it holds every URL): the database has
+    /// URLs last visited up to then that the copy does not.
+    released_before: i64,
 }
 
 pub fn now() -> i64 {
@@ -92,6 +129,7 @@ impl History {
             idle,
             entries: HashMap::new(),
             loaded: false,
+            released_before: 0,
         };
         let tx = history.start_worker(None);
         *history.worker.lock().unwrap() = Some(tx);
@@ -127,11 +165,110 @@ impl History {
         *slot = Some(self.start_worker(Some(op)));
     }
 
+    /// The load from the store: the copy keeps the [`MAX_IN_MEMORY`] most recent.
     pub fn set_loaded(&mut self, entries: Vec<Entry>) {
         for e in entries {
             self.entries.insert(e.url.clone(), e);
         }
+        self.bound();
         self.loaded = true;
+    }
+
+    /// Hold the copy to [`MAX_IN_MEMORY`] (down to 90%, so the next visits do not each
+    /// cost a scan): the least recently visited go.
+    fn bound(&mut self) {
+        if self.entries.len() <= MAX_IN_MEMORY {
+            return;
+        }
+        let mut atimes: Vec<i64> = self.entries.values().map(|e| e.atime).collect();
+        let keep = MAX_IN_MEMORY * 9 / 10;
+        let cut_at = atimes.len() - keep;
+        atimes.select_nth_unstable(cut_at);
+        let cut = atimes[cut_at];
+        // Those strictly older than the cut go; ties at the cut stay (a few over `keep`).
+        self.release(|e| e.atime < cut);
+        if self.entries.len() > MAX_IN_MEMORY {
+            // Many ties: by URL among them, so the bound holds whatever the clock did.
+            let mut tied: Vec<String> = self
+                .entries
+                .values()
+                .filter(|e| e.atime == cut)
+                .map(|e| e.url.clone())
+                .collect();
+            tied.sort();
+            let extra = self.entries.len() - keep;
+            for url in tied.into_iter().take(extra) {
+                self.entries.remove(&url);
+            }
+            self.released_before = self.released_before.max(cut);
+        }
+    }
+
+    fn release(&mut self, gone: impl Fn(&Entry) -> bool) -> usize {
+        let before = self.entries.len();
+        let mut newest = self.released_before;
+        self.entries.retain(|_, e| {
+            if gone(e) {
+                newest = newest.max(e.atime);
+                false
+            } else {
+                true
+            }
+        });
+        self.released_before = newest;
+        before - self.entries.len()
+    }
+
+    /// The one-day rule: release the URLs last visited a day before `now` (Unix seconds),
+    /// except the [`KEEP_RECENT`] most recent and those visited [`KEEP_VISITS`] times.
+    /// They stay in the database. How many went.
+    pub fn sweep(&mut self, now: i64) -> usize {
+        let day = ermine_core::aging::MAX_AGE.as_secs() as i64;
+        let old = |e: &Entry| e.atime <= now - day && e.visits < KEEP_VISITS;
+        if !self.entries.values().any(old) {
+            return 0;
+        }
+        let mut atimes: Vec<i64> = self.entries.values().map(|e| e.atime).collect();
+        let floor = if atimes.len() > KEEP_RECENT {
+            let at = atimes.len() - KEEP_RECENT;
+            *atimes.select_nth_unstable(at).1
+        } else {
+            i64::MIN
+        };
+        self.release(|e| old(e) && e.atime < floor)
+    }
+
+    /// URLs in the in-memory copy.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the database has URLs the copy does not hold.
+    pub fn has_older(&self) -> bool {
+        self.released_before > 0
+    }
+
+    /// Ask the database for URLs the copy no longer holds that match `needle` (what
+    /// `:open` completes); `done` gets them on the worker thread, most recent first.
+    pub fn search_older(
+        &self,
+        needle: &str,
+        done: impl FnOnce(Vec<(String, String)>) + Send + 'static,
+    ) {
+        self.send(Op::Search {
+            needle: needle.to_lowercase(),
+            before: self.released_before + 1,
+            limit: OLDER_LIMIT,
+            done: Box::new(done),
+        });
+    }
+
+    /// Every URL with its last visit, from the database: `done` gets them on the worker
+    /// thread (empty while the store is closed).
+    pub fn sites(&self, done: impl FnOnce(Vec<(String, i64)>) + Send + 'static) {
+        self.send(Op::Urls {
+            done: Box::new(done),
+        });
     }
 
     pub fn visit(&mut self, url: &str, title: &str) {
@@ -149,6 +286,7 @@ impl History {
                 visits,
             },
         );
+        self.bound();
         self.send(Op::Visit {
             url: url.to_string(),
             title: title.to_string(),
@@ -175,6 +313,7 @@ impl History {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.released_before = 0;
         crate::safety::history_cleared();
         self.send(Op::Clear);
     }
@@ -294,6 +433,8 @@ fn worker(open: Opener, rx: mpsc::Receiver<Op>, slot: Slot, idle: Duration, load
             (Some(conn), op) => apply(conn, op),
             // No database: a waiting wipe still hears that nothing was deleted.
             (None, Op::Forget { done, .. }) => done(Vec::new()),
+            (None, Op::Search { done, .. }) => done(Vec::new()),
+            (None, Op::Urls { done }) => done(Vec::new()),
             (None, _) => {}
         }
     }
@@ -338,6 +479,21 @@ fn apply(conn: &Connection, op: Op) {
             done(counts);
             result.map(|_| 0)
         }
+        Op::Search {
+            needle,
+            before,
+            limit,
+            done,
+        } => {
+            let result = search(conn, &needle, before, limit);
+            done(result.as_ref().map(|v| v.clone()).unwrap_or_default());
+            result.map(|_| 0)
+        }
+        Op::Urls { done } => {
+            let result = urls(conn);
+            done(result.as_ref().map(|v| v.clone()).unwrap_or_default());
+            result.map(|_| 0)
+        }
     };
     if let Err(e) = result {
         tracing::warn!("history: {e}");
@@ -372,6 +528,40 @@ fn forget(
     }
     tx.commit()?;
     Ok(counts)
+}
+
+/// The URLs last visited before `before` that match `needle`, most recent first: the
+/// menu's own filter (`item_matches`), so they match as the in-memory ones do.
+fn search(
+    conn: &Connection,
+    needle: &str,
+    before: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT url, title FROM CompletionHistory WHERE last_atime < ?1 \
+         ORDER BY last_atime DESC",
+    )?;
+    let rows = stmt.query_map(params![before], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (url, title) = row?;
+        if ermine_core::completion::item_matches(&url, &title, "", needle) {
+            found.push((url, title));
+            if found.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn urls(conn: &Connection) -> rusqlite::Result<Vec<(String, i64)>> {
+    let mut stmt = conn.prepare("SELECT url, last_atime FROM CompletionHistory")?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    rows.collect()
 }
 
 fn load(conn: &Connection) -> rusqlite::Result<Vec<Entry>> {
@@ -469,6 +659,91 @@ mod tests {
         assert_eq!(h.recent(0).len(), 1);
         assert!(wait_for(|| h.worker.lock().unwrap().is_none()));
         assert_eq!(rows(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn entry(url: &str, atime: i64, visits: u32) -> Entry {
+        Entry {
+            url: url.into(),
+            title: String::new(),
+            atime,
+            visits,
+        }
+    }
+
+    /// The copy holds at most `MAX_IN_MEMORY` URLs, the most recent, however many load.
+    #[test]
+    fn copy_is_bounded() {
+        let dir = std::env::temp_dir().join(format!("ermine-history-bound-{}", std::process::id()));
+        let (open, _) = scratch(&dir);
+        let mut h = History::open_with_idle(open, Duration::from_millis(50));
+        let n = MAX_IN_MEMORY + 5_000;
+        h.set_loaded(
+            (0..n)
+                .map(|i| entry(&format!("https://e{i}.example/"), 1_000 + i as i64, 1))
+                .collect(),
+        );
+        let (len, _) = h.size();
+        assert!(len <= MAX_IN_MEMORY, "{len}");
+        assert!(h.has_older());
+        assert_eq!(
+            h.recent(1)[0].url,
+            format!("https://e{}.example/", n - 1),
+            "the newest stays"
+        );
+        assert!(h.entries().all(|e| e.atime > 1_000 + 4_999));
+        // All the same second: the bound still holds.
+        h.clear();
+        h.set_loaded(
+            (0..n)
+                .map(|i| entry(&format!("https://t{i}.example/"), 7, 1))
+                .collect(),
+        );
+        assert!(h.size().0 <= MAX_IN_MEMORY);
+        assert!(wait_for(|| h.worker.lock().unwrap().is_none()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sweep lets go of URLs last visited a day ago, but keeps the most recent and the
+    /// often visited; those it lets go of still come from the database.
+    #[test]
+    fn sweep_releases_old_urls_which_still_complete() {
+        let dir = std::env::temp_dir().join(format!("ermine-history-sweep-{}", std::process::id()));
+        let (open, _) = scratch(&dir);
+        let mut h = History::open_with_idle(open, Duration::from_millis(50));
+        h.visit("https://old.example/rust", "Old rust page");
+        h.visit("https://often.example/", "often");
+        for _ in 1..KEEP_VISITS {
+            h.visit("https://often.example/", "often");
+        }
+        let later = now() + ermine_core::aging::MAX_AGE.as_secs() as i64;
+        // Fewer than KEEP_RECENT URLs: all stay.
+        assert_eq!(h.sweep(later), 0);
+        for i in 0..KEEP_RECENT {
+            h.entries.insert(
+                format!("https://n{i}.example/"),
+                entry(&format!("https://n{i}.example/"), later, 1),
+            );
+        }
+        assert_eq!(h.sweep(later), 1);
+        assert!(h.entries().all(|e| e.url != "https://old.example/rust"));
+        assert!(h.entries().any(|e| e.url == "https://often.example/"));
+        assert!(h.has_older());
+        // Not swept a minute earlier than a day.
+        let (tx, rx) = mpsc::channel();
+        h.search_older("RUST", move |found| tx.send(found).unwrap());
+        let found = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            found,
+            vec![(
+                "https://old.example/rust".to_string(),
+                "Old rust page".to_string()
+            )]
+        );
+        let (tx, rx) = mpsc::channel();
+        h.sites(move |urls| tx.send(urls).unwrap());
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap().len(), 2);
+        assert!(wait_for(|| h.worker.lock().unwrap().is_none()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

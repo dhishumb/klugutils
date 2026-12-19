@@ -138,6 +138,9 @@ pub fn after_ask(still_covered: bool, holds_focus: bool) -> AfterAsk {
     }
 }
 
+/// Appearances kept at most (one per top-level window that appeared).
+const MAX_APPEARANCES: usize = 64;
+
 #[derive(Debug)]
 struct Appearance {
     top: u32,
@@ -158,6 +161,10 @@ impl Appearances {
     /// was asked for an earlier appearance does not count against this one.
     pub fn appeared(&mut self, top: u32, now: std::time::Instant) {
         self.list.retain(|a| a.top != top);
+        // One per top-level: past the bound (windows closed long ago) the oldest go.
+        if self.list.len() >= MAX_APPEARANCES {
+            self.list.remove(0);
+        }
         self.list.push(Appearance {
             top,
             at: now,
@@ -182,6 +189,25 @@ impl Appearances {
             return Decision::AskUnfullscreen;
         }
         Decision::Yield
+    }
+
+    /// The one-day rule (`ermine_core::aging`): an appearance a day old is released. Past
+    /// [`FRESH`] it decides nothing a missing one would not (both yield), so only a
+    /// closed window's entry, or a stuck `pending`, could stay otherwise. How many went.
+    pub fn sweep(&mut self, now: std::time::Instant) -> usize {
+        let before = self.list.len();
+        self.list
+            .retain(|a| !ermine_core::aging::expired(a.at, now));
+        before - self.list.len()
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
     }
 
     /// The check after a request ran ([`after_ask`]).
@@ -355,5 +381,21 @@ mod tests {
             with_input_hint(&grouped, true),
             vec![65, 1, 0, 0, 0, 0, 0, 0, 0x2a]
         );
+    }
+
+    /// Appearances of windows long closed are released after a day, and the list stays
+    /// bounded however many windows came and went.
+    #[test]
+    fn appearances_age_out_and_are_bounded() {
+        let t0 = std::time::Instant::now();
+        let mut a = Appearances::default();
+        a.appeared(1, t0);
+        a.appeared(2, t0 + ermine_core::aging::MAX_AGE / 2);
+        assert_eq!(a.sweep(t0 + ermine_core::aging::MAX_AGE), 1);
+        assert_eq!(a.len(), 1);
+        for top in 0..10_000 {
+            a.appeared(top, t0);
+        }
+        assert_eq!(a.len(), MAX_APPEARANCES);
     }
 }

@@ -151,6 +151,8 @@ tests/smoke.sh /path/to/bundle               # another bundle directory
 SMOKE_DISPLAY=:98 tests/smoke.sh             # when :99 is taken (megabox)
 VK_DRIVER_FILES=/nonexistent tests/smoke.sh  # the GL (llvmpipe) path
 RUST_LOG=ermine=debug tests/smoke.sh         # more log on failure (default ermine=info)
+SMOKE_PLY_BIN=DIR tests/smoke.sh             # DIR holds ply and plyd: :config-edit in a Ply
+                                             # tab too, in a Ply of the run's own (own HOME)
 ```
 
 It needs `Xvfb`, `python3`, `curl` and coreutils' `timeout`; the key checks need

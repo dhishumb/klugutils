@@ -31,6 +31,7 @@
 //! The developer documentation starts at `docs/dev/README.md`; `docs/dev/ARCHITECTURE.md`
 //! describes how this crate and the shell fit together.
 
+pub mod aging;
 pub mod bookmark_jump;
 pub mod check;
 pub mod chromium;

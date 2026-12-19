@@ -16,7 +16,7 @@ pub struct WindowSlot {
     pub current: usize,
     pub last_tab: Option<u64>,
     pub focus_stack: ermine_core::focusstack::FocusStack<u64>,
-    pub closed_tabs: Vec<SessionTab>,
+    pub closed_tabs: ermine_core::aging::AgedList<SessionTab>,
     pub closing_panes: Vec<Pane>,
     pub state: ui::ChromeState,
     /// All tabs were asked to close; the slot goes away once their browsers are gone.
@@ -394,7 +394,7 @@ impl Shell {
             current: 0,
             last_tab: None,
             focus_stack: ermine_core::focusstack::FocusStack::new(10),
-            closed_tabs: Vec::new(),
+            closed_tabs: ermine_core::aging::AgedList::new(super::UNDO_HARD_CAP),
             closing_panes: Vec::new(),
             state: ui::ChromeState::default(),
             closing: false,
