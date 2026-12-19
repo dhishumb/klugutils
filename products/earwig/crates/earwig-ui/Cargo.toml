@@ -1,0 +1,20 @@
+[package]
+name = "earwig-ui"
+description = "egui widgets for earwig: sortable tables, listener picker, session view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+earwig-core.workspace = true
+egui.workspace = true
+# TableBuilder only; no image loaders.
+egui_extras = { version = "0.36", default-features = false }
+
+[dev-dependencies]
+serde_json.workspace = true
+# tests/glyphs.rs: reads the charmaps of egui's default fonts (the version
+# epaint already uses).
+skrifa = "0.44"

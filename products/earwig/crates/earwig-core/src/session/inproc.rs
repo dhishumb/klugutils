@@ -1,0 +1,527 @@
+//! A launched session's in-process helpers (see [`crate::inproc`]): the
+//! interposer's receiver feeding Traffic and Connections, the Python
+//! agents' server feeding Profile, and the [`InProcessStatus`] that says
+//! what works.
+//!
+//! The sockets must exist before the program starts (it connects while
+//! loading), but the session's hub and connection tracker are made after
+//! it has a pid; [`Late`] holds them once known, and the receiver's sink
+//! waits briefly for them.
+
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use super::Finisher;
+use super::conns::{Tracker, process_name};
+use super::hub::Hub;
+use super::ux::LaunchSpec;
+use crate::aws_ranges::AwsRanges;
+use crate::event::{Event, InProcessStatus, ProbeState};
+use crate::inproc::agent::AgentServer;
+use crate::inproc::receiver::{Receiver, Sink};
+use crate::inproc::{
+    self, AgentHello, DyldPolicy, InProcessOptions, Prepared, dyld_policy, resolve_program,
+};
+use crate::model::{ConnState, Direction, Flow, HostSource, Millis, Protocol, Service};
+use crate::services;
+
+/// How long a program has to load the interposer before the session
+/// says it did not.
+const TRAFFIC_GRACE: Duration = Duration::from_secs(4);
+/// How long until "no Python process connected" (the program may not be
+/// Python at all; a slow `uv run` connects later and flips it).
+const PYTHON_GRACE: Duration = Duration::from_secs(8);
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// What the helpers need from the session, filled in once it exists.
+pub(crate) struct Late {
+    hub: OnceLock<Arc<Hub>>,
+    tracker: OnceLock<Arc<Mutex<Tracker>>>,
+    ranges: Arc<AwsRanges>,
+    proxy_addr: Option<SocketAddr>,
+    status: Mutex<InProcessStatus>,
+    /// Why macOS will ignore the interposer for the program, predicted
+    /// before it starts.
+    predicted: Option<String>,
+    told_traffic: Mutex<bool>,
+}
+
+impl Late {
+    /// The hub, waiting up to 3 s for the session to be made.
+    fn hub(&self) -> Option<&Arc<Hub>> {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(h) = self.hub.get() {
+                return Some(h);
+            }
+            if Instant::now() > until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn tracker(&self) -> Option<&Arc<Mutex<Tracker>>> {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(t) = self.tracker.get() {
+                return Some(t);
+            }
+            if Instant::now() > until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    pub(crate) fn set_tracker(&self, t: Arc<Mutex<Tracker>>) {
+        let _ = self.tracker.set(t);
+    }
+
+    fn publish(&self) {
+        if let Some(h) = self.hub.get() {
+            let s = lock(&self.status).clone();
+            if !h.exited() {
+                h.emit(Event::InProcess(s));
+            }
+        }
+    }
+
+    fn update(&self, f: impl FnOnce(&mut InProcessStatus)) {
+        let changed = {
+            let mut s = lock(&self.status);
+            let before = s.clone();
+            f(&mut s);
+            *s != before
+        };
+        if changed {
+            self.publish();
+        }
+    }
+}
+
+fn exe_name(exe: &str) -> &str {
+    exe.rsplit('/').next().unwrap_or(exe)
+}
+
+struct HubSink {
+    late: Arc<Late>,
+}
+
+impl Sink for HubSink {
+    fn next_flow_id(&self) -> u64 {
+        self.late.hub().map_or(0, |h| h.flow_id())
+    }
+
+    fn skip(&self, _local: SocketAddr, remote: SocketAddr) -> bool {
+        if self.late.proxy_addr == Some(remote) {
+            return true;
+        }
+        self.late.hub().is_some_and(|h| h.is_tap_client(remote))
+    }
+
+    fn opened(
+        &self,
+        pid: u32,
+        local: SocketAddr,
+        remote: SocketAddr,
+        direction: Direction,
+        ts: Millis,
+    ) -> Option<u64> {
+        let hub = self.late.hub()?;
+        let tracker = self.late.tracker()?;
+        {
+            let mut t = lock(&hub.inproc_tuples);
+            if t.len() > 50_000 {
+                t.clear();
+            }
+            t.insert((local, remote));
+        }
+        let (id, changed) =
+            lock(tracker).inprocess_open(pid, local, remote, direction, ts, process_name);
+        for c in changed {
+            hub.emit(Event::Connection(c));
+        }
+        Some(id)
+    }
+
+    fn closed(&self, connection_id: u64, bytes_in: u64, bytes_out: u64, ts: Millis) {
+        let (Some(hub), Some(tracker)) = (self.late.hub(), self.late.tracker()) else {
+            return;
+        };
+        let changed =
+            lock(tracker).capture_update(connection_id, ConnState::Closed, bytes_in, bytes_out, ts);
+        for c in changed {
+            hub.emit(Event::Connection(c));
+        }
+    }
+
+    fn named(&self, connection_id: u64, host: &str, source: HostSource) {
+        let (Some(hub), Some(tracker)) = (self.late.hub(), self.late.tracker()) else {
+            return;
+        };
+        let changed = lock(tracker).set_host(connection_id, host, source);
+        for c in changed {
+            hub.emit(Event::Connection(c));
+        }
+    }
+
+    fn flow(&self, mut f: Flow) {
+        let Some(hub) = self.late.hub() else { return };
+        if hub.stopping() {
+            return;
+        }
+        if f.process.is_none()
+            && let Some(pid) = f.pid
+            && pid != hub.pid
+        {
+            f.process = Some(process_name(pid));
+        }
+        hub.emit(Event::Flow(Box::new(f)));
+    }
+
+    fn hello(&self, pid: u32, _ppid: u32, exe: &str) {
+        let name = exe_name(exe).to_string();
+        let first = {
+            let mut told = lock(&self.late.told_traffic);
+            !std::mem::replace(&mut *told, true)
+        };
+        self.late.update(|s| {
+            let t = &mut s.traffic;
+            if !t.pids.contains(&pid) {
+                t.pids.push(pid);
+            }
+            t.state = ProbeState::Active;
+            t.detail = Some(format!(
+                "requests captured in-process: earwig's interposer runs in {name} (pid {pid}){}",
+                if t.pids.len() > 1 {
+                    format!(" and {} other process(es)", t.pids.len() - 1)
+                } else {
+                    String::new()
+                }
+            ));
+        });
+        if first && let Some(hub) = self.late.hub() {
+            // The requests themselves are seen now: access-log lines
+            // would show them twice.
+            hub.access_rows.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn drops(&self, _pid: u32, messages: u64, _bytes: u64) {
+        self.late
+            .update(|s| s.traffic.dropped = s.traffic.dropped.max(messages));
+    }
+
+    fn service(&self, host: Option<&str>, remote: SocketAddr) -> Option<Service> {
+        services::classify_addr(
+            host,
+            remote.ip(),
+            remote.port(),
+            Protocol::Tcp,
+            Some(&self.late.ranges),
+        )
+    }
+}
+
+/// The helpers set up for one launch, before the program starts.
+pub(crate) struct Launch {
+    pub(crate) prepared: Prepared,
+    pub(crate) late: Arc<Late>,
+    receiver: Arc<Mutex<Option<Receiver>>>,
+    agents: Option<Arc<AgentServer>>,
+}
+
+fn agents_changed(late: &Late, list: Vec<AgentHello>) {
+    let had = !lock(&late.status).python.pids.is_empty();
+    late.update(|s| {
+        let p = &mut s.python;
+        p.pids = list.iter().map(|a| a.pid).collect();
+        if let Some(a) = list.last() {
+            p.state = ProbeState::Active;
+            p.detail = Some(format!(
+                "Python {} (pid {}{}): Profile shows its functions and, on request, its memory (tracemalloc)",
+                a.python,
+                a.pid,
+                if list.len() > 1 {
+                    format!(" and {} other Python process(es)", list.len() - 1)
+                } else {
+                    String::new()
+                }
+            ));
+        } else if had {
+            p.state = ProbeState::Off;
+            p.detail = Some("the Python process ended".into());
+        }
+    });
+}
+
+impl Launch {
+    /// Write the helpers, open the sockets and work out the variables.
+    /// Problems become notes in the status, never a failed launch.
+    pub(crate) fn prepare(
+        opts: &InProcessOptions,
+        spec: &LaunchSpec,
+        reveal: bool,
+        ranges: Arc<AwsRanges>,
+        proxy_addr: Option<SocketAddr>,
+    ) -> Launch {
+        let mut status = InProcessStatus::default();
+        let mut prepared = Prepared::default();
+        let receiver = Arc::new(Mutex::new(None));
+        let mut agents = None;
+        let env_get = |k: &str| -> Option<String> {
+            match &spec.env {
+                Some(env) => env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+                None => std::env::var(k).ok(),
+            }
+        };
+        let cwd = spec.cwd.clone().or_else(|| std::env::current_dir().ok());
+        let predicted = if opts.traffic {
+            let prog = spec.program.to_string_lossy();
+            match resolve_program(&prog, env_get("PATH").as_deref(), cwd.as_deref()) {
+                Some(p) => match dyld_policy(&p) {
+                    DyldPolicy::Ignored(why) => Some(why),
+                    _ => None,
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+        let late = Arc::new(Late {
+            hub: OnceLock::new(),
+            tracker: OnceLock::new(),
+            ranges,
+            proxy_addr,
+            status: Mutex::new(InProcessStatus::default()),
+            predicted: predicted.clone(),
+            told_traffic: Mutex::new(false),
+        });
+        if !opts.any() {
+            return Launch {
+                prepared,
+                late,
+                receiver,
+                agents,
+            };
+        }
+        let helpers = opts.helpers_dir.clone().unwrap_or_else(inproc::helpers_dir);
+        let dir = match inproc::socket_dir() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                let why = format!("cannot create a private socket directory: {e}");
+                status.traffic.state = ProbeState::Unavailable;
+                status.traffic.detail = Some(why.clone());
+                status.python.state = ProbeState::Unavailable;
+                status.python.detail = Some(why);
+                None
+            }
+        };
+        prepared.dir = dir.clone();
+        prepared.project_root = cwd;
+        if let Some(dir) = &dir {
+            if opts.traffic {
+                match inproc::interposer_in(&helpers) {
+                    Ok(dylib) => {
+                        let path = dir.join("ip.sock");
+                        let sink: Arc<dyn Sink> = Arc::new(HubSink {
+                            late: Arc::clone(&late),
+                        });
+                        match Receiver::start(&path, sink, reveal) {
+                            Ok(r) => {
+                                *lock(&receiver) = Some(r);
+                                prepared.ip_sock = Some(path);
+                                prepared.dylib = Some(dylib);
+                                status.traffic.state = ProbeState::Waiting;
+                                status.traffic.detail = Some(match &predicted {
+                                    Some(why) => format!("probably not: {why}"),
+                                    None => {
+                                        "waiting for the program to load earwig's interposer".into()
+                                    }
+                                });
+                            }
+                            Err(e) => {
+                                status.traffic.state = ProbeState::Unavailable;
+                                status.traffic.detail =
+                                    Some(format!("cannot open {}: {e}", path.display()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        status.traffic.state = ProbeState::Unavailable;
+                        status.traffic.detail = Some(e);
+                    }
+                }
+            }
+            if opts.python {
+                match inproc::python_agent_in(&helpers) {
+                    Ok(agent_dir) => {
+                        let path = dir.join("agent.sock");
+                        let l2 = Arc::clone(&late);
+                        match AgentServer::start(
+                            &path,
+                            Box::new(move |list| agents_changed(&l2, list)),
+                        ) {
+                            Ok(s) => {
+                                agents = Some(Arc::new(s));
+                                prepared.agent_sock = Some(path);
+                                prepared.agent_dir = Some(agent_dir);
+                                status.python.state = ProbeState::Waiting;
+                                status.python.detail =
+                                    Some("waiting for a Python process to connect".into());
+                            }
+                            Err(e) => {
+                                status.python.state = ProbeState::Unavailable;
+                                status.python.detail =
+                                    Some(format!("cannot open {}: {e}", path.display()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        status.python.state = ProbeState::Unavailable;
+                        status.python.detail = Some(e);
+                    }
+                }
+            }
+        }
+        // Keep what an agent may already have reported (it cannot have:
+        // nothing runs yet), then the prepared state.
+        *lock(&late.status) = status;
+        Launch {
+            prepared,
+            late,
+            receiver,
+            agents,
+        }
+    }
+
+    /// The program failed to start: release the sockets.
+    pub(crate) fn abandon(self) {
+        if let Some(mut r) = lock(&self.receiver).take() {
+            r.stop();
+        }
+        if let Some(a) = &self.agents {
+            a.stop();
+        }
+        if let Some(d) = &self.prepared.dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+
+    /// The session exists: publish the status, hand the agents to the
+    /// profiler, and return the finisher that flushes the receiver before
+    /// `exited`.
+    pub(crate) fn attach(self, hub: &Arc<Hub>) -> Finisher {
+        let _ = self.late.hub.set(Arc::clone(hub));
+        if let Some(a) = &self.agents {
+            *lock(&hub.agents) = Some(Arc::clone(a));
+        }
+        let any = {
+            let s = lock(&self.late.status);
+            s.traffic.state != ProbeState::Off || s.python.state != ProbeState::Off
+        };
+        if any {
+            self.late.publish();
+        }
+        // Say plainly when the program did not load a helper.
+        let late = Arc::clone(&self.late);
+        let h = Arc::clone(hub);
+        super::spawn_named("earwig-inproc-watch", move || {
+            let started = Instant::now();
+            let mut traffic_done = false;
+            let mut python_done = false;
+            while !(traffic_done && python_done) && !h.stopping() && !h.exited() {
+                std::thread::sleep(Duration::from_millis(100));
+                let el = started.elapsed();
+                if !traffic_done && el >= TRAFFIC_GRACE {
+                    traffic_done = true;
+                    let predicted = late.predicted.clone();
+                    late.update(|s| {
+                        if s.traffic.state == ProbeState::Waiting {
+                            s.traffic.state = ProbeState::Unavailable;
+                            s.traffic.detail = Some(match &predicted {
+                                Some(why) => format!(
+                                    "{why}. Requests to the app are not seen from inside it; use Enable full capture or the tap"
+                                ),
+                                None => "the program has not loaded earwig's interposer (it may clear DYLD_INSERT_LIBRARIES, start through /bin/sh or /usr/bin/env, or be signed with the hardened runtime). Use Enable full capture or the tap"
+                                    .into(),
+                            });
+                        }
+                    });
+                }
+                if !python_done && el >= PYTHON_GRACE {
+                    python_done = true;
+                    late.update(|s| {
+                        if s.python.state == ProbeState::Waiting {
+                            s.python.state = ProbeState::Off;
+                            s.python.detail = Some(
+                                "no Python process has connected (not a Python program, or Python started with -I or -E)"
+                                    .into(),
+                            );
+                        }
+                    });
+                }
+            }
+        });
+        let receiver = Arc::clone(&self.receiver);
+        let agents = self.agents.clone();
+        let dir = self.prepared.dir.clone();
+        let stop_all = move || {
+            if let Some(mut r) = lock(&receiver).take() {
+                r.stop();
+            }
+            if let Some(a) = &agents {
+                a.stop();
+            }
+            if let Some(d) = &dir {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        };
+        let stop_all = Arc::new(Mutex::new(Some(
+            Box::new(stop_all) as Box<dyn FnOnce() + Send>
+        )));
+        let s2 = Arc::clone(&stop_all);
+        hub.on_stop(Box::new(move || {
+            if let Some(f) = lock(&s2).take() {
+                f();
+            }
+        }));
+        Box::new(move || {
+            if let Some(f) = lock(&stop_all).take() {
+                f();
+            }
+        })
+    }
+}
+
+/// The variables for a program started with `prepared`, applied to
+/// `cmd` (after the launch spec's own environment).
+pub(crate) fn apply_env(prepared: &Prepared, spec: &LaunchSpec, cmd: &mut std::process::Command) {
+    let get = |k: &str| -> Option<String> {
+        match &spec.env {
+            Some(env) => env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+            None => std::env::var(k).ok(),
+        }
+    };
+    let (set, unset) = prepared.env(&get);
+    for k in unset {
+        cmd.env_remove(k);
+    }
+    cmd.envs(set);
+}
+
+/// Python agents' processes, for display.
+pub(crate) fn agent_label(a: &AgentHello) -> String {
+    let exe = exe_name(&a.executable);
+    if exe.is_empty() {
+        "python".into()
+    } else {
+        exe.to_string()
+    }
+}

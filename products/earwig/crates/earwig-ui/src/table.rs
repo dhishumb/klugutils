@@ -1,0 +1,919 @@
+//! A sortable, filterable, searchable table over any
+//! [`earwig_core::Tabular`] row type, with pause and clear.
+//!
+//! All sort/filter logic is in `earwig_core::table`; this only draws it.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use earwig_core::table::{SortDir, Tabular};
+use earwig_core::{Query, TableData, now_ms};
+use egui::{RichText, Sense, TextEdit, Ui};
+use egui_extras::{Column, TableBuilder};
+
+use crate::theme::Tone;
+
+/// How a table shows its columns and rows.
+pub struct TableStyle<T: Tabular> {
+    /// Width per column (same order as `T::columns()`). When the window
+    /// is too narrow, low-priority columns hide first (see
+    /// [`TableView::with_priorities`]), then columns of 150 px or more
+    /// shrink (to about a third, at least 110 px; see
+    /// [`TableView::with_min_widths`]); past that the table scrolls
+    /// sideways. The last column takes the remaining space and this is its
+    /// minimum.
+    pub widths: Vec<f32>,
+    /// Optional colour for a cell, by meaning (see [`Tone`]).
+    pub color: fn(&T, T::Column) -> Option<Tone>,
+    /// Text for the details pane of the selected row.
+    pub details: fn(&T) -> String,
+    /// Height of the details pane.
+    pub details_height: f32,
+    /// What the rows are called in the status line ("connections").
+    pub noun: &'static str,
+    /// Rows arrive while the table is shown (connections, logs): offer
+    /// Pause, Clear, Follow and "Arrival order". False for tables filled
+    /// at once (a profile's functions, the heap by type).
+    pub streaming: bool,
+}
+
+/// Which cells start with a badge: its tone and how many bytes of the
+/// cell's text it holds (`usize::MAX`: all of it). The rest of the text
+/// follows in the cell's colour.
+pub type BadgeFn<T> = fn(&T, <T as Tabular>::Column) -> Option<(Tone, usize)>;
+
+/// A cell's hover text, when it has more to say than fits (the full AWS
+/// error code and message behind `400 ConditionalCheckFailed`).
+pub type HoverFn<T> = fn(&T, <T as Tabular>::Column) -> Option<String>;
+
+/// Table state: rows, query, paused buffer, selection.
+pub struct TableView<T: Tabular> {
+    data: TableData<T>,
+    query: Query<T::Column>,
+    filters: HashMap<T::Column, String>,
+    view: Vec<usize>,
+    built_version: Option<u64>,
+    built_layout: Option<u64>,
+    built_query: Option<Query<T::Column>>,
+    built_at: Instant,
+    paused: bool,
+    pending: Vec<T>,
+    selected: Option<u64>,
+    follow: bool,
+    style: TableStyle<T>,
+    /// Columns not shown (and not filtered on).
+    hidden_columns: Vec<T::Column>,
+    /// Rows hidden by Clear (by id); they come back with "Show cleared",
+    /// or when an update for them arrives.
+    cleared: HashSet<u64>,
+    /// How many stored rows `cleared` hides (as of the last rebuild).
+    cleared_count: usize,
+    /// Rows come from a recording: nothing new arrives.
+    recorded: bool,
+    /// Available width the column widths were fitted to.
+    fitted_to: Option<f32>,
+    badge: Option<BadgeFn<T>>,
+    hover: Option<HoverFn<T>>,
+    /// Per column (as `T::columns()`): 0 never hides; when the window is
+    /// too narrow the highest number hides first. Empty: none hide.
+    priority: Vec<u8>,
+    /// Per column: how narrow it may get before the table scrolls
+    /// sideways (0: the default rule).
+    min_widths: Vec<f32>,
+    /// Columns the user turned off in the Columns menu.
+    user_hidden: HashSet<T::Column>,
+    /// Columns the user turned on in the Columns menu: never auto-hidden.
+    forced: HashSet<T::Column>,
+    /// Columns hidden to fit the window in the last frame.
+    auto_hidden: Vec<T::Column>,
+    /// Follow was turned off by selecting a row; deselecting turns it back
+    /// on.
+    follow_held: bool,
+    /// Vertical offset to apply next frame (the pinned scroll bar).
+    pending_vscroll: Option<f32>,
+    /// Where the pinned vertical scroll bar was drawn (sideways scroll).
+    vbar: Option<egui::Rect>,
+    /// A row was just selected: bring it into view next frame (the
+    /// details pane takes room from the bottom).
+    reveal_selected: bool,
+}
+
+/// Rebuild at most this often while rows stream in.
+const REBUILD_EVERY: Duration = Duration::from_millis(200);
+/// Height of the header: the title button and the filter box under it.
+const HEADER_H: f32 = 46.0;
+const ROW_H: f32 = 18.0;
+
+/// Display text for a table cell: the first line of multi-line text, with
+/// a note of how many lines follow (the details pane shows them all).
+pub fn one_line(text: &str) -> String {
+    let text = text.trim_end_matches(['\n', '\r']);
+    match text.split_once('\n') {
+        None => text.to_string(),
+        Some((first, rest)) => {
+            let more = rest.lines().count();
+            format!(
+                "{}  (+{more} line{})",
+                first.trim_end_matches('\r'),
+                if more == 1 { "" } else { "s" }
+            )
+        }
+    }
+}
+
+impl<T: Tabular> TableView<T> {
+    pub fn new(cap: usize, style: TableStyle<T>) -> Self {
+        TableView {
+            data: TableData::new(cap),
+            query: Query::default(),
+            filters: HashMap::new(),
+            view: Vec::new(),
+            built_version: None,
+            built_layout: None,
+            built_query: None,
+            built_at: Instant::now(),
+            paused: false,
+            pending: Vec::new(),
+            selected: None,
+            follow: style.streaming,
+            style,
+            hidden_columns: Vec::new(),
+            cleared: HashSet::new(),
+            cleared_count: 0,
+            recorded: false,
+            fitted_to: None,
+            badge: None,
+            hover: None,
+            priority: Vec::new(),
+            min_widths: Vec::new(),
+            user_hidden: HashSet::new(),
+            forced: HashSet::new(),
+            auto_hidden: Vec::new(),
+            follow_held: false,
+            pending_vscroll: None,
+            vbar: None,
+            reveal_selected: false,
+        }
+    }
+
+    /// Hover text for cells (see [`HoverFn`]).
+    pub fn with_hover(mut self, f: HoverFn<T>) -> Self {
+        self.hover = Some(f);
+        self
+    }
+
+    /// Which columns give way when the window is too narrow, per column
+    /// in `T::columns()` order: 0 stays, higher numbers hide first. Hidden
+    /// columns are listed in the toolbar's Columns menu, where they can be
+    /// turned back on (the table then scrolls sideways).
+    pub fn with_priorities(mut self, p: &[u8]) -> Self {
+        self.priority = p.to_vec();
+        self
+    }
+
+    /// How narrow each column may get before the table hides or scrolls
+    /// (`T::columns()` order; 0 keeps the default rule).
+    pub fn with_min_widths(mut self, w: &[f32]) -> Self {
+        self.min_widths = w.to_vec();
+        self
+    }
+
+    /// Columns hidden to fit the window (as of the last frame drawn).
+    pub fn auto_hidden(&self) -> &[T::Column] {
+        &self.auto_hidden
+    }
+
+    /// Show or hide a column, as the Columns menu does. A column shown
+    /// this way is never hidden to fit.
+    pub fn set_column_shown(&mut self, col: T::Column, shown: bool) {
+        if shown {
+            self.user_hidden.remove(&col);
+            self.forced.insert(col);
+        } else {
+            self.user_hidden.insert(col);
+            self.forced.remove(&col);
+            self.filters.remove(&col);
+            self.query.set_filter(col, String::new());
+        }
+    }
+
+    /// Whether new rows keep the view at the bottom.
+    pub fn is_following(&self) -> bool {
+        self.follow
+    }
+
+    /// The selected row's id.
+    pub fn selected(&self) -> Option<u64> {
+        self.selected
+    }
+
+    /// Select a row (or none), as a click does: selecting stops Follow
+    /// so the row stays in view; clearing the selection resumes it.
+    pub fn select(&mut self, id: Option<u64>) {
+        self.selected = id;
+        self.reveal_selected = id.is_some();
+        if id.is_some() {
+            if self.follow && self.style.streaming {
+                self.follow = false;
+                self.follow_held = true;
+            }
+        } else if self.follow_held {
+            self.follow = true;
+            self.follow_held = false;
+        }
+    }
+
+    /// Where the vertical scroll bar was drawn when the table scrolled
+    /// sideways (kept at the visible right edge). For tests.
+    #[doc(hidden)]
+    pub fn pinned_scrollbar(&self) -> Option<egui::Rect> {
+        self.vbar
+    }
+
+    /// Draw the start of some cells as badges (HTTP methods, status
+    /// codes, log levels); see [`BadgeFn`].
+    pub fn with_badges(mut self, f: BadgeFn<T>) -> Self {
+        self.badge = Some(f);
+        self
+    }
+
+    /// Add or update a row. While paused, rows wait until resume. A row
+    /// hidden by Clear shows again when it is updated.
+    pub fn push(&mut self, row: T) {
+        if self.paused {
+            self.pending.push(row);
+        } else {
+            if !self.cleared.is_empty() && self.cleared.remove(&row.row_id()) {
+                self.cleared_count = self.cleared_count.saturating_sub(1);
+            }
+            self.data.upsert(row);
+        }
+    }
+
+    /// Drop every row (and those waiting while paused).
+    pub fn clear(&mut self) {
+        self.data.clear();
+        self.pending.clear();
+        self.selected = None;
+        self.cleared.clear();
+        self.cleared_count = 0;
+    }
+
+    /// Hide the rows there are now (the toolbar's Clear). Nothing is
+    /// lost: [`TableView::show_cleared`] brings them back.
+    pub fn clear_view(&mut self) {
+        self.cleared
+            .extend(self.data.rows().iter().map(Tabular::row_id));
+        self.cleared
+            .extend(self.pending.iter().map(Tabular::row_id));
+        self.cleared_count = self.data.len();
+        self.selected = None;
+        self.built_query = None;
+    }
+
+    /// Show the rows Clear hid.
+    pub fn show_cleared(&mut self) {
+        self.cleared.clear();
+        self.cleared_count = 0;
+        self.built_query = None;
+    }
+
+    /// Rows hidden by Clear.
+    pub fn cleared_len(&self) -> usize {
+        self.cleared_count
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        if !paused {
+            for r in std::mem::take(&mut self.pending) {
+                self.data.upsert(r);
+            }
+        }
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// The rows come from a recording (a reopened export, a process that
+    /// has ended): no more will arrive, and an empty table says so.
+    pub fn set_recorded(&mut self, recorded: bool) {
+        self.recorded = recorded;
+        if recorded {
+            // Nothing arrives: Pause and Follow mean nothing.
+            self.paused = false;
+            for r in std::mem::take(&mut self.pending) {
+                self.data.upsert(r);
+            }
+            self.follow = false;
+            self.follow_held = false;
+        }
+    }
+
+    /// Leave these columns out (their filters too).
+    pub fn set_hidden_columns(&mut self, cols: &[T::Column]) {
+        for &c in cols {
+            self.filters.remove(&c);
+            self.query.set_filter(c, String::new());
+            if self.query.sort.is_some_and(|(s, _)| s == c) {
+                self.query.sort = None;
+            }
+        }
+        self.hidden_columns = cols.to_vec();
+    }
+
+    pub fn query(&self) -> &Query<T::Column> {
+        &self.query
+    }
+
+    pub fn query_mut(&mut self) -> &mut Query<T::Column> {
+        &mut self.query
+    }
+
+    /// Changes whenever a row is added or updated.
+    pub fn version(&self) -> u64 {
+        self.data.version()
+    }
+
+    /// Rows stored and not hidden by Clear.
+    pub fn len(&self) -> usize {
+        self.data.len().saturating_sub(self.cleared_count)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Rows currently shown, in display order.
+    pub fn visible(&mut self) -> Vec<&T> {
+        self.rebuild(true);
+        self.view.iter().map(|&i| &self.data.rows()[i]).collect()
+    }
+
+    fn rebuild(&mut self, force: bool) {
+        let query_changed = self.built_query.as_ref() != Some(&self.query);
+        let data_changed = self.built_version != Some(self.data.version());
+        // Durations of open rows depend on the clock: refresh once a second
+        // even with no new data.
+        let stale = self.built_at.elapsed() >= Duration::from_secs(1);
+        let due = self.built_at.elapsed() >= REBUILD_EVERY;
+        // Indices shifted (clear, eviction): the old view is invalid now.
+        let relaid = self.built_layout != Some(self.data.layout());
+        if force
+            || relaid
+            || query_changed
+            || (data_changed && due)
+            || (stale && self.query.sort.is_some())
+        {
+            self.view = self.data.select(&self.query, now_ms());
+            if !self.cleared.is_empty() {
+                let rows = self.data.rows();
+                let cleared = &self.cleared;
+                self.view.retain(|&i| !cleared.contains(&rows[i].row_id()));
+                self.cleared_count = rows
+                    .iter()
+                    .filter(|r| cleared.contains(&r.row_id()))
+                    .count();
+            } else {
+                self.cleared_count = 0;
+            }
+            self.built_version = Some(self.data.version());
+            self.built_layout = Some(self.data.layout());
+            self.built_query = Some(self.query.clone());
+            self.built_at = Instant::now();
+        }
+    }
+
+    /// Column widths fitted to `avail`: wide columns give up space first;
+    /// returns the widths (last one is the last column's minimum) and the
+    /// total width the table needs.
+    fn fit_widths(&self, shown: &[usize], avail: f32, spacing: f32) -> (Vec<f32>, f32) {
+        let mut widths: Vec<f32> = shown
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let default = if k + 1 == shown.len() { 80.0 } else { 90.0 };
+                self.style.widths.get(i).copied().unwrap_or(default)
+            })
+            .collect();
+        let mins: Vec<f32> = shown
+            .iter()
+            .zip(&widths)
+            .map(|(&i, &w)| self.min_width(i, w))
+            .collect();
+        let n = widths.len();
+        let total = |w: &[f32]| w.iter().sum::<f32>() + spacing * n as f32;
+        let need = total(&widths);
+        if need > avail && n > 1 {
+            // Every column gives up room down to its minimum (the last one
+            // is the remainder: this is the least it gets).
+            let deficit = need - avail;
+            let shrinkable: f32 = (0..n).map(|k| widths[k] - mins[k]).sum();
+            if shrinkable > 0.0 {
+                let k = (deficit / shrinkable).min(1.0);
+                for j in 0..n {
+                    widths[j] -= (widths[j] - mins[j]) * k;
+                }
+            }
+        }
+        let need = total(&widths);
+        (widths, need)
+    }
+
+    /// How narrow column `i` (preferred width `w`) may get.
+    fn min_width(&self, i: usize, w: f32) -> f32 {
+        match self.min_widths.get(i) {
+            Some(&m) if m > 0.0 => m.min(w),
+            _ if w >= 150.0 => (w * 0.35).max(110.0).min(w),
+            _ => w,
+        }
+    }
+
+    /// The columns to draw in `avail` px: every column not hidden, less
+    /// the low-priority ones that do not fit (see
+    /// [`TableView::with_priorities`]). Wide columns are allowed to shrink
+    /// to about 60% before anything hides, and to their minimum after.
+    fn fit_columns(&mut self, avail: f32, spacing: f32) -> Vec<usize> {
+        let all = T::columns();
+        let mut shown: Vec<usize> = (0..all.len())
+            .filter(|&i| {
+                !self.hidden_columns.contains(&all[i]) && !self.user_hidden.contains(&all[i])
+            })
+            .collect();
+        self.auto_hidden.clear();
+        if self.priority.is_empty() {
+            return shown;
+        }
+        let width = |i: usize| self.style.widths.get(i).copied().unwrap_or(90.0);
+        loop {
+            let n = shown.len();
+            let comfortable: f32 = shown
+                .iter()
+                .map(|&i| {
+                    let w = width(i);
+                    self.min_width(i, w).max(w * 0.6)
+                })
+                .sum::<f32>()
+                + spacing * n as f32;
+            if comfortable <= avail {
+                break;
+            }
+            let victim = shown
+                .iter()
+                .enumerate()
+                .filter(|&(_, &i)| {
+                    self.priority.get(i).copied().unwrap_or(0) > 0 && !self.forced.contains(&all[i])
+                })
+                .max_by_key(|&(k, &i)| (self.priority[i], k))
+                .map(|(k, _)| k);
+            match victim {
+                Some(k) => {
+                    let i = shown.remove(k);
+                    self.auto_hidden.push(all[i]);
+                }
+                None => break,
+            }
+        }
+        shown
+    }
+
+    /// Draw the toolbar (search, pause, clear), the table, and the details
+    /// of the selected row.
+    pub fn show(&mut self, ui: &mut Ui, id_salt: &str) {
+        let all = T::columns();
+        let spacing = ui.spacing().item_spacing;
+        let avail_w = ui.available_width();
+        let shown = self.fit_columns(avail_w, spacing.x);
+        self.toolbar(ui);
+        ui.separator();
+        // A new sort starts at the top (a followed table sits at the bottom).
+        let resorted = self.query.sort.is_some()
+            && (self.built_query.as_ref()).is_some_and(|q| q.sort != self.query.sort);
+        self.rebuild(false);
+
+        let avail_w = ui.available_width();
+        let (widths, need_w) = self.fit_widths(&shown, avail_w, spacing.x);
+        let scrolls_sideways = need_w > avail_w + 1.0;
+        // Refit on a new width and when the set of columns changes.
+        let fit_key = avail_w + shown.len() as f32 * 10_000.0;
+        let refit = self.fitted_to.is_none_or(|w| (w - fit_key).abs() > 0.5);
+        self.fitted_to = Some(fit_key);
+
+        // Heights: header, body, horizontal scroll bar, details pane.
+        let selected_row = self.selected.and_then(|id| self.data.get(id).map(|_| id));
+        if selected_row.is_none() {
+            self.selected = None;
+        }
+        let full_h = ui.available_height();
+        let details_h = if selected_row.is_some() {
+            self.style.details_height.min(full_h * 0.5)
+        } else {
+            0.0
+        };
+        let bar_h = if scrolls_sideways {
+            ui.spacing().scroll.allocated_width() + spacing.y
+        } else {
+            0.0
+        };
+        let sep_h = if selected_row.is_some() {
+            ui.spacing().item_spacing.y * 2.0 + 6.0
+        } else {
+            0.0
+        };
+        // Whole rows only, so the top row is never cut in half (the body
+        // sticks to the bottom while following).
+        let pitch = ROW_H + spacing.y;
+        let body_room = full_h - HEADER_H - spacing.y * 2.0 - bar_h - details_h - sep_h;
+        let body_h = ((body_room / pitch).floor() * pitch).max(pitch * 3.0);
+
+        let now = now_ms();
+        let visuals = ui.visuals().clone();
+        let mut toggle: Option<T::Column> = None;
+        let mut clicked: Option<u64> = None;
+        let mut body_out: Option<(f32, f32, egui::Rect)> = None;
+        let pending_vscroll = self.pending_vscroll.take();
+        let reveal = if std::mem::take(&mut self.reveal_selected) {
+            let rows = self.data.rows();
+            self.selected
+                .and_then(|id| self.view.iter().position(|&i| rows[i].row_id() == id))
+        } else {
+            None
+        };
+
+        let outer = egui::ScrollArea::horizontal()
+            .id_salt((id_salt, "sideways"))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.push_id(id_salt, |ui| {
+                    let mut tb = TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        .sense(Sense::click())
+                        .max_scroll_height(body_h)
+                        .min_scrolled_height(body_h.min(pitch * 6.0))
+                        .stick_to_bottom(
+                            self.style.streaming && self.follow && self.query.sort.is_none(),
+                        );
+                    if refit {
+                        tb.reset();
+                    }
+                    if resorted {
+                        tb = tb.vertical_scroll_offset(0.0);
+                    } else if let Some(y) = pending_vscroll {
+                        tb = tb.vertical_scroll_offset(y);
+                    } else if let Some(k) = reveal {
+                        tb = tb.scroll_to_row(k, None);
+                    }
+                    if scrolls_sideways {
+                        // Its own bar sits at the table's right edge, out of
+                        // view: one pinned to the visible edge is drawn below.
+                        tb = tb.scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        );
+                    }
+                    for (k, w) in widths.iter().enumerate() {
+                        let col = if k + 1 == widths.len() {
+                            Column::remainder().at_least(*w).clip(true)
+                        } else {
+                            Column::initial(*w).at_least(30.0).clip(true)
+                        };
+                        tb = tb.column(col);
+                    }
+                    let out = tb
+                        .header(HEADER_H, |mut header| {
+                            for &i in &shown {
+                                let c = all[i];
+                                header.col(|ui| {
+                                    ui.vertical(|ui| {
+                                        // ⏶/⏷: in egui's default fonts (▲/▼ are not).
+                                        let arrow = match self.query.sort {
+                                            Some((sc, SortDir::Asc)) if sc == c => " \u{23F6}",
+                                            Some((sc, SortDir::Desc)) if sc == c => " \u{23F7}",
+                                            _ => "",
+                                        };
+                                        let title =
+                                            RichText::new(format!("{}{arrow}", T::column_title(c)))
+                                                .strong();
+                                        if ui
+                                            .add(egui::Button::new(title).frame(false))
+                                            .on_hover_text("sort (click again to reverse)")
+                                            .clicked()
+                                        {
+                                            toggle = Some(c);
+                                        }
+                                        let f = self.filters.entry(c).or_default();
+                                        let r = ui.add(
+                                            TextEdit::singleline(f)
+                                                .hint_text("filter")
+                                                .desired_width(f32::INFINITY),
+                                        );
+                                        if r.changed() {
+                                            let text = f.clone();
+                                            self.query.set_filter(c, text);
+                                        }
+                                    });
+                                });
+                            }
+                        })
+                        .body(|body| {
+                            let rows = self.data.rows();
+                            let view = &self.view;
+                            let selected = self.selected;
+                            let color = self.style.color;
+                            let badge = self.badge;
+                            let hover = self.hover;
+                            body.rows(ROW_H, view.len(), |mut row| {
+                                let r = &rows[view[row.index()]];
+                                let id = r.row_id();
+                                let is_sel = selected == Some(id);
+                                row.set_selected(is_sel);
+                                for &i in &shown {
+                                    let c = all[i];
+                                    row.col(|ui| {
+                                        let text = one_line(&r.cell(c, now));
+                                        let tip = hover.and_then(|h| h(r, c));
+                                        let paint = |t: &str| {
+                                            let mut rt = RichText::new(t);
+                                            if let Some(tone) = color(r, c) {
+                                                rt = rt.color(if is_sel {
+                                                    tone.color_selected(&visuals)
+                                                } else {
+                                                    tone.color(&visuals)
+                                                });
+                                            }
+                                            rt
+                                        };
+                                        match badge.and_then(|b| b(r, c)) {
+                                            Some((tone, n)) if !text.is_empty() => {
+                                                // One label (its text stays whole for
+                                                // search and accessibility); the badge is
+                                                // a tinted background behind its start.
+                                                let job = crate::badge::badge_job(
+                                                    ui,
+                                                    &text,
+                                                    n,
+                                                    tone,
+                                                    color(r, c),
+                                                    is_sel,
+                                                );
+                                                let r = ui.add(
+                                                    egui::Label::new(job)
+                                                        .truncate()
+                                                        .selectable(false),
+                                                );
+                                                if let Some(t) = tip {
+                                                    r.on_hover_text(t);
+                                                }
+                                            }
+                                            _ => {
+                                                let r = ui.add(
+                                                    egui::Label::new(paint(&text))
+                                                        .truncate()
+                                                        .selectable(false),
+                                                );
+                                                if let Some(t) = tip {
+                                                    r.on_hover_text(t);
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                                if row.response().clicked() {
+                                    clicked = Some(id);
+                                }
+                            });
+                        });
+                    body_out = Some((out.state.offset.y, out.content_size.y, out.inner_rect));
+                });
+            });
+        self.vbar = None;
+        if scrolls_sideways && let Some((offset, content_h, body)) = body_out {
+            self.pinned_vbar(ui, id_salt, outer.inner_rect, offset, content_h, body);
+        }
+
+        if self.view.is_empty() {
+            self.empty_message(ui);
+        }
+
+        if let Some(c) = toggle {
+            self.query.toggle_sort(c);
+        }
+        if let Some(id) = clicked {
+            // Selecting a row stops Follow, so the row stays in view;
+            // deselecting it resumes.
+            self.select(if self.selected == Some(id) {
+                None
+            } else {
+                Some(id)
+            });
+        }
+        if let Some(id) = self.selected
+            && let Some(r) = self.data.get(id)
+        {
+            ui.separator();
+            let text = (self.style.details)(r);
+            egui::ScrollArea::vertical()
+                .id_salt((id_salt, "details"))
+                // Whatever the body left (it keeps whole rows only).
+                .max_height((ui.available_height() - 4.0).max(details_h - 4.0).max(40.0))
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
+                });
+        }
+    }
+
+    /// The vertical scroll bar at the visible right edge of a table that
+    /// scrolls sideways (the table's own would be past the edge). Dragging
+    /// or clicking it scrolls; scrolling up stops Follow.
+    fn pinned_vbar(
+        &mut self,
+        ui: &mut Ui,
+        id_salt: &str,
+        viewport: egui::Rect,
+        offset: f32,
+        content_h: f32,
+        body: egui::Rect,
+    ) {
+        let view_h = body.height();
+        if content_h <= view_h + 1.0 {
+            return;
+        }
+        let w = ui.spacing().scroll.bar_width.max(6.0);
+        let track = egui::Rect::from_min_max(
+            egui::pos2(viewport.right() - w - 2.0, body.top()),
+            egui::pos2(viewport.right() - 2.0, body.bottom()),
+        );
+        let max_off = content_h - view_h;
+        let thumb_h = (track.height() * view_h / content_h).clamp(18.0, track.height());
+        let room = (track.height() - thumb_h).max(1.0);
+        let resp = ui.interact(
+            track,
+            ui.id().with((id_salt, "pinned-vbar")),
+            Sense::click_and_drag(),
+        );
+        if (resp.dragged() || resp.clicked())
+            && let Some(p) = resp.interact_pointer_pos()
+        {
+            let t = ((p.y - track.top() - thumb_h / 2.0) / room).clamp(0.0, 1.0);
+            self.pending_vscroll = Some(t * max_off);
+            if t < 0.999 && self.follow {
+                self.follow = false;
+            }
+            ui.ctx().request_repaint();
+        }
+        let t = (offset / max_off).clamp(0.0, 1.0);
+        let thumb = egui::Rect::from_min_size(
+            egui::pos2(track.left(), track.top() + t * room),
+            egui::vec2(w, thumb_h),
+        );
+        let v = ui.visuals();
+        let fill = if resp.dragged() {
+            v.widgets.active.bg_fill
+        } else if resp.hovered() {
+            v.widgets.hovered.bg_fill
+        } else {
+            v.widgets.inactive.bg_fill
+        };
+        let p = ui.painter();
+        p.rect_filled(track, w / 2.0, v.extreme_bg_color.gamma_multiply(0.6));
+        p.rect_filled(thumb, w / 2.0, fill);
+        self.vbar = Some(track);
+    }
+
+    fn empty_message(&self, ui: &mut Ui) {
+        let noun = self.style.noun;
+        let text = if self.data.is_empty() || self.is_empty() && self.cleared_count == 0 {
+            if self.recorded {
+                format!("No {noun} were recorded in this session.")
+            } else if self.paused {
+                format!("No {noun} yet (paused).")
+            } else {
+                format!("No {noun} yet.")
+            }
+        } else if self.is_empty() {
+            format!("All {noun} are cleared. \"Show cleared\" brings them back.")
+        } else {
+            format!("No {noun} match the search and column filters.")
+        };
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new(text).weak());
+        });
+    }
+
+    /// The Columns menu: every column with a checkbox; says how many are
+    /// hidden to fit the window.
+    fn columns_menu(&mut self, ui: &mut Ui) {
+        let all = T::columns();
+        let choosable: Vec<T::Column> = all
+            .iter()
+            .copied()
+            .filter(|c| !self.hidden_columns.contains(c))
+            .collect();
+        let off = self.user_hidden.len() + self.auto_hidden.len();
+        if self.priority.is_empty() && self.user_hidden.is_empty() || choosable.len() < 2 {
+            return;
+        }
+        let label = if off > 0 {
+            format!("Columns ({off} hidden)")
+        } else {
+            "Columns".to_string()
+        };
+        let hint = if self.auto_hidden.is_empty() {
+            "show or hide columns".to_string()
+        } else {
+            format!(
+                "hidden to fit the window: {}. Tick one to show it (the table then scrolls \
+                 sideways), or widen the window.",
+                self.auto_hidden
+                    .iter()
+                    .map(|c| T::column_title(*c))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let r = ui.menu_button(label, |ui| {
+            for c in &choosable {
+                let auto = self.auto_hidden.contains(c);
+                let mut on = !self.user_hidden.contains(c) && !auto;
+                let title = if auto {
+                    format!("{} (hidden to fit)", T::column_title(*c))
+                } else {
+                    T::column_title(*c).to_string()
+                };
+                if ui.checkbox(&mut on, title).changed() {
+                    self.set_column_shown(*c, on);
+                }
+            }
+        });
+        r.response.on_hover_text(hint);
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Search").on_hover_text(
+                "Filters under the headers: text, !text (exclude), >N <N >=N <=N =N (numbers)",
+            );
+            ui.add(
+                TextEdit::singleline(&mut self.query.search)
+                    .hint_text("all terms, any column")
+                    .desired_width((ui.available_width() * 0.4).clamp(120.0, 240.0)),
+            );
+            // A recording (a reopened export, an ended process) gets no new
+            // rows: no Pause, no Follow.
+            let live = self.style.streaming && !self.recorded;
+            if live {
+                let pause = if self.paused { "Resume" } else { "Pause" };
+                if ui
+                    .button(pause)
+                    .on_hover_text("hold new rows back (they wait until Resume)")
+                    .clicked()
+                {
+                    let p = !self.paused;
+                    self.set_paused(p);
+                }
+            }
+            if self.style.streaming {
+                if ui
+                    .add_enabled(!self.is_empty(), egui::Button::new("Clear"))
+                    .on_hover_text("hide the rows there are now (nothing is deleted)")
+                    .clicked()
+                {
+                    self.clear_view();
+                }
+                if self.cleared_count > 0 && ui.button("Show cleared").clicked() {
+                    self.show_cleared();
+                }
+                if self.query.sort.is_some() && ui.button("Arrival order").clicked() {
+                    self.query.sort = None;
+                }
+            }
+            if live {
+                let r = ui.checkbox(&mut self.follow, "Follow").on_hover_text(
+                    if self.follow_held {
+                        "off while a row is selected, so it stays in view: deselect it (or tick \
+                         this) to follow the newest rows again"
+                    } else {
+                        "keep the newest rows in view (selecting a row stops it)"
+                    },
+                );
+                if r.changed() {
+                    self.follow_held = false;
+                }
+            }
+            self.columns_menu(ui);
+            let mut status = format!("{} of {} {}", self.view.len(), self.len(), self.style.noun);
+            if self.paused {
+                status.push_str(&format!(" · paused, {} waiting", self.pending.len()));
+            }
+            if self.cleared_count > 0 {
+                status.push_str(&format!(" · {} cleared", self.cleared_count));
+            }
+            // Whole, never broken across lines: the wrapped toolbar moves it
+            // to the next line instead.
+            ui.add(egui::Label::new(RichText::new(status).weak()).extend());
+        });
+    }
+}

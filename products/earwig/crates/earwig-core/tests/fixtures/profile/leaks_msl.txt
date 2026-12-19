@@ -1,0 +1,70 @@
+Process:         profile_target [81784]
+Path:            /Users/USER/*/profile_target
+Load Address:    0x102428000
+Identifier:      profile_target
+Version:         0
+Code Type:       ARM64
+Platform:        macOS
+Parent Process:  launchd [1]
+Target Type:     live task
+
+Date/Time:       2026-12-18 20:19:39.661 -0500
+Launch Time:     2026-12-18 20:19:21.893 -0500
+OS Version:      macOS 27.0 (26A428)
+Report Version:  7
+Analysis Tool:   /usr/bin/leaks
+
+Physical footprint:         21.6M
+Physical footprint (peak):  21.6M
+Idle exit:                  untracked
+----
+
+leaks Report Version: 4.0, multi-line stacks
+Process 81784: 679 nodes malloced for 19134 KB
+Process 81784: 237 leaks for 75840 total leaked bytes.
+
+STACK OF 237 INSTANCES OF 'ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli>':
+13  dyld                                  0x180517e80 start + 6688
+12  profile_target                        0x10242f4a8 main + 36
+11  profile_target                        0x102428a9c _RINvNtCsi4LIHK2nfKK_3std2rt10lang_startuECs8h4AymoQutA_14profile_target + 60  rt.rs:211
+10  profile_target                        0x102449ba4 _RNvNtCsi4LIHK2nfKK_3std2rt19lang_start_internal + 952
+9   profile_target                        0x102428ab8 _RNCINvNtCsi4LIHK2nfKK_3std2rt10lang_startuE0Cs8h4AymoQutA_14profile_target + 16  rt.rs:206
+8   profile_target                        0x102429aec _RINvNtNtCsi4LIHK2nfKK_3std3sys9backtrace28___rust_begin_short_backtraceFEuuECs8h4AymoQutA_14profile_target + 16  backtrace.rs:172
+7   profile_target                        0x10242b8d0 _RNvYFEuINtNtNtCsjSAAZcmtVt9_4core3ops8function6FnOnceuE9call_onceCs8h4AymoQutA_14profile_target + 16  function.rs:250
+6   profile_target                        0x10242f2d4 _RNvCs8h4AymoQutA_14profile_target4main + 856  profile_target.rs:76
+5   profile_target                        0x10242cbcc _RNvNtCs8h4AymoQutA_14profile_target4work9leak_some + 28  profile_target.rs:43
+4   profile_target                        0x10242dcd0 _RINvNtCs6eGy9mWPo3p_5alloc3vec9from_elemhECs8h4AymoQutA_14profile_target + 12  mod.rs:3736
+3   profile_target                        0x102429be8 _RINvXs1_NtNtCs6eGy9mWPo3p_5alloc3vec14spec_from_elemhNtB6_12SpecFromElem9from_elemNtNtBa_5alloc6GlobalECs8h4AymoQutA_14profile_target + 100  spec_from_elem.rs:54
+2   profile_target                        0x1024290f0 _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner16with_capacity_inCs8h4AymoQutA_14profile_target + 48  mod.rs:453
+1   profile_target                        0x102457adc _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli + 152
+0   libsystem_malloc.dylib                0x180714630 _malloc_zone_malloc_instrumented_or_legacy + 152 
+====
+    237 (74.1K) << TOTAL >>
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038000> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038140> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038280> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd0383c0> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038500> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038640> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038780> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd0388c0> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038a00> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038b40> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038c80> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038dc0> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd038f00> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039040> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039180> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd0392c0> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039400> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039540> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039680> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd0397c0> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039900> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039a40> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039b80> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039cc0> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039e00> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd039f40> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd03a080> [320]
+      1 (320 bytes) ROOT LEAK: <malloc in _RNvMs8_NtCs6eGy9mWPo3p_5alloc7raw_vecNtB5_11RawVecInner15try_allocate_inCsjuB2z1tOIVV_5gimli 0x7bcd03a1c0> [320]

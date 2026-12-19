@@ -1,0 +1,51 @@
+[package]
+name = "earwig-core"
+description = "earwig SDK: discover local listeners, attach to a process, stream its connections and logs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+build = "build.rs"
+
+[features]
+default = []
+# The in-process interposer (a small C library built with the system's
+# clang and embedded in the crate) that lets programs earwig starts show
+# their traffic without capture or a proxy (see `inproc`). macOS only.
+# Off by default so consumers need no C compiler; the `earwig` app turns
+# it on. Without it (or without clang, which then only warns), sessions
+# and `capabilities()` report it unavailable.
+interpose = []
+# Packet capture through libpcap (Traffic tab, SNI and DNS naming, HTTP decode).
+# Leaving it off keeps libpcap out of a consumer's build; the parsers and the
+# rest of the SDK work either way.
+pcap = ["dep:pcap"]
+# The HTTPS-decrypting proxy (rustls + rcgen, ring crypto; threads, no
+# async runtime). Off by default so consumers that do not want TLS code
+# do not build it; the `earwig` app turns it on.
+proxy = ["dep:rustls", "dep:rcgen", "dep:rustls-native-certs", "dep:webpki-roots"]
+
+[dependencies]
+chrono = { version = "0.4.46", default-features = false, features = ["std", "clock"] }
+dns-lookup = "4.0.2"
+# gzip-compressed gRPC messages (pure Rust backend).
+flate2 = "1.1.11"
+httparse = "1.10.1"
+libc = "0.2.191"
+libproc = "0.15.0"
+netstat2 = "0.11.2"
+pcap = { version = "2.5.0", optional = true }
+rcgen = { version = "0.14.12", optional = true, default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23.49", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = { version = "0.8.5", optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
+rustc-demangle = "0.1.28"
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# This crate's own tests build with the interposer on, so `cargo test -p
+# earwig-core` covers in-process capture without `--features`; consumers
+# still do not get it by default.
+earwig-core = { path = ".", features = ["interpose"] }

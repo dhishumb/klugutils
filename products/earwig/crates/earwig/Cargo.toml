@@ -1,0 +1,39 @@
+[package]
+name = "earwig"
+description = "Watch a local app's connections and logs: GUI and CLI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["pcap", "proxy", "interpose"]
+# Packet capture (libpcap, which macOS ships). Without it the app runs in
+# reduced mode only.
+pcap = ["earwig-core/pcap"]
+# The opt-in HTTPS-decrypting proxy (`earwig run --proxy`, `earwig proxy`).
+proxy = ["earwig-core/proxy"]
+# The in-process interposer (requests of programs earwig starts, without
+# capture or a proxy). Needs the system's clang; without one the build
+# warns and leaves it out.
+interpose = ["earwig-core/interpose"]
+
+[[bin]]
+name = "earwig"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+earwig-core.workspace = true
+earwig-ui.workspace = true
+eframe.workspace = true
+egui.workspace = true
+libc = "0.2.191"
+serde_json.workspace = true
+
+[dev-dependencies]
+# The screenshot tour (tests/ui_tour.rs): drives the real app headlessly
+# and renders it with wgpu (Metal on macOS).
+egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
