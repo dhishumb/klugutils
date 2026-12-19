@@ -22,7 +22,6 @@ crossterm = "0.28"
 clap = { version = "4.5", features = ["derive"] }
 
 # Filesystem & platform
-arboard = "3.4"
 rpassword = "7"
 toml = "0.8"
 libc = "0.2"
@@ -34,6 +33,19 @@ thiserror.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+# The clipboard elsewhere (X11 on Linux, Windows); macOS goes through AppKit.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+arboard = "3.4"
+
+# The clipboard helper on macOS: the pasteboard through AppKit, its change
+# count (never its text) saying whether anything was copied after it, and a
+# private pasteboard for its tests. The same objc2 crates arboard is built
+# on, so nothing new in the lock.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
 
 [dev-dependencies]
 tempfile = "3"

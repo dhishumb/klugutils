@@ -165,12 +165,13 @@ service and account as the macOS keychain; `yoink adopt` puts it there.
 Without a Secret Service, yoink says `no Secret Service (start
 gnome-keyring)` and asks the transfer password each run instead.
 
-**Copying on X11** (2.1.0): an X11 copy lives only as long as the
-program that made it, and `yoink get --copy` exits at once. So the copy
-is handed to a small helper (`yoink serve-clipboard`, started for you,
-the password on its stdin) that serves it until you copy something else
-or the clipboard timeout clears it. It marks the copy for clipboard
-managers to leave out of their history.
+**Copying** (X11 since 2.1.0, macOS since 2.4.1): `yoink get --copy`
+exits at once, so nothing in it can clear the copy later (and an X11
+copy lives only as long as the program that made it). So the copy is
+handed to a small helper (`yoink serve-clipboard`, started for you, the
+password on its stdin) that holds it until you copy something else or
+the clipboard timeout (24 h at most) clears it, then exits. It marks the
+copy for clipboard managers to leave out of their history.
 
 ## Where's the vault?
 

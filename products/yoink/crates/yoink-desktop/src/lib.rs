@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod clipboard;
+pub mod clock;
 pub mod config;
 pub mod keys;
 pub mod ops;

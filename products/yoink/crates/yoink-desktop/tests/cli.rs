@@ -14,6 +14,7 @@ use chrono::{TimeZone, Utc};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 use yoink_core::crypto::KdfParams;
 use yoink_core::key::{self, Key};
 use yoink_core::model::{CardFields, Category, Entry};
@@ -1079,4 +1080,195 @@ fn migrate_with_password_stdin_asks_once_even_at_a_terminal() {
     assert_eq!(c, 0, "{o}");
     assert_eq!(prompts, MASTER_PROMPTS[..1], "{o}");
     assert!(s.dir.join("vault.db").exists());
+}
+
+// --- The clipboard copy outlives `get --copy` and is cleared ------------
+//
+// A file stands in for the clipboard (`YOINK_TEST_CLIPBOARD`, debug builds
+// only): the text in it, `<file>.stamp` counting the writes, `<file>.pid`
+// the helper that wrote last. The real clipboard is never touched.
+
+/// The board, its stamp and the helper that wrote it last.
+struct Board(PathBuf);
+
+impl Board {
+    fn side(&self, ext: &str) -> PathBuf {
+        PathBuf::from(format!("{}{ext}", self.0.display()))
+    }
+    fn text(&self) -> String {
+        std::fs::read_to_string(&self.0).unwrap_or_default()
+    }
+    fn pid(&self) -> i32 {
+        std::fs::read_to_string(self.side(".pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap()
+    }
+    /// Another program copies `text`.
+    fn other_copies(&self, text: &str) {
+        let n: u64 = std::fs::read_to_string(self.side(".stamp"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        std::fs::write(&self.0, text).unwrap();
+        std::fs::write(self.side(".stamp"), (n + 1).to_string()).unwrap();
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: signal 0 only asks whether the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Every helper a test started is ended with it, also when it fails.
+struct Helpers(Vec<i32>);
+
+impl Drop for Helpers {
+    fn drop(&mut self) {
+        for &pid in &self.0 {
+            if alive(pid) {
+                // SAFETY: a helper this test started (its pid file).
+                unsafe { libc::kill(pid, libc::SIGTERM) };
+            }
+        }
+    }
+}
+
+fn wait_until(what: &str, limit: std::time::Duration, mut done: impl FnMut() -> bool) {
+    let until = std::time::Instant::now() + limit;
+    while std::time::Instant::now() < until {
+        if done() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+impl Scratch {
+    fn board(&self) -> Board {
+        Board(self.root().join("board"))
+    }
+
+    /// `get <q> --copy` onto the test board.
+    fn copy(&self, k: &Keys, q: &str) -> Output {
+        self.cmd(k, &["get", q, "--copy"])
+            .env("YOINK_TEST_CLIPBOARD", &self.board().0)
+            .output()
+            .unwrap()
+    }
+
+    /// The vault's two timeouts, set through the store (the TUI is where a
+    /// person sets them).
+    fn set_timeouts(&self, k: &Key, idle: u64, clear: u64) {
+        let st = Store::open(&self.dir.join("vault.db"), k).unwrap();
+        let mut settings = st.settings().unwrap();
+        settings.idle_lock_secs = idle;
+        settings.clipboard_clear_secs = clear;
+        st.save_settings(&settings).unwrap();
+    }
+}
+
+#[test]
+fn a_copy_outlives_get_and_is_cleared_after_the_timeout() {
+    let s = Scratch::new();
+    let key = fixture_vault(&s);
+    s.set_timeouts(&key, 300, 1);
+    let k = Keys::Fixed(key);
+    let board = s.board();
+
+    let o = s.copy(&k, "github");
+    // `yoink` has exited (Output is after wait): the copy is there.
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("clears in 1s"), "{}", out(&o));
+    assert_eq!(board.text(), "s3cret-test");
+    let helper = board.pid();
+    let _h = Helpers(vec![helper]);
+    // The helper is not this test, and the password is on no command line.
+    assert_ne!(helper as u32, std::process::id());
+    let ps = Command::new("ps")
+        .args(["-o", "command=", "-p", &helper.to_string()])
+        .output()
+        .unwrap();
+    assert!(!out(&ps).contains("s3cret-test"), "not in argv");
+    // After the timeout: cleared, and the helper gone on its own.
+    wait_until("the copy to be cleared", Duration::from_secs(5), || {
+        board.text().is_empty()
+    });
+    wait_until("the helper to exit", Duration::from_secs(3), || {
+        !alive(helper)
+    });
+}
+
+#[test]
+fn a_newer_copy_ends_the_older_clearer_and_is_never_cleared_by_it() {
+    let s = Scratch::new();
+    let key = fixture_vault(&s);
+    s.set_timeouts(&key, 300, 3);
+    let k = Keys::Fixed(key);
+    let board = s.board();
+
+    assert_eq!(code(&s.copy(&k, "github")), 0);
+    let first = board.pid();
+    let _h1 = Helpers(vec![first]);
+    assert_eq!(code(&s.copy(&k, "github")), 0);
+    let second = board.pid();
+    let _h2 = Helpers(vec![second]);
+    assert_ne!(first, second);
+    // One clearer at most: the first lets go within a moment.
+    wait_until("the first helper to exit", Duration::from_secs(2), || {
+        !alive(first)
+    });
+    assert!(alive(second));
+
+    // Another program copies: the second lets go too, and its copy stays.
+    board.other_copies("someone else's text");
+    wait_until("the second helper to exit", Duration::from_secs(2), || {
+        !alive(second)
+    });
+    std::thread::sleep(Duration::from_secs(4));
+    assert_eq!(
+        board.text(),
+        "someone else's text",
+        "never cleared by yoink"
+    );
+}
+
+#[test]
+fn timeouts_set_to_never_are_held_to_a_day_and_status_says_so() {
+    let s = Scratch::new();
+    let key = fixture_vault(&s);
+    s.set_timeouts(&key, u64::MAX, u64::MAX);
+    let k = Keys::Fixed(key);
+    let board = s.board();
+
+    let o = s.copy(&k, "github");
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    assert!(out(&o).contains("clears in 86400s"), "{}", out(&o));
+    let helper = board.pid();
+    let _h = Helpers(vec![helper]);
+    // Serving it, not crashed on the huge value.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(alive(helper));
+    assert_eq!(board.text(), "s3cret-test");
+
+    let o = s.run(&k, &["store", "status", "--json"], None);
+    let st: serde_json::Value = serde_json::from_str(&out(&o)).unwrap();
+    assert_eq!(st["idle_lock_secs"], 86_400);
+    assert_eq!(st["idle_lock_set_secs"], u64::MAX);
+    assert_eq!(st["clipboard_clear_secs"], 86_400);
+    assert_eq!(st["clipboard_clear_set_secs"], u64::MAX);
+    let o = s.run(&k, &["store", "status"], None);
+    let want = format!(
+        "idle auto-lock: 86400s (set to {}s, held to 24 h at most)",
+        u64::MAX
+    );
+    assert!(out(&o).contains(&want), "{}", out(&o));
+    assert!(
+        out(&o).contains("clipboard clear: 86400s (set to"),
+        "{}",
+        out(&o)
+    );
 }

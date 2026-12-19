@@ -345,17 +345,25 @@ pub fn change_password(layout: &Layout, current: &str, new: &str) -> Result<()> 
 /// `store status --json`, in the shape Ermine's and Issei's take:
 /// `{store, exists, encrypted, service, account, keystore, key, error,
 /// entries, key_file, legacy, data_dir, recovery, recipient, sealed_to,
-/// blob}`. `key` is `ok`, `none` (no vault), `missing`, `mismatch`,
-/// `locked` (refused, or no keystore here) or `error`. Reads the key in
+/// blob}`, and the vault's two timeouts: `idle_lock_secs` and
+/// `clipboard_clear_secs` in effect (at most 24 h), `…_set_secs` as set
+/// (null without the key). `key` is `ok`, `none` (no vault), `missing`,
+/// `mismatch`, `locked` (refused, or no keystore here) or `error`. Reads the key in
 /// the background (no dialog) and asks for nothing.
 pub fn status_json(layout: &Layout) -> serde_json::Value {
     let exists = layout.db.exists();
     let encrypted = exists && store::file_kind(&layout.db).ok() == Some(store::FileKind::Opaque);
-    let (key_state, error, entries, cipher) = if !exists {
-        ("none", None, None, None)
+    let (key_state, error, entries, cipher, settings) = if !exists {
+        ("none", None, None, None, None)
     } else {
         match session::from_keystore(layout, false) {
-            Ok(s) => ("ok", None, s.store.count().ok(), s.store.cipher_version()),
+            Ok(s) => (
+                "ok",
+                None,
+                s.store.count().ok(),
+                s.store.cipher_version(),
+                s.store.settings().ok(),
+            ),
             Err(why) => {
                 let state = match why {
                     NoKey::Missing => "missing",
@@ -363,7 +371,7 @@ pub fn status_json(layout: &Layout) -> serde_json::Value {
                     NoKey::Refused(_) | NoKey::Unavailable(_) => "locked",
                     NoKey::Failed(_) => "error",
                 };
-                (state, Some(why.line(layout)), None, None)
+                (state, Some(why.line(layout)), None, None, None)
             }
         }
     };
@@ -381,6 +389,11 @@ pub fn status_json(layout: &Layout) -> serde_json::Value {
         "key_file": layout.key_file.exists().then_some(&layout.key_file),
         "legacy": layout.legacy(),
         "data_dir": layout.dir,
+        // The two timeouts in effect (at most 24 h), and as set.
+        "idle_lock_secs": settings.as_ref().map(|s| s.idle_lock_effective_secs()),
+        "idle_lock_set_secs": settings.as_ref().map(|s| s.idle_lock_secs),
+        "clipboard_clear_secs": settings.as_ref().map(|s| s.clipboard_clear_effective_secs()),
+        "clipboard_clear_set_secs": settings.as_ref().map(|s| s.clipboard_clear_secs),
     });
     let r = recovery::status(&layout.store_dir()).json();
     if let (Some(m), serde_json::Value::Object(r)) = (v.as_object_mut(), r) {

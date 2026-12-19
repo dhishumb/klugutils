@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+- **Fixed (macOS): `yoink get --copy` never cleared the clipboard.** The
+  clear ran on a thread of the command, which exited at once and took the
+  thread with it: the password stayed on the pasteboard. macOS now hands
+  the copy to `yoink serve-clipboard`, as Linux does: it looks at the
+  pasteboard's change count (never its text) four times a second, exits
+  untouched once anything else is copied, and otherwise clears the copy
+  at the timeout if it is still Yoink's. At most one runs, and it exits on
+  its own, at the latest 5 s after the timeout (a watchdog). The copy is
+  now marked concealed for clipboard managers on macOS too.
+- **Nothing secret is held longer than a day.** The idle auto-lock and
+  the clipboard clear are held to 24 h at most whatever the vault holds
+  (the settings field already refused more; a migrated or adopted vault
+  could carry any value, and a huge one crashed the Linux helper). The
+  settings menu and `yoink store status` say when a stored value was held
+  down; `store status --json` adds `idle_lock_secs`,
+  `clipboard_clear_secs` (in effect) and `…_set_secs` (as stored).
+- **The idle lock counts while the computer sleeps.** It counted only
+  waking time, so a TUI left open on a closed laptop came back unlocked.
+  The clipboard clear counts the same way.
+- **A locked vault leaves no secrets in memory.** An entry zeroes its
+  password, notes and card fields when let go (the TUI locking, a
+  command ending), and the clipboard helper reads the password into
+  memory that is zeroed, also each buffer it outgrows on the way (its
+  plain `String` growth left copies behind). Tested by scanning every
+  freed heap block. A transfer password half typed on the unlock screen
+  (where the idle lock does not apply) is forgotten after the idle time.
+
 ## v2.4.0 (2026-12-11)
 
 - **The help drills down.** `?` (or `F1` anywhere, also where `?` is
