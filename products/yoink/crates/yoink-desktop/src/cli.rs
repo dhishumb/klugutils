@@ -86,9 +86,9 @@ pub enum Cmd {
     /// The TUI's keys, from the table its help and footers are built from
     /// (reads no vault and no key).
     Keys(KeysArgs),
-    /// Linux: the clipboard helper `--copy` and the TUI start, which
-    /// serves a copy (the text on stdin) after yoink exits and clears it
-    /// after `secs` (see `clipboard`). Not for people.
+    /// The clipboard helper `--copy` and the TUI start (macOS, Linux),
+    /// which holds a copy (the text on stdin) after yoink exits and clears
+    /// it after `secs`, at most 24 h (see `clipboard`). Not for people.
     #[command(hide = true, name = "serve-clipboard")]
     ServeClipboard { secs: u64 },
 }
@@ -546,6 +546,14 @@ fn store_cmd(cmd: StoreCmd, password_stdin: bool) -> Result<()> {
                 if let Some(n) = v["entries"].as_u64() {
                     println!("entries: {n}");
                 }
+                for (name, key) in [
+                    ("idle auto-lock", "idle_lock"),
+                    ("clipboard clear", "clipboard_clear"),
+                ] {
+                    if let Some(line) = timeout_line(name, &v, key) {
+                        println!("{line}");
+                    }
+                }
                 println!("vault.key: {}", v["key_file"].as_str().unwrap_or("none"));
                 if let Some(p) = v["legacy"].as_str() {
                     println!("1.x vault still to migrate: {p} (yoink migrate)");
@@ -606,6 +614,18 @@ fn store_cmd(cmd: StoreCmd, password_stdin: bool) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `store status`'s line for one timeout: in effect, and as set when that
+/// was held to 24 h.
+fn timeout_line(name: &str, v: &serde_json::Value, key: &str) -> Option<String> {
+    let now = v[format!("{key}_secs")].as_u64()?;
+    let set = v[format!("{key}_set_secs")].as_u64().unwrap_or(now);
+    Some(if set > now {
+        format!("{name}: {now}s (set to {set}s, held to 24 h at most)")
+    } else {
+        format!("{name}: {now}s")
+    })
 }
 
 fn expand_tilde(s: &str) -> std::path::PathBuf {
@@ -724,7 +744,7 @@ fn get(args: GetArgs, password_stdin: bool) -> Result<()> {
     }
     let e = matches[0];
     if args.copy {
-        let secs = s.store.settings()?.clipboard_clear_secs.max(1);
+        let secs = s.store.settings()?.clipboard_clear_effective_secs();
         clipboard::copy_with_autoclear(&e.password, Duration::from_secs(secs))?;
         println!("Copied password for {} (clears in {secs}s)", e.title);
     } else if args.show {

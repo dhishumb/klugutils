@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-use zeroize::ZeroizeOnDrop;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Category {
@@ -58,6 +58,25 @@ pub struct Entry {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub tags: Vec<String>,
+}
+
+/// An entry let go (the TUI locking, a command ending) zeroes its secret
+/// fields first, so they do not stay in freed memory.
+impl Drop for Entry {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        if let Some(n) = &mut self.notes {
+            n.zeroize();
+        }
+        if let Some(c) = &mut self.card {
+            for f in [&mut c.holder, &mut c.number, &mut c.expiry, &mut c.cvv]
+                .into_iter()
+                .flatten()
+            {
+                f.zeroize();
+            }
+        }
+    }
 }
 
 impl Entry {
@@ -121,7 +140,25 @@ impl Default for Settings {
     }
 }
 
+/// The longest the TUI stays unlocked while idle and a copy stays on the
+/// clipboard, whatever the settings say: a day. Nothing secret is held
+/// longer than that.
+pub const MAX_HOLD_SECS: u64 = 24 * 60 * 60;
+/// The shortest idle lock (a shorter one would lock while typing).
+pub const MIN_IDLE_LOCK_SECS: u64 = 30;
+
 impl Settings {
+    /// The idle lock in effect: `idle_lock_secs` within 30 s and 24 h.
+    pub fn idle_lock_effective_secs(&self) -> u64 {
+        self.idle_lock_secs.clamp(MIN_IDLE_LOCK_SECS, MAX_HOLD_SECS)
+    }
+
+    /// The clipboard clear in effect: `clipboard_clear_secs` within 1 s and
+    /// 24 h.
+    pub fn clipboard_clear_effective_secs(&self) -> u64 {
+        self.clipboard_clear_secs.clamp(1, MAX_HOLD_SECS)
+    }
+
     /// All categories available for new entries: built-ins plus any user-defined ones.
     pub fn available_categories(&self) -> Vec<Category> {
         let mut v: Vec<Category> = Category::all_builtin().to_vec();
@@ -173,5 +210,33 @@ impl Vault {
 
     pub fn get_mut(&mut self, id: Uuid) -> Option<&mut Entry> {
         self.entries.iter_mut().find(|e| e.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_idle_lock_and_the_clipboard_clear_are_held_to_a_day() {
+        let mut s = Settings::default();
+        let both = |s: &Settings| {
+            (
+                s.idle_lock_effective_secs(),
+                s.clipboard_clear_effective_secs(),
+            )
+        };
+        assert_eq!(both(&s), (300, 15));
+        // "Never" (any huge value) is a day: nothing is held longer.
+        s.idle_lock_secs = u64::MAX;
+        s.clipboard_clear_secs = u64::MAX;
+        assert_eq!(both(&s), (MAX_HOLD_SECS, MAX_HOLD_SECS));
+        s.idle_lock_secs = MAX_HOLD_SECS + 1;
+        s.clipboard_clear_secs = MAX_HOLD_SECS;
+        assert_eq!(both(&s), (86_400, 86_400));
+        // Too short is raised: 30 s to lock, 1 s to clear.
+        s.idle_lock_secs = 0;
+        s.clipboard_clear_secs = 0;
+        assert_eq!(both(&s), (30, 1));
     }
 }

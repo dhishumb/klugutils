@@ -83,7 +83,8 @@ yoink/
     │   │   │   ├── detail.rs
     │   │   │   ├── generator.rs
     │   │   │   └── settings.rs
-    │   │   ├── clipboard.rs    # arboard + autoclear; Linux: the serve-clipboard helper
+    │   │   ├── clipboard.rs    # the serve-clipboard helper that holds and clears a copy
+    │   │   ├── clock.rs        # monotonic-or-wall elapsed time (idle lock, clipboard)
     │   │   ├── config.rs       # AppConfig (config.toml in the data folder)
     │   │   └── storage.rs      # FilesystemStorage impl
     │   └── tests/integration.rs
@@ -171,9 +172,10 @@ do the wire format.
   per-save freshness, nonce reuse is statistically impossible at
   realistic vault-save volumes.
 - **Plaintext zeroization**: `crypto::scrub` overwrites plaintext
-  buffers after they leave the boundary. `Settings` is `ZeroizeOnDrop`,
-  `Entry::password` is plain `String` (best-effort: dropped when the
-  vault is replaced, but `String` doesn't zero on drop).
+  buffers after they leave the boundary. Since 2.4.1 an `Entry` zeroes
+  its password, notes and card fields when dropped (its `Drop`, so its
+  fields cannot be moved out); a copy a `String` made while growing, or
+  one made by a library, is not covered.
 
 All in `crates/yoink-core/src/crypto.rs`. Tests in the same file cover
 round-trip, byte-flip corruption (header + ciphertext), wrong-password
@@ -434,8 +436,23 @@ password; it says why otherwise); and no Secret Service on the bus. The
 three terminal tests in `tests/cli.rs` need expect(1): on a Linux box
 without it they say so and do not run (macOS ships it).
 
-Current count: **46 tests** (29 in yoink-core, 4 in yoink-desktop unit,
-13 in yoink-desktop integration). The installer has a scratch-HOME test
+The clipboard helper (2.4.1) is tested on every platform without the
+real clipboard: `clipboard::tests` drive `serve_on` / `watch` with a
+board and a clock in memory (cleared at the timeout and not before; a
+newer copy ends the watch untouched; "never" is a day; a machine asleep
+clears on waking), and on macOS the AppKit board itself on a private
+pasteboard (`pasteboardWithUniqueName`, never the user's); `tests/cli.rs` runs `yoink get --copy` against a
+file board (`YOINK_TEST_CLIPBOARD`, debug builds only) and checks the
+copy outlives the command, is cleared, and that the helper exits, that
+a newer copy ends the older helper, and that `store status` reports a
+timeout held to 24 h; `tests/no_copies.rs` has a global allocator scan
+every freed heap block for the copied text and for a locked vault's
+secrets (one test in that binary, so no other test's blocks are
+scanned).
+
+Current count on macOS: **120 tests** (56 in yoink-core, 38 in
+yoink-desktop unit, 20 in `tests/cli.rs`, 5 in `tests/integration.rs`,
+1 in `tests/no_copies.rs`; `tests/linux.rs` runs on Linux only). The installer has a scratch-HOME test
 of its own, `scripts/migrate-test.sh` (a test vault with a known test
 password; needs `expect`), and `scripts/old-folder-test.sh` checks in
 seconds, with no build, that moving `~/.yoink` has ended (klugutils tag

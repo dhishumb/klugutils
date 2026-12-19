@@ -1,6 +1,7 @@
 #[cfg(not(test))]
 use crate::clipboard;
 use crate::{
+    clock::{Clock, Since},
     keys::{self, Scope},
     ops,
     session::{self, NoKey, Session, Via},
@@ -30,7 +31,7 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use std::io::{self, Stdout};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use yoink_core::{
     Error, Result,
     generator::{self as gen_lib, Spec},
@@ -59,7 +60,9 @@ struct App {
     /// The footer's page ([`keys::PAGE_KEY`] turns it); back to the first
     /// whenever the scope changes.
     foot_page: usize,
-    last_activity: Instant,
+    /// The last key, on the monotonic and the wall clock (a machine asleep
+    /// counts as idle).
+    last_activity: Since,
 }
 
 /// What a key did: no arm took it, an arm took it, or it quits.
@@ -93,7 +96,7 @@ impl App {
             screen: Screen::Unlock(UnlockState::new(UnlockMode::Keystore)),
             help: None,
             foot_page: 0,
-            last_activity: Instant::now(),
+            last_activity: Since::now(),
         };
         app.start();
         app
@@ -162,20 +165,44 @@ impl App {
     }
 
     fn touch(&mut self) {
-        self.last_activity = Instant::now();
+        self.last_activity = Since::now();
     }
 
     fn idle_too_long(&self) -> bool {
-        !matches!(self.screen, Screen::Unlock(_))
-            && self.last_activity.elapsed() >= self.idle_lock_duration()
+        self.idle_too_long_after(self.last_activity.elapsed())
     }
 
+    /// Whether an open vault idle for `idle` locks now.
+    fn idle_too_long_after(&self, idle: Duration) -> bool {
+        !matches!(self.screen, Screen::Unlock(_)) && idle >= self.idle_lock_duration()
+    }
+
+    /// On the unlock screen, which the idle lock leaves alone: a password
+    /// typed and left there for the idle time is forgotten (zeroed).
+    /// Whether there was one.
+    fn forget_idle_typing(&mut self, idle: Duration) -> bool {
+        if idle < self.idle_lock_duration() {
+            return false;
+        }
+        let Screen::Unlock(s) = &mut self.screen else {
+            return false;
+        };
+        if s.password.is_empty() && s.first.is_none() {
+            return false;
+        }
+        zeroize::Zeroize::zeroize(&mut s.password);
+        s.first = None;
+        true
+    }
+
+    /// The idle lock in effect: at most 24 h, whatever the setting says.
     fn idle_lock_duration(&self) -> Duration {
-        Duration::from_secs(self.vault.settings.idle_lock_secs.max(30))
+        Duration::from_secs(self.vault.settings.idle_lock_effective_secs())
     }
 
+    /// The clipboard clear in effect: at most 24 h.
     fn clipboard_clear_duration(&self) -> Duration {
-        Duration::from_secs(self.vault.settings.clipboard_clear_secs.max(1))
+        Duration::from_secs(self.vault.settings.clipboard_clear_effective_secs())
     }
 
     fn store(&self) -> Result<&Store> {
@@ -227,6 +254,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, layout: Layout) -
             app.lock();
             continue;
         }
+        app.forget_idle_typing(app.last_activity.elapsed());
 
         if !event::poll(Duration::from_millis(250))? {
             continue;
@@ -813,7 +841,7 @@ fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Re
             KeyCode::Char('y') => {
                 let clip_dur = app.clipboard_clear_duration();
                 if let Some(entry) = app.vault.get(id) {
-                    let pw = entry.password.clone();
+                    let pw = zeroize::Zeroizing::new(entry.password.clone());
                     let title = entry.title.clone();
                     copy_secret(&pw, clip_dur)?;
                     if let Screen::List(s) = &mut app.screen {
@@ -1339,7 +1367,7 @@ pub(super) mod tests {
             screen: Screen::List(ListScreenState::new()),
             help: None,
             foot_page: 0,
-            last_activity: Instant::now(),
+            last_activity: Since::now(),
         }
     }
 
@@ -1851,5 +1879,57 @@ pub(super) mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    /// An idle lock stored as "never" (any huge value: the settings field
+    /// refuses one, a migrated or adopted vault may carry it) still locks
+    /// after a day, and a lock lets the vault go.
+    #[test]
+    fn an_open_vault_locks_after_a_day_idle_whatever_the_setting() {
+        let root = tempfile::TempDir::new().unwrap();
+        let layout = scratch_layout(root.path());
+        let mut app = vault_app(&layout);
+        let day = Duration::from_secs(yoink_core::model::MAX_HOLD_SECS);
+        app.vault.settings.idle_lock_secs = u64::MAX;
+        assert!(!app.idle_too_long_after(day - Duration::from_secs(1)));
+        assert!(app.idle_too_long_after(day), "locks at 24 h");
+        app.vault.settings.idle_lock_secs = 600;
+        assert!(app.idle_too_long_after(Duration::from_secs(600)));
+        assert!(!app.idle_too_long_after(Duration::from_secs(599)));
+        assert!(!app.idle_too_long());
+
+        app.vault.settings.idle_lock_secs = u64::MAX;
+        app.lock();
+        assert!(app.vault.entries.is_empty() && app.session.is_none());
+        assert!(!app.idle_too_long_after(day * 2), "locked: nothing to lock");
+        assert_eq!(
+            crate::ui::settings::currently(100_000),
+            "currently 100000s, held to 86400s (24 h at most)"
+        );
+        assert_eq!(crate::ui::settings::currently(300), "currently 300s");
+    }
+
+    /// A transfer password half typed on the unlock screen and left there
+    /// is forgotten after the idle time; the screen and its mode stay.
+    #[test]
+    fn a_password_left_typed_on_the_unlock_screen_is_forgotten() {
+        let root = tempfile::TempDir::new().unwrap();
+        let mut app = App::new(scratch_layout(root.path()));
+        app.screen = Screen::Unlock(UnlockState::new(UnlockMode::Password {
+            why: "fixture".into(),
+            store: false,
+        }));
+        for c in "fixture-half".chars() {
+            handle_unlock(&mut app, KeyCode::Char(c)).unwrap();
+        }
+        assert_eq!(unlock_state(&app).password, "fixture-half");
+        let idle = app.idle_lock_duration();
+        assert!(!app.forget_idle_typing(idle - Duration::from_secs(1)));
+        assert_eq!(unlock_state(&app).password, "fixture-half");
+        assert!(app.forget_idle_typing(idle));
+        let st = unlock_state(&app);
+        assert!(st.password.is_empty() && st.first.is_none());
+        assert!(matches!(st.mode, UnlockMode::Password { .. }));
+        assert!(!app.forget_idle_typing(idle * 2), "nothing left to forget");
     }
 }

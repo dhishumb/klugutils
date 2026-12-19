@@ -184,11 +184,21 @@ pub fn render(f: &mut Frame, area: Rect, state: &SettingsState, ctx: MenuContext
     f.render_widget(footer, chunks[2]);
 }
 
+/// A timeout as set, and what it is held to when that is over 24 h.
+pub fn currently(secs: u64) -> String {
+    let max = yoink_core::model::MAX_HOLD_SECS;
+    if secs > max {
+        format!("currently {secs}s, held to {max}s (24 h at most)")
+    } else {
+        format!("currently {secs}s")
+    }
+}
+
 fn render_menu(f: &mut Frame, area: Rect, cursor: usize, ctx: &MenuContext) {
     let descriptions = [
         String::new(),
-        format!("currently {}s", ctx.idle_secs),
-        format!("currently {}s", ctx.clip_secs),
+        currently(ctx.idle_secs),
+        currently(ctx.clip_secs),
         format!("{} custom", ctx.custom_category_count),
         ctx.vault_path.to_string(),
     ];

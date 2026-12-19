@@ -248,7 +248,13 @@ key is re-wrapped into `vault.key`; the database itself is unchanged.
 
 **Idle auto-lock timeout** and **Clipboard clear timeout** are stored
 inside the encrypted vault. Accepted range: 10–86400 seconds. Changes
-apply immediately — no restart needed.
+apply immediately — no restart needed. Whatever a vault carries (one
+migrated from 1.x or adopted from another machine may hold a larger
+value), both are held to **24 hours at most**: an open vault locks after
+a day idle at the latest, and a copy is cleared after a day at the
+latest. The menu shows such a value as `currently Ns, held to 86400s`,
+and `yoink store status` says `(set to Ns, held to 24 h at most)`. The
+idle time keeps counting while the computer sleeps.
 
 **Manage categories.** A sub-list of your custom categories: `a` adds
 one (a name that is empty, taken or a built-in's is refused), `d`
@@ -743,9 +749,18 @@ will clobber a vault.
 **Clipboard manager keeps history.** macOS/Linux clipboard apps often
 record everything copied. Yoink's auto-clear writes empty content
 after the timeout, but the manager may have kept the original. If
-this matters to you, disable history for your clipboard tool. (On
-Linux the copy is marked `x-kde-passwordManagerHint: secret`, which
-managers that honour it leave out.)
+this matters to you, disable history for your clipboard tool. (The copy
+is marked for them to leave out: `org.nspasteboard.ConcealedType` on
+macOS since 2.4.1, `x-kde-passwordManagerHint: secret` on Linux.)
+
+**macOS: the copy was never cleared (before 2.4.1).** `yoink get
+--copy` exited before its clear could run, so the password stayed on the
+pasteboard. Since 2.4.1 macOS hands the copy to `yoink serve-clipboard`
+as Linux does: the helper looks at the pasteboard's change count (never
+its text) four times a second, exits at once when anything else is
+copied, and otherwise clears the copy at the timeout if it is still
+Yoink's. At most one runs, and it always exits on its own, at the latest
+5 seconds after the timeout.
 
 **Linux: the copy vanished at once (before 2.1.0).** An X11 copy lives
 only while the program that made it runs. Since 2.1.0 `yoink get
@@ -754,7 +769,8 @@ helper in its own session that serves it until another program copies
 something or the clipboard timeout passes (then it clears it, if it is
 still Yoink's) and exits. A second copy's helper replaces the first.
 `ps` shows it as `yoink serve-clipboard <secs>`; the password is never
-on its command line.
+on its command line or in its environment, and the helper zeroes its
+copy when it lets go.
 
 **Letter shortcuts type into the search bar.** You're in search mode.
 Press `Esc` or `Enter` to return to normal mode. The border color of
