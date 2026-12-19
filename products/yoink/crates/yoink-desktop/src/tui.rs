@@ -63,6 +63,8 @@ struct App {
     /// The last key, on the monotonic and the wall clock (a machine asleep
     /// counts as idle).
     last_activity: Since,
+    /// A replica's background pull (idle on a vault of its own).
+    puller: crate::replica::Puller,
 }
 
 /// What a key did: no arm took it, an arm took it, or it quits.
@@ -97,9 +99,53 @@ impl App {
             help: None,
             foot_page: 0,
             last_activity: Since::now(),
+            puller: Default::default(),
         };
         app.start();
         app
+    }
+
+    /// On a replica: the one line an edit gets (`None` on a vault of its
+    /// own).
+    fn replica_refusal(&self) -> Option<String> {
+        self.layout
+            .replica_of()
+            .map(|h| crate::storage::replica_refusal(h, "this edit"))
+    }
+
+    /// The list's "replica of … · as of …" line, with the last pull's
+    /// failure in short.
+    fn replica_banner(&self) -> Option<String> {
+        let line = crate::replica::as_of_line(&self.layout)?;
+        Some(match &self.puller.failed {
+            Some(_) => format!("{line} · last pull failed (yoink replica pull says why)"),
+            None => line,
+        })
+    }
+
+    /// On a replica, while unlocked: take in a finished pull (the new copy
+    /// reopened and shown), and start the next when due. Never waits.
+    fn tick_replica(&mut self) {
+        if self.layout.replica_of().is_none() {
+            return;
+        }
+        if let Some(Ok(crate::replica::Pulled::Updated { .. })) = self.puller.poll()
+            && let Some(s) = &self.session
+        {
+            let (key, via) = (s.key.clone(), s.via);
+            if let Ok(fresh) = session::open_with(&self.layout, key, via)
+                && let Ok(v) = fresh.store.load_vault()
+            {
+                self.vault = v;
+                self.session = Some(fresh);
+            }
+        }
+        if let Some(s) = &self.session
+            && self.puller.due(std::time::Instant::now())
+        {
+            let key = s.key.clone();
+            self.puller.start(&self.layout, &key);
+        }
     }
 
     /// What the vault's state calls for: a first run, a migration, or the
@@ -152,6 +198,7 @@ impl App {
 
     fn lock(&mut self) {
         let via = self.session.as_ref().map(|s| s.via);
+        self.puller.forget();
         self.session = None;
         self.vault = Vault::new();
         self.help = None;
@@ -248,6 +295,7 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, layout: Layout) -
     let mut app = App::new(layout);
 
     loop {
+        app.tick_replica();
         terminal.draw(|f| draw(f, &mut app))?;
 
         if app.idle_too_long() {
@@ -278,6 +326,10 @@ fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, layout: Layout) -
 fn draw(f: &mut ratatui::Frame, app: &mut App) {
     let area = f.area();
     let page = if app.help.is_some() { 0 } else { app.foot_page };
+    let banner = app.replica_banner();
+    if let Screen::List(s) = &mut app.screen {
+        s.banner = banner;
+    }
     match &mut app.screen {
         Screen::FirstRun(s) => crate::ui::first_run::render(f, area, s, page),
         Screen::Unlock(s) => crate::ui::unlock::render(f, area, s, page),
@@ -697,11 +749,20 @@ fn handle_list(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<Did> 
 
     let clip_dur = app.clipboard_clear_duration();
     let available_categories = app.vault.settings.available_categories();
+    let refusal = app.replica_refusal();
 
     let Screen::List(state) = &mut app.screen else {
         return Ok(Did::Ignored);
     };
     let mode = state.mode;
+    // A replica: add, delete and edit say where edits happen instead.
+    if mode == ListMode::Normal
+        && matches!(code, KeyCode::Char('a' | 'd' | 'e'))
+        && let Some(line) = refusal
+    {
+        state.status = Some(line);
+        return Ok(Did::Used);
+    }
     let visible = state.visible(&app.vault);
     let visible_len = visible.len();
     let selected_id = visible.get(state.selected_entry).map(|e| e.id);
@@ -854,7 +915,12 @@ fn handle_list_overlay(app: &mut App, code: KeyCode, overlay: ListOverlay) -> Re
                 }
             }
             KeyCode::Char('e') => {
-                if let Some(entry) = app.vault.get(id) {
+                if let Some(line) = app.replica_refusal() {
+                    if let Screen::List(s) = &mut app.screen {
+                        s.close_overlay();
+                        s.status = Some(line);
+                    }
+                } else if let Some(entry) = app.vault.get(id) {
                     let next = Screen::Detail(DetailState::for_edit(entry));
                     app.screen = next;
                 }
@@ -896,6 +962,11 @@ fn handle_detail(app: &mut App, code: KeyCode) -> Result<Did> {
                 if state.current_is_secret() {
                     state.set_current(gen_lib::generate(Spec::default()));
                 }
+            }
+            KeyCode::Char('s') if app.layout.replica_of().is_some() => {
+                let mut list = ListScreenState::new();
+                list.status = app.replica_refusal();
+                app.screen = Screen::List(list);
             }
             KeyCode::Char('s') => {
                 let entry = state.to_entry();
@@ -960,6 +1031,7 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<D
     let vault_path_str = app.layout.db.display().to_string();
     let category_count = app.vault.settings.custom_categories.len();
     let categories_snapshot = app.vault.settings.custom_categories.clone();
+    let refusal = app.replica_refusal();
 
     let effect: SettingsEffect = {
         let Screen::Settings(state) = &mut app.screen else {
@@ -984,6 +1056,9 @@ fn handle_settings(app: &mut App, code: KeyCode, mods: KeyModifiers) -> Result<D
                 KeyCode::Enter => {
                     state.status = None;
                     match cursor {
+                        // A replica: the password, timeouts and categories
+                        // are the master's.
+                        0..=3 if refusal.is_some() => state.status = refusal.clone(),
                         0 => state.view = SettingsView::ChangePassword(PasswordChangeState::new()),
                         1 => {
                             state.view = SettingsView::EditTimeout(TimeoutEditState {
@@ -1368,6 +1443,7 @@ pub(super) mod tests {
             help: None,
             foot_page: 0,
             last_activity: Since::now(),
+            puller: Default::default(),
         }
     }
 
@@ -1931,5 +2007,73 @@ pub(super) mod tests {
         assert!(st.password.is_empty() && st.first.is_none());
         assert!(matches!(st.mode, UnlockMode::Password { .. }));
         assert!(!app.forget_idle_typing(idle * 2), "nothing left to forget");
+    }
+
+    /// A replica's TUI: add, delete, edit (from the list and the popup)
+    /// and the vault's settings each say where edits happen, and no byte
+    /// of vault.db changes; the list's title says whose copy it is.
+    #[test]
+    fn a_replica_refuses_every_edit_and_shows_as_of() {
+        let root = tempfile::TempDir::new().unwrap();
+        let layout = scratch_layout(root.path());
+        let s = ops::init(&layout, "fixture-password").unwrap();
+        let mut e = Entry::new(Category::Login, "alpha");
+        e.password = "pw-alpha".into();
+        s.store.put(&e).unwrap();
+        let key = s.key.clone();
+        drop(s);
+        yoink_core::store::settle_copy(&layout.db, &key).unwrap();
+        let mut c = crate::config::AppConfig::load(&layout.dir).unwrap();
+        c.replica_of = Some("megabox".into());
+        c.save(&layout.dir).unwrap();
+        let mut layout = Layout::at_in(&klug_paths::System, layout.dir.clone()).unwrap();
+        layout.keyring.store = Keystore::TestDir(root.path().join("keystore"));
+        let before = std::fs::read(&layout.db).unwrap();
+
+        let mut app = App::new(layout.clone());
+        assert!(matches!(app.screen, Screen::List(_)), "opened read-only");
+        let refused = crate::storage::replica_refusal("megabox", "this edit");
+        let status = |app: &App| match &app.screen {
+            Screen::List(s) => s.status.clone(),
+            Screen::Settings(s) => s.status.clone(),
+            _ => None,
+        };
+        for k in ['a', 'd', 'e'] {
+            press(&mut app, KeyCode::Char(k));
+            assert!(
+                matches!(app.screen, Screen::List(ref s) if s.overlay.is_none()),
+                "{k}"
+            );
+            assert_eq!(status(&app).as_deref(), Some(refused.as_str()), "{k}");
+        }
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::Char('e'));
+        assert!(matches!(app.screen, Screen::List(ref s) if s.overlay.is_none()));
+        assert_eq!(status(&app).as_deref(), Some(refused.as_str()));
+        press(&mut app, KeyCode::Char('s'));
+        for down in 0..4 {
+            let mut a = App::new(layout.clone());
+            a.screen = Screen::Settings(SettingsState::new());
+            for _ in 0..down {
+                press(&mut a, KeyCode::Down);
+            }
+            press(&mut a, KeyCode::Enter);
+            assert!(
+                matches!(a.screen, Screen::Settings(ref s) if matches!(s.view, SettingsView::Menu { .. })),
+                "menu item {down}"
+            );
+            assert_eq!(status(&a).as_deref(), Some(refused.as_str()), "item {down}");
+        }
+        app.screen = Screen::List(ListScreenState::new());
+        let pic = picture(&mut app, 120, 10);
+        assert!(pic.contains("replica of megabox · as of never"), "{pic}");
+        assert!(refused.contains("edits happen on megabox (ssh megabox yoink)"));
+        drop(app);
+        assert_eq!(
+            std::fs::read(&layout.db).unwrap(),
+            before,
+            "vault.db unchanged"
+        );
+        assert!(!crate::storage::replica_refusal("megabox:22863", "x").contains("22863"));
     }
 }

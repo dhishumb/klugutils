@@ -86,8 +86,10 @@ yoink/
     │   │   ├── clipboard.rs    # the serve-clipboard helper that holds and clears a copy
     │   │   ├── clock.rs        # monotonic-or-wall elapsed time (idle lock, clipboard)
     │   │   ├── config.rs       # AppConfig (config.toml in the data folder)
+    │   │   ├── replica.rs      # replica join / pull / status / leave, rekey, the TUI's puller
+    │   │   ├── serve.rs        # yoink serve: tailnet-only, listed devices, three routes
     │   │   └── storage.rs      # FilesystemStorage impl
-    │   └── tests/integration.rs
+    │   └── tests/              # cli.rs, integration.rs, no_copies.rs, replica.rs, linux.rs
     └── yoink-mobile/           # Dioxus UI (desktop preview + Android target)
         ├── src/
         │   ├── main.rs         # Dioxus components, state, copy helpers
@@ -450,9 +452,27 @@ every freed heap block for the copied text and for a locked vault's
 secrets (one test in that binary, so no other test's blocks are
 scanned).
 
-Current count on macOS: **120 tests** (56 in yoink-core, 38 in
+Replicas (`yoink serve`, `yoink replica`, `yoink rekey`) are tested with
+no tailnet and no network beyond 127.0.0.1: `serve::tests` (the device
+list, whois parsing, a hung `tailscale` killed in time, the snapshot
+replaced and deleted after a day on an injected clock), `replica::tests`
+in yoink-desktop (a master server thread and a replica in scratch
+folders: join, pull, 403, the three routes, a wrong password, `--replace`,
+rekey, a hung, cut-off or altered pull), `yoink_core::replica::tests`
+(the snapshot format, and a snapshot taken during bursts of writes never
+torn), and `tests/replica.rs`, which runs the built `yoink serve` and
+`yoink replica` in two scratch HOMEs. Tailscale is stood in for by
+`YOINK_TEST_TAILNET=<dir>` (debug builds only: a file `ip` with the
+address to bind, a file `whois` with the caller's name; no `ip` is no
+tailnet), and `YOINK_TEST_KEYSTORE=tripwire:<file>` is a keystore that
+records any touch and fails, to prove `yoink serve` never reads the key.
+Servers bind 127.0.0.1 on ports 47400–47599 (unit) and 47600–47699
+(`tests/replica.rs`), 10 per test.
+
+Current count on macOS: **151 tests**, 1 ignored (63 in yoink-core, 54 in
 yoink-desktop unit, 20 in `tests/cli.rs`, 5 in `tests/integration.rs`,
-1 in `tests/no_copies.rs`; `tests/linux.rs` runs on Linux only). The installer has a scratch-HOME test
+1 in `tests/no_copies.rs`, 8 in `tests/replica.rs`; `tests/linux.rs`
+runs on Linux only; the ignored one is the real-keychain round trip). The installer has a scratch-HOME test
 of its own, `scripts/migrate-test.sh` (a test vault with a known test
 password; needs `expect`), and `scripts/old-folder-test.sh` checks in
 seconds, with no build, that moving `~/.yoink` has ended (klugutils tag
@@ -565,6 +585,12 @@ Quick map of "where does X live":
 | TUI event loop + screen wiring | `yoink-desktop/src/tui.rs` |
 | TUI screens | `yoink-desktop/src/ui/*.rs` |
 | CLI subcommands | `yoink-desktop/src/cli.rs` |
+| `yoink serve`: Tailscale address, whois, device list, the three routes, snapshots | `yoink-desktop/src/serve.rs` |
+| `yoink replica join/pull/status/leave`, `rekey`, the TUI's background pull | `yoink-desktop/src/replica.rs` |
+| Snapshot format, key-less stable copy, verify-and-swap install | `yoink-core/src/replica.rs` |
+| Read-only open, rekey, settling a copied database | `yoink-core/src/store.rs` |
+| The edit refusal on a replica | `yoink-desktop/src/storage.rs` (`refuse_if_replica`) |
+| systemd user unit for `yoink serve` (not installed) | `scripts/yoink-serve.service` |
 | Clipboard auto-clear | `yoink-desktop/src/clipboard.rs` |
 | Dioxus UI components | `yoink-mobile/src/main.rs` |
 | Platform trait | `yoink-mobile/src/platform.rs` |

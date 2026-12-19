@@ -90,7 +90,13 @@ impl NoKey {
 /// not fit. Then the folder is tightened (0700 / 0600) and the recovery
 /// copy sealed when it is missing or stale.
 pub fn open_with(layout: &Layout, key: Key, via: Via) -> Result<Session> {
-    let store = Store::open(&layout.db, &key)?;
+    // A replica's copy only ever opens read-only: nothing here can write
+    // it, and a pull can rename a newer copy over it at any time.
+    let store = if layout.replica_of().is_some() {
+        Store::open_read_only(&layout.db, &key)?
+    } else {
+        Store::open(&layout.db, &key)?
+    };
     after_open(layout, &key);
     Ok(Session { store, key, via })
 }

@@ -2,6 +2,42 @@
 
 ## [Unreleased]
 
+## v2.5.0 (2026-12-19)
+
+- **Replicas: one vault on several computers, edited in one place.** One
+  machine (the master) runs `yoink serve`; others run `yoink replica join
+  <master>` once (the transfer password, once) and from then on hold a
+  read-only copy that works offline. `yoink replica pull` fetches the
+  master's edits, and the TUI pulls at start and every 5 minutes in the
+  background (2 s per step, never blocking), its list title saying
+  `replica of <master> · as of <time>`. `yoink replica status` and `store
+  status` say the same; `--json` adds `replica_of`, `as_of`, `pulled_at`,
+  `entries_pulled`. `yoink replica leave` ends it.
+- **`yoink serve`** listens on this machine's Tailscale address only
+  (never 0.0.0.0 or the LAN), serves only the devices listed in `[serve]
+  devices` (asked of `tailscale whois`; an empty list serves nobody;
+  read on every request), and answers three fixed routes. It holds no
+  key, opens no keychain and decrypts nothing: it hands out the encrypted
+  `vault.db` and `vault.key` as they are. With no Tailscale it says so in
+  one line and exits 0. Bounded: 4 connections, timeouts on every read
+  and write, one snapshot file (0600) deleted when replaced, after a day
+  unused, at SIGTERM and at the next start. `scripts/yoink-serve.service`
+  runs it as a systemd user service (not installed by `install.sh`).
+- **Every edit is refused on a replica**, in the CLI (exit 2) and the TUI,
+  naming the master where edits happen; the copy is opened read-only.
+- **Joining over a vault of its own** needs `--replace`, says first what
+  will happen, and keeps that vault's files in `before-replica-<time>/`,
+  never deleting them.
+- **`yoink rekey`** (the master): a new database key, `vault.key`
+  re-wrapped with the same transfer password; for a lost device. Every
+  replica must join again, and its pull says so.
+- **`config.toml` lists every option** as a commented line with its
+  default (`db_path`, `replica_of`, `[serve] devices`, `[serve] port`
+  22863). `yoink init` writes it when missing, and a save keeps the
+  file (it was removed when empty).
+- **docs/security.md** states what replicas add: any listed device can
+  fetch `vault.key` and guess the transfer password offline.
+
 ## v2.4.1 (2026-12-19)
 
 - **Fixed (macOS): `yoink get --copy` never cleared the clipboard.** The

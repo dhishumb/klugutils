@@ -44,9 +44,20 @@ pub fn check_new_password(pw: &str) -> Result<()> {
     Ok(())
 }
 
+/// `init` on a replica: refused, naming `replica leave`.
+pub fn refuse_init_on_replica(layout: &Layout) -> Result<()> {
+    match layout.replica_of() {
+        Some(host) => Err(Error::Usage(format!(
+            "init refused: this machine is a replica of {host}; to make a vault of its own, run yoink replica leave first"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// A new, empty vault: a new key kept in this machine's keystore (read
 /// back), `vault.db`, and `vault.key` wrapped with `password`.
 pub fn init(layout: &Layout, password: &str) -> Result<Session> {
+    refuse_init_on_replica(layout)?;
     match layout.state() {
         State::Ready => {
             return Err(Error::Msg(format!(
@@ -65,6 +76,9 @@ pub fn init(layout: &Layout, password: &str) -> Result<Session> {
     check_new_password(password)?;
     fsutil::private_dir(&layout.store_dir())?;
     fsutil::private_dir(&layout.dir)?;
+    // Every option, commented with its default, for the owner to find
+    // (`[serve] devices` on the master); an existing file is left alone.
+    crate::config::AppConfig::write_template_if_missing(&layout.dir)?;
     let k = layout.keyring.fixed_key().unwrap_or_else(Key::generate);
     let via = match layout.keyring.write(&k) {
         Ok(()) => Via::Keystore,
@@ -100,6 +114,7 @@ pub fn init(layout: &Layout, password: &str) -> Result<Session> {
 /// `vault.key`) copied into the data folder, or used where it is with
 /// `in_place`, and the key kept in this machine's keystore.
 pub fn adopt(layout: &Layout, src: &Path, in_place: bool, password: &str) -> Result<Session> {
+    layout.refuse_if_replica("adopt")?;
     let src = std::fs::canonicalize(src)
         .map_err(|_| Error::Missing(format!("no file at {}", src.display())))?;
     match store::file_kind(&src)? {
@@ -196,7 +211,7 @@ pub fn adopt(layout: &Layout, src: &Path, in_place: bool, password: &str) -> Res
 
 /// Keep `k` in the keystore when there is one; [`Via::Password`] when
 /// there is none here.
-fn keep_in_keystore(layout: &Layout, k: &Key) -> Result<Via> {
+pub fn keep_in_keystore(layout: &Layout, k: &Key) -> Result<Via> {
     match layout.keyring.write(k) {
         Ok(()) => Ok(Via::Keystore),
         // Asked once: whether there is a keystore at all is decided
@@ -217,6 +232,7 @@ fn keep_in_keystore(layout: &Layout, k: &Key) -> Result<Via> {
 /// migrates into the data folder and is dropped from `config.toml`; the
 /// old file stays where it was, renamed.
 pub fn migrate(layout: &Layout, password: &str, fail_at: Option<&str>) -> Result<Migrated> {
+    layout.refuse_if_replica("migrate")?;
     let Some(source) = layout.legacy() else {
         return Err(Error::Missing(match layout.state() {
             State::Ready => format!(
@@ -326,6 +342,7 @@ pub fn unlock(
 /// password; the database is unchanged. The current password must open
 /// `vault.key`, and the key in it must open the vault.
 pub fn change_password(layout: &Layout, current: &str, new: &str) -> Result<()> {
+    layout.refuse_if_replica("password change")?;
     layout.require_vault()?;
     check_new_password(new)?;
     let blob = std::fs::read(&layout.key_file)
@@ -397,6 +414,12 @@ pub fn status_json(layout: &Layout) -> serde_json::Value {
     });
     let r = recovery::status(&layout.store_dir()).json();
     if let (Some(m), serde_json::Value::Object(r)) = (v.as_object_mut(), r) {
+        m.extend(r);
+    }
+    // A replica: whose, and as of when (null on a vault of its own).
+    if let (Some(m), serde_json::Value::Object(r)) =
+        (v.as_object_mut(), crate::replica::status_json(layout))
+    {
         m.extend(r);
     }
     v

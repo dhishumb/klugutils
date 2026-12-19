@@ -970,7 +970,13 @@ fn a_1x_vault_path_elsewhere_migrates_into_the_data_folder() {
         "renamed where it was"
     );
     assert!(!drive.join("vault.yoink").exists());
-    assert!(!s.dir.join("config.toml").exists(), "vault_path dropped");
+    // vault_path dropped; the file stays as the commented template.
+    let config = std::fs::read_to_string(s.dir.join("config.toml")).unwrap();
+    assert!(
+        !config.contains("vault_path"),
+        "vault_path dropped: {config}"
+    );
+    assert!(config.contains("# replica_of = \"\""), "{config}");
     let o = s.run(&Keys::Dir, &["ls", "--json"], None);
     assert_eq!(code(&o), 0, "{}", err(&o));
     assert_eq!(

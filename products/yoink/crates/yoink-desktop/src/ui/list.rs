@@ -36,6 +36,8 @@ pub struct ListScreenState {
     pub overlay: Option<ListOverlay>,
     pub status: Option<String>,
     pub mode: ListMode,
+    /// On a replica: "replica of megabox · as of …" in the list's title.
+    pub banner: Option<String>,
 }
 
 impl ListScreenState {
@@ -46,6 +48,7 @@ impl ListScreenState {
             overlay: None,
             status: None,
             mode: ListMode::Normal,
+            banner: None,
         }
     }
 
@@ -219,7 +222,11 @@ pub fn render(f: &mut Frame, area: Rect, vault: &Vault, state: &mut ListScreenSt
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(format!(" entries ({visible_count}) ")),
+                .title(match &state.banner {
+                    // A replica: whose, and as of when.
+                    Some(b) => format!(" entries ({visible_count}) · {b} "),
+                    None => format!(" entries ({visible_count}) "),
+                }),
         )
         .highlight_style(
             Style::default()

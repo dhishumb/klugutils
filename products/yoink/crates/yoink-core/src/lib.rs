@@ -6,7 +6,8 @@
 //! (yoink-mobile reads those). The `store` feature is the desktop's 2.0.0
 //! vault: the SQLCipher database ([`store`]), its key in the keystore and
 //! wrapped with the transfer password ([`key`]), the recovery copy
-//! ([`recovery`]) and the 1.x migration ([`migrate`]).
+//! ([`recovery`]), the 1.x migration ([`migrate`]) and what a replica
+//! pulls ([`replica`]).
 
 pub mod crypto;
 pub mod error;
@@ -21,6 +22,8 @@ pub mod migrate;
 pub mod model;
 #[cfg(feature = "store")]
 pub mod recovery;
+#[cfg(feature = "store")]
+pub mod replica;
 #[cfg(feature = "store")]
 pub mod secret_service;
 pub mod storage;

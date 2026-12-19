@@ -4,6 +4,8 @@ pub mod clock;
 pub mod config;
 pub mod keys;
 pub mod ops;
+pub mod replica;
+pub mod serve;
 pub mod session;
 pub mod storage;
 pub mod tui;
