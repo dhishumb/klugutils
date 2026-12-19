@@ -3,13 +3,14 @@
 //! egui widgets that draw `earwig-core` data. Embed the whole thing
 //! ([`ListenerPicker`] + [`SessionView`]) or the parts: [`TableView`]
 //! over any `Tabular` row type, the [`ProfileView`] tab, the
-//! [`FlameGraph`] widget.
+//! [`FlameGraph`] widget, the [`AwsView`] tab.
 //!
 //! Built against egui 0.36, the version Pluck uses. Every glyph the
 //! widgets draw is in egui's default fonts (`tests/glyphs.rs` checks), and
 //! colours follow the theme ([`Tone`]).
 
 pub mod actions;
+pub mod aws;
 pub mod badge;
 pub mod console;
 pub mod overview;
@@ -22,6 +23,7 @@ pub mod theme;
 pub mod views;
 
 pub use actions::SessionAction;
+pub use aws::{AwsView, aws_table};
 pub use badge::{badge, dot, method_tone, session_tab, status_tone};
 pub use console::ConsoleView;
 pub use overview::OverviewView;

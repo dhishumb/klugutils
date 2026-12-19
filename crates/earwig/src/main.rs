@@ -67,6 +67,11 @@ struct StreamOpts {
     /// full. Only requests sent to the tap's address are seen; no sudo.
     #[arg(long, value_name = "PORT", num_args = 0..=1, default_missing_value = "0")]
     tap: Option<u16>,
+    /// The app's port the tap relays to (default: its lowest listening
+    /// port). For a process that listens on several, e.g. podman's
+    /// gvproxy forwarding one port per container. Implies `--tap`.
+    #[arg(long, value_name = "PORT")]
+    tap_to: Option<u16>,
     #[command(flatten)]
     proxy: ProxyArgs,
 }
@@ -316,6 +321,17 @@ enum Cmd {
     },
     /// Open the window with an exported session.
     Open { file: String },
+    /// The AWS calls in an exported session: per service and operation
+    /// (calls, errors, throttling, retries, time, bytes, tokens), then each
+    /// call with its resource, region, error, attempt and request id.
+    #[command(alias = "aws-summary")]
+    Aws {
+        /// An export (`earwig export`, `--export FILE`, the window's Export).
+        file: std::path::PathBuf,
+        /// Calls to list after the summary (human output; 0: none).
+        #[arg(long, default_value_t = 50, value_name = "N")]
+        top: usize,
+    },
     /// Print shell code that lets a shell follow the shared proxy, for
     /// `eval` in your rc file: `eval "$(earwig shell-init zsh)"` in
     /// ~/.zshrc. It defines `earwig-proxy on|off|status` (off by default
@@ -370,6 +386,7 @@ fn main() {
     let code = match cli.command {
         None | Some(Cmd::Gui) => app::run(None),
         Some(Cmd::Open { file }) => app::run(Some(file)),
+        Some(Cmd::Aws { file, top }) => cli::aws_summary(&file, top, cli.json),
         Some(Cmd::List) => cli::list(cli.json),
         Some(Cmd::Caps) => cli::caps(cli.json),
         Some(Cmd::Info {

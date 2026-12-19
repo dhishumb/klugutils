@@ -127,6 +127,39 @@ fn is_rust_panic_note(t: &str) -> bool {
         || t.starts_with("note: Some details are omitted, run with `RUST_BACKTRACE=")
 }
 
+/// Cargo's right-aligned status lines (`   Compiling foo v0.1.0`,
+/// `    Finished ...`): indented, but their own lines, not a
+/// continuation of the warning before them.
+fn is_cargo_status(t: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "Adding",
+        "Archiving",
+        "Blocking",
+        "Building",
+        "Checking",
+        "Compiling",
+        "Documenting",
+        "Downloaded",
+        "Downloading",
+        "Fetching",
+        "Finished",
+        "Fresh",
+        "Installed",
+        "Installing",
+        "Locking",
+        "Packaging",
+        "Removed",
+        "Replacing",
+        "Running",
+        "Updating",
+        "Uploading",
+        "Verifying",
+        "Waiting",
+    ];
+    t.split_once(' ')
+        .is_some_and(|(verb, _)| VERBS.contains(&verb))
+}
+
 /// Parses the lines of one source in order. Continuation lines get the
 /// level and target of the line they continue: indented lines (stack
 /// frames) after any line, and every unparsed line of a Rust panic
@@ -160,7 +193,7 @@ impl LineParser {
         let unparsed = p.format == LineFormat::Raw;
         let t = p.raw.trim();
         let panic_line = self.in_panic > 0 && !blank && (unparsed || is_rust_panic_note(t));
-        if (unparsed && indented && !blank) || panic_line {
+        if (unparsed && indented && !blank && !is_cargo_status(t)) || panic_line {
             if let Some((level, target)) = &self.last {
                 p.level = *level;
                 p.target = target.clone();
@@ -515,7 +548,7 @@ fn parse_text(t: &str, raw: &str) -> Option<ParsedLine> {
     let mut target: Option<String> = others
         .last()
         .map(|o| strip_wrappers(o).to_string())
-        .filter(|s| !s.is_empty() && !s.chars().all(|c| c.is_ascii_digit() || c == '#'));
+        .filter(|s| s.chars().any(|c| c.is_alphabetic()));
     let mut rest = after_level.trim_start();
 
     if let Some(colon) = level_tok.find(':')
@@ -565,7 +598,97 @@ fn parse_text(t: &str, raw: &str) -> Option<ParsedLine> {
             rest = rest[next.len()..].trim_start();
         }
     }
-    Some(text_line(ts_parts, level, target, rest.to_string(), raw))
+    let mut line = text_line(ts_parts, level, target, rest.to_string(), raw);
+    line.fields = trailing_fields(rest);
+    Some(line)
+}
+
+/// The `key=value` pairs that end a text line, as `tracing`'s default
+/// format and many others write them (`prompt done agent=a ms=9647`).
+/// Values are unquoted words, quoted strings, or comma lists
+/// (`agents=a, b, c`). Empty when the line does not end in pairs. The
+/// message keeps them too: this only makes them filterable fields.
+fn trailing_fields(text: &str) -> BTreeMap<String, String> {
+    let starts = text
+        .char_indices()
+        .filter(|&(i, c)| {
+            (i == 0 || text[..i].ends_with(char::is_whitespace))
+                && (c.is_ascii_alphabetic() || c == '_')
+        })
+        .map(|(i, _)| i)
+        .take(64);
+    for i in starts {
+        if let Some(pairs) = field_run(&text[i..]) {
+            return pairs.into_iter().collect();
+        }
+    }
+    BTreeMap::new()
+}
+
+/// `text` as nothing but `key=value` pairs.
+fn field_run(text: &str) -> Option<Vec<(String, String)>> {
+    let mut pairs = Vec::new();
+    let mut rest = text.trim_end();
+    while !rest.is_empty() {
+        let eq = rest.find('=')?;
+        let key = &rest[..eq];
+        let ident = key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
+        if key.is_empty() || !ident {
+            return None;
+        }
+        rest = &rest[eq + 1..];
+        let value;
+        if let Some(q) = rest.strip_prefix('"') {
+            // A quoted value: up to the closing quote, `\"` escaped.
+            let mut out = String::new();
+            let mut chars = q.char_indices();
+            let mut end = None;
+            while let Some((j, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some((_, n)) = chars.next() {
+                            out.push(n);
+                        }
+                    }
+                    '"' => {
+                        end = Some(j + 1);
+                        break;
+                    }
+                    c => out.push(c),
+                }
+            }
+            rest = &q[end?..];
+            if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+                return None;
+            }
+            value = out;
+        } else {
+            // Words; one ending in a comma continues the value.
+            let mut end = 0;
+            loop {
+                let word_end = rest[end..]
+                    .find(char::is_whitespace)
+                    .map_or(rest.len(), |k| end + k);
+                let word = &rest[end..word_end];
+                let next = rest[word_end..].trim_start();
+                let continues = word.ends_with(',')
+                    && !next.is_empty()
+                    && !next.split_whitespace().next().unwrap_or("").contains('=');
+                end = word_end;
+                if !continues {
+                    break;
+                }
+                end = rest.len() - next.len();
+            }
+            value = rest[..end].to_string();
+            rest = &rest[end..];
+        }
+        pairs.push((key.to_string(), value));
+        rest = rest.trim_start();
+    }
+    (!pairs.is_empty()).then_some(pairs)
 }
 
 fn text_line(
@@ -827,6 +950,55 @@ mod tests {
             (l.level, l.message.as_str(), l.raw.as_str()),
             (Level::Info, "ready", " INFO ready")
         );
+    }
+
+    #[test]
+    fn trailing_key_values_become_fields() {
+        // tracing-subscriber's default format (flowsmith-server's log).
+        let l = p(
+            "2026-12-19T05:19:58.752873Z  INFO flowsmith_server: prompt agent=aalpaca flow=- chars=32 gateway_ms=\"0.06\"",
+        );
+        assert_eq!(l.target.as_deref(), Some("flowsmith_server"));
+        assert_eq!(
+            l.message,
+            "prompt agent=aalpaca flow=- chars=32 gateway_ms=\"0.06\""
+        );
+        let f = |k: &str| l.fields.get(k).map(String::as_str);
+        assert_eq!(f("agent"), Some("aalpaca"));
+        assert_eq!(f("flow"), Some("-"));
+        assert_eq!(f("gateway_ms"), Some("0.06"));
+        let l = p(
+            "2026-12-19T05:19:42Z  INFO flowsmith_server: agents config=/a b.toml agents=ollama, aalpaca, copilot default=aalpaca",
+        );
+        // `config=/a` is followed by a plain word: the run starts later.
+        assert_eq!(l.fields.get("config"), None);
+        assert_eq!(
+            l.fields.get("agents").map(String::as_str),
+            Some("ollama, aalpaca, copilot")
+        );
+        assert_eq!(l.fields.get("default").map(String::as_str), Some("aalpaca"));
+        // Pairs mid-sentence, or none: no fields.
+        assert!(p("INFO set x=1 and go on").fields.is_empty());
+        assert!(p("WARN disk almost full").fields.is_empty());
+        assert!(p("ERROR bad \"quote x=\"1").fields.is_empty());
+        let l = p("INFO done msg=\"two words\" ok=true");
+        assert_eq!(l.fields.get("msg").map(String::as_str), Some("two words"));
+    }
+
+    #[test]
+    fn cargo_output_keeps_its_own_lines() {
+        let mut lp = LineParser::new();
+        let w = lp.parse("warning: unused variable: `x`");
+        assert_eq!(w.level, Level::Warn);
+        let at = lp.parse("  --> src/main.rs:2:9");
+        assert_eq!(at.level, Level::Warn);
+        let note = lp.parse("  = note: `#[warn(unused_variables)]` on by default");
+        assert_ne!(note.target.as_deref(), Some("="));
+        let done =
+            lp.parse("    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.20s");
+        assert_eq!(done.level, Level::Unknown);
+        let run = lp.parse("     Running `target/debug/flowsmith-server`");
+        assert_eq!(run.level, Level::Unknown);
     }
 
     #[test]

@@ -18,7 +18,10 @@ use serde_json::json;
 
 use crate::{LaunchArgs, ProfileArgs, ProxyArgs, StreamOpts, UnifiedLogArg};
 
+mod aws;
 mod extra;
+
+pub use aws::aws_summary;
 pub use extra::{info, restart};
 
 fn print_json(v: &serde_json::Value) -> i32 {
@@ -494,6 +497,7 @@ pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> 
             poll_ms: 500,
             reveal_secrets: reveal,
             tap: None,
+            tap_to: None,
             proxy: a.clone(),
         };
         std::thread::scope(|sc| {
@@ -506,7 +510,7 @@ pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> 
                     std::thread::sleep(Duration::from_millis(100));
                 }
             });
-            pump(&session, &o, json);
+            pump(&session, &o, json, OnSignal::Stop);
             session.stop();
         });
         0
@@ -749,6 +753,61 @@ fn human_flow(f: &Flow, printed: &mut HashSet<u64>) -> Option<String> {
             .map(|n| format!(" [{n}]"))
             .unwrap_or_default(),
     ))
+    .map(|line| match f.aws.as_deref() {
+        Some(a) => format!("{line}\n         {}", aws_line(a)),
+        None => line,
+    })
+}
+
+/// One line about an AWS call: `AWS DynamoDB Query table=Orders
+/// us-east-1 · error ... · attempt 2/3 · req 1234`.
+pub(crate) fn aws_line(a: &earwig_core::aws::AwsCall) -> String {
+    let mut parts = vec![format!("AWS {}", a.title())];
+    if let Some(r) = &a.resource {
+        parts.push(ellipsize(r, 80));
+    }
+    if let Some(r) = &a.region {
+        parts.push(r.clone());
+    }
+    let mut extra: Vec<String> = Vec::new();
+    if a.encrypted {
+        extra.push("encrypted: run with --proxy to see the operation".into());
+    }
+    if let Some(c) = &a.error_code {
+        let m = a
+            .error_message
+            .as_deref()
+            .map(|m| format!(": {}", ellipsize(m, 80)))
+            .unwrap_or_default();
+        extra.push(format!("error {c}{m}"));
+    }
+    if a.throttled {
+        extra.push("THROTTLED".into());
+    }
+    if let Some(n) = a.attempt {
+        extra.push(match a.max_attempts {
+            Some(m) => format!("attempt {n}/{m}"),
+            None => format!("attempt {n}"),
+        });
+    }
+    if let (Some(i), Some(o)) = (a.input_tokens, a.output_tokens) {
+        extra.push(format!("tokens {i} in, {o} out"));
+    }
+    if let Some(c) = &a.consumed_capacity {
+        extra.push(format!("{c} capacity units"));
+    }
+    if let Some(n) = a.item_count {
+        extra.push(format!("{n} items"));
+    }
+    if let Some(r) = &a.request_id {
+        extra.push(format!("req {r}"));
+    }
+    let mut out = parts.join(" ");
+    for e in extra {
+        out.push_str(" · ");
+        out.push_str(&e);
+    }
+    out
 }
 
 /// Human-readable form of an event; `None` for ones not worth a line
@@ -961,11 +1020,54 @@ fn human_alloc_sites(a: &AllocSites, top: usize) -> String {
     s
 }
 
-/// Print events until the process exits, the deadline passes, or stdout
-/// closes. Returns the process's exit code when known.
-fn pump(session: &Session, o: &StreamOpts, json: bool) -> Option<i32> {
+/// The last SIGINT, SIGTERM or SIGHUP received (0: none since the last
+/// look), for `run`, `stream` and `export`.
+static LAST_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    // Async-signal-safe: only an atomic store.
+    LAST_SIGNAL.store(sig, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Catch SIGINT, SIGTERM and SIGHUP instead of dying of them, so `pump`
+/// can act on them (see [`OnSignal`]). Call after spawning a child:
+/// handlers, unlike "ignore", are not inherited across `exec`.
+fn capture_stop_signals() {
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only stores to an atomic.
+        unsafe {
+            libc::signal(sig, on_signal as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+/// What a stop signal does to [`pump`].
+#[derive(Clone, Copy)]
+pub(crate) enum OnSignal {
+    /// Watching a process earwig did not start: stop watching.
+    Stop,
+    /// A child earwig started (`run`, `restart`): pass the signal on and
+    /// keep reading until it exits, at most [`CHILD_GRACE`] after a
+    /// SIGTERM or SIGHUP (then the session kills it).
+    Forward(u32),
+}
+
+/// How long a child may take to exit after a forwarded SIGTERM or SIGHUP.
+const CHILD_GRACE: Duration = Duration::from_secs(10);
+
+/// Did Ctrl-C at the terminal already reach the child? It does when earwig
+/// runs in the terminal's foreground process group (the child shares it).
+fn terminal_sent_sigint() -> bool {
+    // SAFETY: plain queries of this process and its stdin.
+    unsafe { libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() }
+}
+
+/// Print events until the process exits, the deadline passes, stdout
+/// closes or a stop signal says so ([`OnSignal`]). Returns the process's
+/// exit code when known.
+fn pump(session: &Session, o: &StreamOpts, json: bool, on_signal: OnSignal) -> Option<i32> {
     let rx = session.subscribe();
-    let deadline = o
+    let mut deadline = o
         .duration
         .map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
     let stdout = std::io::stdout();
@@ -973,6 +1075,25 @@ fn pump(session: &Session, o: &StreamOpts, json: bool) -> Option<i32> {
     let mut printed = HashSet::new();
     let mut tapper = extra::Tapper::new(o);
     loop {
+        let sig = LAST_SIGNAL.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if sig != 0 {
+            match on_signal {
+                OnSignal::Stop => return None,
+                OnSignal::Forward(pid) => {
+                    let from_terminal = sig == libc::SIGINT && terminal_sent_sigint();
+                    if !from_terminal && pid != 0 {
+                        // SAFETY: signalling our own child by pid.
+                        unsafe {
+                            libc::kill(pid as libc::pid_t, sig);
+                        }
+                    }
+                    if sig != libc::SIGINT {
+                        let grace = Instant::now() + CHILD_GRACE;
+                        deadline = Some(deadline.map_or(grace, |d| d.min(grace)));
+                    }
+                }
+            }
+        }
         tapper.poll(session);
         let wait = match deadline {
             // Deadline passed: stop.
@@ -1030,7 +1151,10 @@ pub fn stream(pid: u32, o: &StreamOpts, p: &ProfileArgs, json: bool) -> i32 {
         Ok(s) => s,
         Err(e) => return fail(json, &e.to_string()),
     };
-    pump(&session, o, json);
+    // Ctrl-C (or a kill) ends the watch, not the watched process; the
+    // export is still written.
+    capture_stop_signals();
+    pump(&session, o, json, OnSignal::Stop);
     if let Some(path) = &p.export {
         return write_export(&session, path, json);
     }
@@ -1060,7 +1184,22 @@ pub fn export(
     }
     let rx = session.subscribe();
     let deadline = Instant::now() + Duration::from_secs_f64(secs);
+    // `--tap` records requests sent to the tap, as with `stream`.
+    let mut tapper = extra::Tapper::new(o);
+    // Ctrl-C (or a kill) ends the recording early; the file is still written.
+    capture_stop_signals();
     while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if let Some(t) = tapper.poll(&session) {
+            // Nothing else is printed while recording: say where to send.
+            eprintln!(
+                "earwig: tapping incoming requests: send them to {} (relayed to {})",
+                t.url().unwrap_or_default(),
+                t.upstream.as_deref().unwrap_or("?")
+            );
+        }
+        if LAST_SIGNAL.swap(0, std::sync::atomic::Ordering::SeqCst) != 0 {
+            break;
+        }
         match rx.recv_timeout(left.min(Duration::from_millis(250))) {
             Ok(env) if matches!(env.event, Event::Exited(_)) => break,
             Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1340,14 +1479,13 @@ pub fn run(
         Ok(s) => s,
         Err(e) => return fail(json, &e.to_string()),
     };
-    // Ctrl-C reaches the child (same process group); earwig keeps running
-    // until the child has exited so its last lines and exit code are shown.
-    // Set after spawning so the child does not inherit "ignore".
-    // SAFETY: installing SIG_IGN for SIGINT has no preconditions.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-    }
-    let code = pump(&session, o, json);
+    // Ctrl-C at the terminal reaches the child (same process group);
+    // earwig keeps running until the child has exited so its last lines
+    // and exit code are shown. A SIGINT, SIGTERM or SIGHUP sent to earwig
+    // alone (`kill`, a supervisor, a script) is passed on to the child, so
+    // it is never left running without earwig, and the export is written.
+    capture_stop_signals();
+    let code = pump(&session, o, json, OnSignal::Forward(session.pid()));
     if let Some(path) = &p.export {
         write_export(&session, path, json);
     }

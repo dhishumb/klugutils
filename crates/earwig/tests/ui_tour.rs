@@ -78,6 +78,9 @@ const SMALL: &[&str] = &[
     "20-profile-heap-leaks-allocsites",
     "21-traffic-reduced",
     "21b-traffic-proxy",
+    "40-aws-calls",
+    "41-aws-call-details",
+    "43-aws-encrypted",
     "21c-traffic-decrypted-selected",
     "24-exited-logs",
     "26-empty-traffic",
@@ -1165,8 +1168,11 @@ fn session_scenes(p: &mut Pass) {
     p.check(
         "a decrypted flow says so and shows credentials redacted",
         d.contains("decrypted by earwig's HTTPS proxy")
-            && d.contains("Authorization: AWS4-HMAC-SHA256 [redacted")
+            && d.contains(
+                "Authorization: AWS4-HMAC-SHA256 Credential=[redacted, 18 chars]/20261218/us-east-1/sts/aws4_request"
+            )
             && d.contains("X-Amz-Security-Token: [redacted")
+            && !d.contains("ASIAEXAMPLE")
             && !d.contains("Signature=5d672d79"),
     );
     p.shot(&mut h, "21c-traffic-decrypted-selected");
@@ -1227,6 +1233,93 @@ fn session_scenes(p: &mut Pass) {
     p.shot(&mut h, "31-session-exported");
 }
 
+/// The AWS tab: a decrypted agent worker's calls (summary, errors,
+/// throttling and the retry, details), then a session without the
+/// proxy, where AWS shows only as encrypted connections.
+fn aws_scenes(p: &mut Pass) {
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(support::listeners()),
+        support::reduced_caps(),
+        vec![view(support::aws_session()), view(support::node_session())],
+        0,
+    ));
+    let n = support::aws_session().flows.len();
+    click(&mut h, &format!("AWS ({n})"));
+    p.check(
+        "AWS tab lists every AWS call of the session",
+        status(&h, "AWS calls") == (n, n),
+    );
+    p.check(
+        "AWS summary counts errors, throttling and retries",
+        has_label_starting(&h, "10 calls · 4 errors · 1 throttled · 1 retry"),
+    );
+    p.check(
+        "AWS summary lists each service and operation",
+        has_label(&h, "Bedrock Runtime")
+            && has_label(&h, "Tokens in/out")
+            && has_label(&h, "412 / 96"),
+    );
+    p.shot(&mut h, "40-aws-calls");
+    // The grid's headers repeat the table's: hide it to read the columns.
+    click(&mut h, "By operation");
+    let ops = column(&h, "Operation");
+    p.check(
+        &format!("AWS rows name the operation ({ops:?})"),
+        [
+            "GetCallerIdentity",
+            "Query",
+            "Converse",
+            "PutItem",
+            "GetObject",
+            "SendMessage",
+            "Invoke",
+        ]
+        .iter()
+        .all(|o| ops.iter().any(|c| c == o)),
+    );
+    let st = column(&h, "Status");
+    p.check(
+        &format!("AWS status shows the error code ({st:?})"),
+        st.iter().any(|c| c == "400 throttled")
+            && st.iter().any(|c| c == "400 ConditionalCheckFailed")
+            && st.iter().any(|c| c == "404 NoSuchKey"),
+    );
+    click(&mut h, "By operation");
+    click_row(&mut h, |t| t == "Converse");
+    let d = label_of(&h.get_by_label_contains("── AWS "));
+    p.check(
+        "AWS details: model, tokens, request id, then the exchange, redacted",
+        d.contains("── AWS Bedrock Runtime Converse ──")
+            && d.contains("us.anthropic.claude-haiku-4-5-20251001-v1:0")
+            && d.contains("input tokens    412")
+            && d.contains("request id")
+            && d.contains("── request ──")
+            && d.contains(
+                "Credential=[redacted, 20 chars]/20261218/us-east-1/bedrock/aws4_request",
+            )
+            && !d.contains("AKIAIOSFODNN7EXAMPLE"),
+    );
+    p.shot(&mut h, "41-aws-call-details");
+    click_row(&mut h, |t| t == "Converse");
+    type_into(&mut h, |h| input_right_of(h, "Search").rect(), "throttled");
+    p.check(
+        "searching \"throttled\" finds the throttled write",
+        status(&h, "AWS calls") == (1, n),
+    );
+    p.shot(&mut h, "42-aws-search-throttled");
+
+    // Reduced mode without the proxy: AWS connections, encrypted.
+    click_starting(&mut h, "node (5151) ·");
+    click_starting(&mut h, "AWS (");
+    p.check(
+        "without the proxy, AWS calls are encrypted connections with a hint",
+        has_label_containing(&h, "Encrypted connections: only the service and region")
+            && has_label_starting(&h, "23 encrypted connections · ")
+            && has_label(&h, "(encrypted)"),
+    );
+    p.shot(&mut h, "43-aws-encrypted");
+}
+
 #[test]
 fn ui_tour() {
     // Times in the tables are local time: show them in UTC so the pictures
@@ -1248,10 +1341,17 @@ fn ui_tour() {
         side_panel_scenes(&mut p);
         shell_proxy_scenes(&mut p);
         session_scenes(&mut p);
+        aws_scenes(&mut p);
         all_files.append(&mut p.files);
         all_checks.append(&mut p.checks);
         all_findings.append(&mut p.findings);
     }
+    // The AWS tab also light and small (its table is wide).
+    let mut p = Pass::new(Theme::Light, 900.0, 600.0, true);
+    aws_scenes(&mut p);
+    all_files.append(&mut p.files);
+    all_checks.append(&mut p.checks);
+    all_findings.append(&mut p.findings);
     let dir = out_dir();
     all_checks.extend(all_findings.iter().cloned());
     std::fs::write(dir.join("assertions.txt"), all_checks.join("\n") + "\n").unwrap();

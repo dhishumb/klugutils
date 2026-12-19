@@ -591,6 +591,21 @@ impl Tabular for Connection {
     }
 }
 
+/// How much of each body the Traffic search looks in.
+const SEARCH_BODY_MAX: usize = 4 * 1024;
+
+/// At most `max` bytes of `s`, cut at a character boundary.
+fn head(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 impl Flow {
     /// The "Request" column: `GET /path` for HTTP/1 and HTTP/2,
     /// `gRPC pkg.Service/Method` for gRPC, the SNI for TLS, the payload
@@ -756,6 +771,23 @@ impl Tabular for Flow {
                 s.push_str(k);
                 s.push_str(": ");
                 s.push_str(v);
+            }
+        }
+        // The start of each body: rows that differ only in what they
+        // send (`POST /invocations`) are found by it. Bounded so a search
+        // over many rows stays cheap.
+        for m in [&self.http, &self.response].into_iter().flatten() {
+            if let Some(b) = &m.body_preview {
+                s.push(' ');
+                s.push_str(head(b, SEARCH_BODY_MAX));
+            }
+        }
+        if let Some(a) = &self.aws {
+            s.push(' ');
+            s.push_str(&a.title());
+            if let Some(c) = &a.error_code {
+                s.push(' ');
+                s.push_str(c);
             }
         }
         if let Some(c) = &self.grpc {
@@ -1137,6 +1169,38 @@ mod tests {
         let mut q = Query::default().filter(LogColumn::Source, "web");
         q.set_filter(LogColumn::Source, "");
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn flow_search_looks_in_the_start_of_bodies() {
+        use crate::model::HttpMessage;
+        let call = |id: u64, body: String| Flow {
+            id,
+            kind: FlowKind::Http,
+            http: Some(HttpMessage {
+                is_request: true,
+                method: Some("POST".into()),
+                path: Some("/invocations".into()),
+                body_preview: Some(body),
+                ..HttpMessage::default()
+            }),
+            ..Flow::default()
+        };
+        let rows = vec![
+            call(1, r#"{"flow":"addition","x":2}"#.into()),
+            call(2, r#"{"flow":"react-agent"}"#.into()),
+            // Past the bound: not searched.
+            call(3, format!("{}é needle", "x".repeat(SEARCH_BODY_MAX - 1))),
+        ];
+        let ids = |q: &str| -> Vec<u64> {
+            select(&rows, &Query::default().search(q), 0)
+                .into_iter()
+                .map(|i| rows[i].id)
+                .collect()
+        };
+        assert_eq!(ids("react-agent"), vec![2]);
+        assert_eq!(ids("invocations addition"), vec![1]);
+        assert!(ids("needle").is_empty());
     }
 
     #[test]

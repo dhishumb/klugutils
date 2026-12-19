@@ -948,7 +948,7 @@ impl AppDecoder {
             m.body_truncated = body.truncated || !done;
             m.complete = done;
             if !is_grpc && !body.preview.is_empty() {
-                m.body_preview = Some(http::printable(&body.preview));
+                m.body_preview = Some(crate::body::preview_text(&body.preview));
             }
         }
         if let Some((rq, rs)) = &mut s.grpc {

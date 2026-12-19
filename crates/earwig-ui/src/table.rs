@@ -208,6 +208,11 @@ impl<T: Tabular> TableView<T> {
         &mut self.query
     }
 
+    /// Changes whenever a row is added or updated.
+    pub fn version(&self) -> u64 {
+        self.data.version()
+    }
+
     /// Rows stored and not hidden by Clear.
     pub fn len(&self) -> usize {
         self.data.len().saturating_sub(self.cleared_count)

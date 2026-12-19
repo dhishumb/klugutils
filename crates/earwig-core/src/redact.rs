@@ -51,20 +51,33 @@ const SENSITIVE_WORDS: &[&str] = &[
     "api_key",
     "credential",
     "signature",
-    "session",
 ];
 
-/// Is a header with this name redacted by default?
+/// Is a header with this name redacted by default? Any header naming a
+/// session (`X-Session-Id`, `X-Custom-Session`) is: headers carrying a
+/// session are its credential.
 pub fn is_sensitive_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    SENSITIVE_HEADERS.contains(&n.as_str()) || is_sensitive_key(&n)
+    SENSITIVE_HEADERS.contains(&n.as_str()) || is_sensitive_key(&n) || n.contains("session")
 }
 
 /// Is a query parameter, JSON key, XML element or form field with this
 /// name redacted by default?
+///
+/// A key naming a session is only when it *is* the session (`session`,
+/// `sessionId`, `session_key`, `PHPSESSID`, `sid`); keys that merely start
+/// with the word (ACP's `sessionUpdate`, `sessionCount`) are data.
 pub fn is_sensitive_key(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    SENSITIVE_WORDS.iter().any(|w| n.contains(w))
+    if SENSITIVE_WORDS.iter().any(|w| n.contains(w)) {
+        return true;
+    }
+    let flat: String = n.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    flat == "sid"
+        || flat.ends_with("sessid")
+        || ["session", "sessionid", "sessionkey"]
+            .iter()
+            .any(|s| flat.ends_with(s))
 }
 
 fn placeholder(secret: &str) -> String {
@@ -101,7 +114,10 @@ pub fn redact_value(name: &str, value: &str) -> String {
         }
         return out;
     }
-    // `Bearer x`, `Basic x`, `AWS4-HMAC-SHA256 Credential=...`.
+    if let Some(v) = sigv4_value(value) {
+        return v;
+    }
+    // `Bearer x`, `Basic x`.
     if let Some((scheme, rest)) = value.split_once(' ')
         && !scheme.is_empty()
         && scheme.len() <= 32
@@ -112,6 +128,37 @@ pub fn redact_value(name: &str, value: &str) -> String {
         return format!("{scheme} {}", placeholder(rest));
     }
     placeholder(value)
+}
+
+/// An AWS Signature Version 4 `Authorization` value with the access key
+/// id and the signature hidden and the rest kept: the credential scope
+/// (date, region, service: the classic cause of a `SignatureDoesNotMatch`)
+/// and the signed header names are no secrets.
+///
+/// ```text
+/// AWS4-HMAC-SHA256 Credential=[redacted, 20 chars]/20240101/us-east-1/sts/aws4_request, SignedHeaders=host;x-amz-date, Signature=[redacted, 64 chars]
+/// ```
+fn sigv4_value(value: &str) -> Option<String> {
+    let (scheme, rest) = value.split_once(' ')?;
+    if !scheme.starts_with("AWS4-") {
+        return None;
+    }
+    let parts: Vec<String> = rest
+        .split(',')
+        .map(|part| {
+            let p = part.trim();
+            match p.split_once('=') {
+                Some((k, v)) if k.eq_ignore_ascii_case("Credential") => match v.split_once('/') {
+                    Some((key_id, scope)) => format!("{k}={}/{scope}", placeholder(key_id)),
+                    None => format!("{k}={}", placeholder(v)),
+                },
+                Some((k, _)) if k.eq_ignore_ascii_case("SignedHeaders") => p.to_string(),
+                Some((k, v)) => format!("{k}={}", placeholder(v)),
+                None => placeholder(p),
+            }
+        })
+        .collect();
+    Some(format!("{scheme} {}", parts.join(", ")))
 }
 
 /// Redact sensitive headers in place. Returns whether any value changed.
@@ -137,6 +184,19 @@ pub fn redact_target(target: &str) -> Option<String> {
     let parts: Vec<String> = query
         .split('&')
         .map(|p| match p.split_once('=') {
+            // A presigned URL's `X-Amz-Credential`: hide the key id, keep
+            // the scope (`AKIA.../20240101/us-east-1/s3/aws4_request`).
+            Some((k, v)) if k.eq_ignore_ascii_case("x-amz-credential") && !v.is_empty() => {
+                changed = true;
+                let cut = [v.find('/'), v.to_ascii_lowercase().find("%2f")]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                match cut {
+                    Some(i) => format!("{k}={}{}", placeholder(&v[..i]), &v[i..]),
+                    None => format!("{k}={}", placeholder(v)),
+                }
+            }
             Some((k, v)) if is_sensitive_key(k) && !v.is_empty() => {
                 changed = true;
                 format!("{k}={}", placeholder(v))
@@ -293,14 +353,72 @@ mod tests {
         ];
         assert!(redact_headers(&mut h));
         assert_eq!(h[0].1, "Bearer [redacted, 11 chars]");
-        assert!(h[1].1.starts_with("AWS4-HMAC-SHA256 [redacted"));
-        assert!(!h[1].1.contains("AKIA"));
+        assert_eq!(
+            h[1].1,
+            "AWS4-HMAC-SHA256 Credential=[redacted, 11 chars]/20240101/us-east-1/sts/aws4_request, Signature=[redacted, 8 chars]"
+        );
+        assert!(!h[1].1.contains("AKIA") && !h[1].1.contains("deadbeef"));
         assert_eq!(h[2].1, "sid=[redacted, 6 chars]; theme=[redacted, 4 chars]");
         assert_eq!(h[3].1, "sid=[redacted, 6 chars]; Path=/; HttpOnly");
         assert_eq!(h[4].1, "[redacted, 13 chars]");
         assert_eq!(h[5].1, "[redacted, 5 chars]");
         assert_eq!(h[6].1, "[redacted, 2 chars]");
         assert_eq!(h[7].1, "application/json");
+    }
+
+    #[test]
+    fn sigv4_keeps_scope_and_signed_headers_only() {
+        let v = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-date,Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024";
+        let r = redact_value("Authorization", v);
+        assert_eq!(
+            r,
+            "AWS4-HMAC-SHA256 Credential=[redacted, 20 chars]/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;range;x-amz-date, Signature=[redacted, 64 chars]"
+        );
+        assert!(!r.contains("AKIA") && !r.contains("fe5f80f7"));
+        // Odd shapes stay redacted.
+        assert_eq!(
+            redact_value("Authorization", "AWS4-HMAC-SHA256 garbage"),
+            "AWS4-HMAC-SHA256 [redacted, 7 chars]"
+        );
+        let t = redact_target(
+            "/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=abc",
+        )
+        .unwrap();
+        assert_eq!(
+            t,
+            "/k?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=[redacted, 20 chars]%2F20130524%2Fus-east-1%2Fs3%2Faws4_request&X-Amz-Signature=[redacted, 3 chars]"
+        );
+    }
+
+    #[test]
+    fn session_keys_only_when_they_hold_the_session() {
+        // ACP's NDJSON: `sessionUpdate` names the kind of update, it is no
+        // credential (seen hidden in a real agent's stream).
+        let line =
+            r#"{"content":{"text":"5","type":"text"},"sessionUpdate":"agent_message_chunk"}"#;
+        assert_eq!(redact_body(line), None);
+        for k in ["sessionUpdate", "sessionCount", "session_started_at"] {
+            assert!(!is_sensitive_key(k), "{k}");
+        }
+        for k in [
+            "session",
+            "sessionId",
+            "session_id",
+            "session-key",
+            "PHPSESSID",
+            "sid",
+            "SessionToken",
+            "aws_session_token",
+        ] {
+            assert!(is_sensitive_key(k), "{k}");
+        }
+        let r = redact_body(r#"{"sessionId":"s-abc123","sessionUpdate":"plan"}"#).unwrap();
+        assert!(
+            !r.contains("s-abc123") && r.contains(r#""sessionUpdate":"plan""#),
+            "{r}"
+        );
+        // Headers naming a session stay redacted whatever follows the word.
+        assert!(is_sensitive_header("X-Session-Update"));
     }
 
     #[test]

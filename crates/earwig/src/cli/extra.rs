@@ -10,7 +10,9 @@ use earwig_core::table::{human_bytes, human_duration};
 use earwig_core::{RestartOptions, RestartPlan, Session, SessionOptions, TapStatus};
 use serde_json::json;
 
-use super::{fail, options, print_json, profile_options, pump, write_export};
+use super::{
+    OnSignal, capture_stop_signals, fail, options, print_json, profile_options, pump, write_export,
+};
 use crate::{LaunchArgs, ProfileArgs, StreamOpts};
 
 /// `earwig info <pid>`: one overview of a running process. `env`: also
@@ -335,6 +337,7 @@ pub fn human_tap(t: &TapStatus, printed: &mut HashSet<u64>) -> Option<String> {
 /// Starts `--tap` once the app listens (it may not yet, for `run`).
 pub struct Tapper {
     want: Option<u16>,
+    upstream: Option<u16>,
     started: bool,
     first: Instant,
     last: Option<Instant>,
@@ -344,7 +347,9 @@ pub struct Tapper {
 impl Tapper {
     pub fn new(o: &StreamOpts) -> Tapper {
         Tapper {
-            want: o.tap,
+            // `--tap-to PORT` alone taps on a free port.
+            want: o.tap.or(o.tap_to.map(|_| 0)),
+            upstream: o.tap_to,
             started: false,
             first: Instant::now(),
             last: None,
@@ -352,24 +357,29 @@ impl Tapper {
         }
     }
 
-    /// Try (about once a second) until it runs.
-    pub fn poll(&mut self, session: &Session) {
-        let Some(port) = self.want else { return };
+    /// Try (about once a second) until it runs. Returns the tap's status
+    /// when it has just started.
+    pub fn poll(&mut self, session: &Session) -> Option<TapStatus> {
+        let port = self.want?;
         if self.started
             || self
                 .last
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
         {
-            return;
+            return None;
         }
         self.last = Some(Instant::now());
-        match session.start_tap((port != 0).then_some(port), None) {
-            Ok(_) => self.started = true,
+        match session.start_tap((port != 0).then_some(port), self.upstream) {
+            Ok(st) => {
+                self.started = true;
+                Some(st)
+            }
             Err(e) => {
                 if !self.complained && self.first.elapsed() > Duration::from_secs(30) {
                     self.complained = true;
                     eprintln!("earwig: --tap: {e} (still trying)");
                 }
+                None
             }
         }
     }
@@ -493,12 +503,10 @@ pub fn restart(
         Err(e) => return fail(json, &format!("restart failed: {e}")),
     };
     drop(watched);
-    // As `run`: Ctrl-C reaches the program; earwig waits for its end.
-    // SAFETY: installing SIG_IGN for SIGINT has no preconditions.
-    unsafe {
-        libc::signal(libc::SIGINT, libc::SIG_IGN);
-    }
-    let code = pump(&session, o, json);
+    // As `run`: Ctrl-C reaches the program, a signal sent to earwig alone
+    // is passed on; earwig waits for its end.
+    capture_stop_signals();
+    let code = pump(&session, o, json, OnSignal::Forward(session.pid()));
     if let Some(path) = &p.export {
         write_export(&session, path, json);
     }

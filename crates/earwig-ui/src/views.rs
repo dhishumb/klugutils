@@ -16,6 +16,7 @@ use egui::{RichText, TextEdit, Ui};
 use crate::actions::{
     CaptureFlow, RestartFlow, RestartOutcome, SessionAction, logs_explainer, reduced_banner,
 };
+use crate::aws::AwsView;
 pub use crate::badge::level_tone;
 use crate::badge::{direction_tone, method_tone, service_tone, status_tone};
 use crate::console::ConsoleView;
@@ -183,6 +184,9 @@ fn http_text(out: &mut String, m: &HttpMessage) {
         (len, preview) => {
             out.push('\n');
             if let Some(p) = preview {
+                // One JSON document on one line: indented to read.
+                let pretty = earwig_core::body::pretty_json(p);
+                let p = pretty.as_deref().unwrap_or(p);
                 out.push_str(p);
                 if !p.ends_with('\n') {
                     out.push('\n');
@@ -315,6 +319,10 @@ pub fn flow_details(f: &Flow) -> String {
     }
     if let Some(n) = &f.note {
         s.push_str(&format!("note: {n}\n"));
+    }
+    if let Some(a) = &f.aws {
+        s.push('\n');
+        s.push_str(&earwig_core::aws::call_text(a));
     }
     if let Some(r) = &f.http {
         s.push_str("\n── request ──\n");
@@ -494,9 +502,12 @@ pub enum Tab {
     Connections,
     Logs,
     Profile,
+    /// AWS API calls (shown once there is one).
+    Aws,
 }
 
-/// One session's tabs: Overview, Traffic, Connections, Logs, Profile.
+/// One session's tabs: Overview, Traffic, Connections, Logs, Profile,
+/// and AWS when the app calls AWS.
 pub struct SessionView {
     session: Session,
     events: Receiver<Envelope>,
@@ -507,6 +518,7 @@ pub struct SessionView {
     polled: TableView<Flow>,
     mode: Mode,
     logs: TableView<LogRecord>,
+    aws: AwsView,
     notices: Vec<Notice>,
     title: String,
     /// What the app is called in the listener list (its project), when
@@ -588,6 +600,7 @@ impl SessionView {
             traffic,
             polled,
             logs: logs_table(),
+            aws: AwsView::default(),
             notices: Vec::new(),
             exited: None,
             ended: false,
@@ -622,6 +635,7 @@ impl SessionView {
         self.traffic.set_recorded(true);
         self.polled.set_recorded(true);
         self.logs.set_recorded(true);
+        self.aws.set_recorded(true);
     }
 
     /// The session's HTTPS proxy status, when it has one.
@@ -747,6 +761,9 @@ impl SessionView {
                 Event::Connection(c) => {
                     if self.mode == Mode::Reduced {
                         self.polled.push(Flow::from_connection(&c));
+                        // Without capture, a polled connection to AWS is
+                        // all that shows the call (service and region).
+                        self.aws.push_connection(&c);
                     }
                     self.connections.push(c)
                 }
@@ -754,6 +771,7 @@ impl SessionView {
                     if f.kind == FlowKind::AccessLog {
                         self.access_rows += 1;
                     }
+                    self.aws.push_flow(&f);
                     self.traffic.push(*f)
                 }
                 Event::Log(l) => {
@@ -761,7 +779,15 @@ impl SessionView {
                     self.logs.push(l)
                 }
                 Event::Tap(t) => self.tap = Some(t),
-                Event::Overview(_) => self.has_overview = true,
+                Event::Overview(_) => {
+                    self.has_overview = true;
+                    // The process exec'd into another program (`cargo
+                    // run`): the session renamed it; the tab follows.
+                    let name = self.session.info().process.name;
+                    if self.app_title.is_none() && self.session.pid() != 0 {
+                        self.title = format!("{name} ({})", self.session.pid());
+                    }
+                }
                 Event::Notice(n) => {
                     if self.notices.len() > 50 {
                         self.notices.remove(0);
@@ -1058,14 +1084,17 @@ impl SessionView {
                     format!("Connections ({})", self.connections.len()),
                 ),
                 (Tab::Logs, format!("Logs ({})", self.logs.len())),
-                (
-                    Tab::Profile,
-                    match self.profile.profile_count() {
-                        0 => "Profile".to_string(),
-                        n => format!("Profile ({n})"),
-                    },
-                ),
             ]);
+            if !self.aws.is_empty() || self.tab == Tab::Aws {
+                tabs.push((Tab::Aws, format!("AWS ({})", self.aws.len())));
+            }
+            tabs.extend([(
+                Tab::Profile,
+                match self.profile.profile_count() {
+                    0 => "Profile".to_string(),
+                    n => format!("Profile ({n})"),
+                },
+            )]);
             for (t, name) in tabs {
                 ui.selectable_value(&mut self.tab, t, name);
             }
@@ -1089,6 +1118,10 @@ impl SessionView {
             Tab::Connections => self.connections.show(ui, "connections"),
             Tab::Logs => self.logs_tab(ui, &info, live),
             Tab::Profile => self.profile.show(ui, &self.session),
+            Tab::Aws => {
+                let decrypting = self.proxy.as_ref().is_some_and(|p| p.running);
+                self.aws.show(ui, decrypting)
+            }
         }
         // Dialogs float above the tabs.
         let opts = self.restart_opts.clone();

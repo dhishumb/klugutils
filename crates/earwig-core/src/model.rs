@@ -478,8 +478,10 @@ pub struct HttpMessage {
     pub head_bytes: u64,
     #[serde(default)]
     pub chunked: bool,
-    /// The start of the body (at most 4 KiB), as text; control
-    /// characters are shown as `·`.
+    /// The start of the body (at most 16 KiB), as text; control
+    /// characters are shown as `·`. An AWS event stream
+    /// (`application/vnd.amazon.eventstream`) is decoded to one line per
+    /// event ([`crate::body::event_stream_text`]).
     #[serde(default)]
     pub body_preview: Option<String>,
     /// The preview is not the whole body, or some of it was not captured.
@@ -656,6 +658,11 @@ pub struct Flow {
     /// the app's listening address.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub tapped: bool,
+    /// The AWS API call this flow is, when it is one: service, operation,
+    /// region, resources, request id, error, throttling, retry attempt
+    /// ([`crate::aws::analyze`], filled in by the session for every flow).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aws: Option<Box<crate::aws::AwsCall>>,
 }
 
 impl Default for Flow {
@@ -690,6 +697,7 @@ impl Default for Flow {
             decrypted: false,
             process: None,
             tapped: false,
+            aws: None,
         }
     }
 }

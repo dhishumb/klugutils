@@ -369,7 +369,12 @@ impl Hub {
 
     /// Store an event and send it to every subscriber. Nothing is sent
     /// after `exited`: it is always the last event.
-    pub(crate) fn emit(&self, event: Event) {
+    pub(crate) fn emit(&self, mut event: Event) {
+        // Name the AWS call a flow is (again for reopened exports, so
+        // they read as this version reads them).
+        if let Event::Flow(f) = &mut event {
+            f.aws = crate::aws::analyze(f).map(Box::new);
+        }
         let mut g = self.lock();
         if g.exited.is_some() {
             return;
@@ -411,7 +416,23 @@ impl Hub {
             Event::Leaks(l) => g.leaks = Some((**l).clone()),
             Event::AllocSites(a) => g.alloc_sites = Some((**a).clone()),
             Event::Proxy(p) => g.proxy = Some(p.clone()),
-            Event::Overview(o) => g.overview = Some((**o).clone()),
+            Event::Overview(o) => {
+                // A launched command that exec'd (`cargo run` through
+                // rustup's proxy, `exec` in a script) keeps its pid but runs
+                // another executable: name the session after it.
+                let p = &o.process;
+                let info = &mut g.info.process;
+                if p.pid == info.pid
+                    && !p.name.is_empty()
+                    && info.path.is_some()
+                    && p.executable.is_some()
+                    && p.executable != info.path
+                {
+                    info.name = p.name.clone();
+                    info.path = p.executable.clone();
+                }
+                g.overview = Some((**o).clone())
+            }
             Event::Tap(t) => g.tap = Some(t.clone()),
             _ => {}
         }

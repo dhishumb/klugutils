@@ -362,3 +362,77 @@ fn stop_kills_a_launched_process_at_once() {
     let stat = String::from_utf8_lossy(&stat.stdout).trim().to_string();
     assert!(stat.is_empty() || stat.starts_with('Z'), "{stat:?}");
 }
+
+/// Reopening an export reads its flows again: AWS calls are recognised
+/// in exports written before earwig knew them, and a launched command
+/// that exec'd (`cargo run`: rustup's proxy, then the program) is named
+/// after the program its overview saw.
+#[test]
+fn reopened_export_reads_aws_calls_and_the_exec_name() {
+    let req = HttpMessage {
+        is_request: true,
+        method: Some("POST".into()),
+        path: Some("/".into()),
+        headers: vec![
+            ("Host".into(), "dynamodb.eu-west-1.amazonaws.com".into()),
+            ("X-Amz-Target".into(), "DynamoDB_20120810.GetItem".into()),
+        ],
+        body_preview: Some(r#"{"TableName":"Orders","Key":{"id":{"S":"1"}}}"#.into()),
+        ..HttpMessage::default()
+    };
+    let flow = Flow {
+        id: 1,
+        kind: FlowKind::Http,
+        host: Some("dynamodb.eu-west-1.amazonaws.com".into()),
+        http: Some(req),
+        ..Flow::default()
+    };
+    let mut overview = earwig_core::overview::ProcessOverview::default();
+    overview.process.pid = 4100;
+    overview.process.name = "flowsmith-server".into();
+    overview.process.executable = Some("/src/cfaas/target/debug/flowsmith-server".into());
+    let s = Session::open_export(SessionExport {
+        format: EXPORT_FORMAT.into(),
+        schema: SCHEMA_VERSION,
+        exported_ms: 1,
+        info: SessionInfo {
+            session: "4100-1".into(),
+            process: ProcessInfo {
+                pid: 4100,
+                name: "rustup".into(),
+                command: "cargo run -p flowsmith-server".into(),
+                path: Some("/Users/dev/.cargo/bin/rustup".into()),
+            },
+            launched: true,
+            capabilities: capabilities(),
+            earwig_version: "0.1.0".into(),
+        },
+        connections: vec![],
+        flows: vec![flow],
+        logs: vec![],
+        notices: vec![],
+        profiles: vec![],
+        heap: vec![],
+        leaks: None,
+        alloc_sites: None,
+        exit: None,
+        proxy: None,
+        overview: Some(overview),
+        tap: None,
+        resources: Vec::new(),
+    });
+    let info = s.info();
+    assert_eq!(info.process.name, "flowsmith-server");
+    assert_eq!(info.process.command, "cargo run -p flowsmith-server");
+    let flows = s.flows(&Query::default());
+    let aws = flows[0].aws.as_deref().expect("read as an AWS call");
+    assert_eq!(
+        (
+            aws.service.as_str(),
+            aws.operation.as_deref(),
+            aws.resource.as_deref()
+        ),
+        ("DynamoDB", Some("GetItem"), Some("Orders"))
+    );
+    assert_eq!(s.export().flows[0].aws.as_deref(), Some(aws));
+}

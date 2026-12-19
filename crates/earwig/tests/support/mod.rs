@@ -1755,6 +1755,281 @@ pub fn proxied_session() -> SessionExport {
     e
 }
 
+/// One AWS API call through earwig's proxy, decoded and redacted as the
+/// proxy does it. `target`: the `X-Amz-Target` header (JSON protocol).
+#[allow(clippy::too_many_arguments)]
+fn aws_call(
+    pid: u32,
+    id: u64,
+    ts: u64,
+    ms: u64,
+    host: &str,
+    remote: &str,
+    (method, path, target, attempt): (&str, &str, Option<&str>, &str),
+    body: &str,
+    (status, resp_headers, resp_body): (u16, &[(&str, &str)], &str),
+) -> Flow {
+    let service = host.split('.').next().unwrap_or("");
+    let signing = match service {
+        "bedrock-runtime" => "bedrock",
+        s if s.ends_with("-s3") || host.contains(".s3.") => "s3",
+        s => s,
+    };
+    let region = host
+        .split('.')
+        .find(|p| p.matches('-').count() == 2)
+        .unwrap_or("us-east-1");
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Boto3/1.35.70 md/Botocore#1.35.70 ua/2.0 os/macos#24.1.0 lang/python#3.12.7\r\nX-Amz-Date: 20261218T094120Z\r\namz-sdk-invocation-id: 4c0ffee0-{id:04}-4c7d-8e6f-5a4b3c2d1e0f\r\namz-sdk-request: {attempt}\r\nAuthorization: AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20261218/{region}/{signing}/aws4_request, SignedHeaders=host;x-amz-date, Signature=fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024\r\n"
+    );
+    if let Some(t) = target {
+        head.push_str(&format!(
+            "X-Amz-Target: {t}\r\nContent-Type: application/x-amz-json-1.0\r\n"
+        ));
+    } else if body.starts_with('{') {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    let raw_req = format!("{head}Content-Length: {}\r\n\r\n{body}", body.len());
+    let mut rh = String::new();
+    for (k, v) in resp_headers {
+        rh.push_str(&format!("{k}: {v}\r\n"));
+    }
+    let raw_resp = format!(
+        "HTTP/1.1 {status} X\r\nx-amzn-RequestId: {id:08x}-1d4c-4e9a-8b7c-{:012x}\r\n{rh}Content-Length: {}\r\n\r\n{resp_body}",
+        id * 7919,
+        resp_body.len()
+    );
+    let mut q = decode(raw_req.as_bytes(), true, ts, None);
+    q.redacted = redact::redact_headers(&mut q.headers);
+    let r = decode(raw_resp.as_bytes(), false, ts + ms, Some(method));
+    let mut f = h2_flow(
+        id,
+        ts,
+        FlowKind::Http,
+        remote,
+        &format!("127.0.0.1:{}", 53_000 + id),
+        pid,
+    );
+    f.bytes_out = raw_req.len() as u64;
+    f.bytes_in = raw_resp.len() as u64;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + ms);
+    (f.http, f.response) = (Some(q), Some(r));
+    f.proxied = true;
+    f.decrypted = true;
+    f.host = Some(host.into());
+    f.service = services::classify(Some(host), 443, Protocol::Tcp);
+    f
+}
+
+/// An agent worker's AWS calls through earwig's proxy: Bedrock Converse,
+/// DynamoDB (a query, a throttled write and its retry, a failed
+/// condition), S3 (a miss and a write), SQS, a Lambda that raised, and
+/// STS. Shapes follow the AWS API references; ids are made up.
+pub fn aws_flows(pid: u32, ts: u64) -> Vec<Flow> {
+    let ddb = "dynamodb.us-east-1.amazonaws.com";
+    let ddb_ip = "52.94.0.10:443";
+    let bedrock = "bedrock-runtime.us-east-1.amazonaws.com";
+    let model = "/model/us.anthropic.claude-haiku-4-5-20251001-v1%3A0/converse";
+    vec![
+        aws_call(
+            pid,
+            1,
+            ts,
+            212,
+            "sts.amazonaws.com",
+            "52.94.236.248:443",
+            ("POST", "/", None, "attempt=1; max=3"),
+            "Action=GetCallerIdentity&Version=2011-06-15",
+            (
+                200,
+                &[("Content-Type", "text/xml")],
+                "<GetCallerIdentityResponse><GetCallerIdentityResult><Arn>arn:aws:iam::123456789012:user/agent</Arn><Account>123456789012</Account></GetCallerIdentityResult><ResponseMetadata><RequestId>01234567-89ab-cdef-0123-456789abcdef</RequestId></ResponseMetadata></GetCallerIdentityResponse>",
+            ),
+        ),
+        aws_call(
+            pid,
+            2,
+            ts + 400,
+            38,
+            ddb,
+            ddb_ip,
+            (
+                "POST",
+                "/",
+                Some("DynamoDB_20120810.Query"),
+                "attempt=1; max=3",
+            ),
+            r##"{"TableName":"Runs","IndexName":"by-flow","KeyConditionExpression":"#f = :f AND startedAt > :t","ExpressionAttributeNames":{"#f":"flowId"},"ExpressionAttributeValues":{":f":{"S":"react-agent"},":t":{"N":"1797586000"}},"Limit":25,"ReturnConsumedCapacity":"TOTAL"}"##,
+            (
+                200,
+                &[("Content-Type", "application/x-amz-json-1.0")],
+                r#"{"ConsumedCapacity":{"CapacityUnits":2.5,"TableName":"Runs"},"Count":12,"Items":[],"ScannedCount":12}"#,
+            ),
+        ),
+        aws_call(
+            pid,
+            3,
+            ts + 900,
+            1_840,
+            bedrock,
+            "52.95.120.4:443",
+            ("POST", model, None, "attempt=1; max=3"),
+            r#"{"messages":[{"role":"user","content":[{"text":"Plan the next step for run r-1042."}]}],"inferenceConfig":{"maxTokens":512}}"#,
+            (
+                200,
+                &[("Content-Type", "application/json")],
+                r#"{"metrics":{"latencyMs":1790},"output":{"message":{"content":[{"text":"Fetch the order, then call the pricing tool."}],"role":"assistant"}},"stopReason":"end_turn","usage":{"inputTokens":412,"outputTokens":96,"totalTokens":508}}"#,
+            ),
+        ),
+        aws_call(
+            pid,
+            4,
+            ts + 2_800,
+            24,
+            ddb,
+            ddb_ip,
+            (
+                "POST",
+                "/",
+                Some("DynamoDB_20120810.PutItem"),
+                "attempt=1; max=3",
+            ),
+            r#"{"TableName":"Steps","Item":{"runId":{"S":"r-1042"},"step":{"N":"3"}},"ConditionExpression":"attribute_not_exists(step)"}"#,
+            (
+                400,
+                &[("Content-Type", "application/x-amz-json-1.0")],
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#ProvisionedThroughputExceededException","message":"The level of configured provisioned throughput for the table was exceeded."}"#,
+            ),
+        ),
+        aws_call(
+            pid,
+            5,
+            ts + 2_890,
+            31,
+            ddb,
+            ddb_ip,
+            (
+                "POST",
+                "/",
+                Some("DynamoDB_20120810.PutItem"),
+                "attempt=2; max=3",
+            ),
+            r#"{"TableName":"Steps","Item":{"runId":{"S":"r-1042"},"step":{"N":"3"}},"ConditionExpression":"attribute_not_exists(step)"}"#,
+            (200, &[("Content-Type", "application/x-amz-json-1.0")], "{}"),
+        ),
+        aws_call(
+            pid,
+            6,
+            ts + 3_000,
+            22,
+            ddb,
+            ddb_ip,
+            (
+                "POST",
+                "/",
+                Some("DynamoDB_20120810.UpdateItem"),
+                "attempt=1; max=3",
+            ),
+            r##"{"TableName":"Runs","Key":{"runId":{"S":"r-1042"}},"UpdateExpression":"SET #s = :s","ConditionExpression":"#s = :running","ExpressionAttributeNames":{"#s":"status"},"ExpressionAttributeValues":{":s":{"S":"done"},":running":{"S":"running"}}}"##,
+            (
+                400,
+                &[("Content-Type", "application/x-amz-json-1.0")],
+                r#"{"__type":"com.amazonaws.dynamodb.v20120810#ConditionalCheckFailedException","message":"The conditional request failed"}"#,
+            ),
+        ),
+        aws_call(
+            pid,
+            7,
+            ts + 3_200,
+            61,
+            "agent-artifacts.s3.us-east-1.amazonaws.com",
+            "16.182.40.1:443",
+            ("GET", "/runs/r-1042/plan.json", None, "attempt=1; max=3"),
+            "",
+            (
+                404,
+                &[("Content-Type", "application/xml")],
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>NoSuchKey</Code><Message>The specified key does not exist.</Message><Key>runs/r-1042/plan.json</Key><RequestId>4442587FB7D0A2F9</RequestId></Error>",
+            ),
+        ),
+        aws_call(
+            pid,
+            8,
+            ts + 3_300,
+            95,
+            "agent-artifacts.s3.us-east-1.amazonaws.com",
+            "16.182.40.1:443",
+            ("PUT", "/runs/r-1042/plan.json", None, "attempt=1; max=3"),
+            r#"{"steps":["fetch order","price"]}"#,
+            (200, &[("ETag", "\"9b2cf535f27731c974343645a3985328\"")], ""),
+        ),
+        aws_call(
+            pid,
+            9,
+            ts + 3_500,
+            18,
+            "sqs.us-east-1.amazonaws.com",
+            "52.46.130.2:443",
+            (
+                "POST",
+                "/",
+                Some("AmazonSQS.SendMessage"),
+                "attempt=1; max=3",
+            ),
+            r#"{"QueueUrl":"https://sqs.us-east-1.amazonaws.com/123456789012/agent-events","MessageBody":"{\"run\":\"r-1042\",\"step\":3}"}"#,
+            (
+                200,
+                &[("Content-Type", "application/x-amz-json-1.0")],
+                r#"{"MD5OfMessageBody":"51b0a325...","MessageId":"5fea7756-0ea4-451a-a703-a558b933e274"}"#,
+            ),
+        ),
+        aws_call(
+            pid,
+            10,
+            ts + 3_700,
+            870,
+            "lambda.us-east-1.amazonaws.com",
+            "3.5.10.1:443",
+            (
+                "POST",
+                "/2015-03-31/functions/price-quote/invocations",
+                None,
+                "attempt=1; max=3",
+            ),
+            r#"{"sku":"A-1042","qty":2}"#,
+            (
+                200,
+                &[
+                    ("X-Amz-Function-Error", "Unhandled"),
+                    ("X-Amz-Executed-Version", "$LATEST"),
+                ],
+                r#"{"errorMessage":"KeyError: 'currency'","errorType":"KeyError"}"#,
+            ),
+        ),
+    ]
+}
+
+/// A Python agent worker launched with "Decrypt HTTPS": its AWS calls.
+pub fn aws_session() -> SessionExport {
+    let pid = 4242;
+    let mut e = export(
+        pid,
+        "python3.12",
+        "python3 -m agent.worker --queue agent-events",
+        true,
+        reduced_caps(),
+    );
+    e.flows = aws_flows(pid, BASE + 30_000);
+    let mut proxy = ProxyStatus::default();
+    proxy.running = true;
+    proxy.address = Some("127.0.0.1:18443".into());
+    proxy.connections = e.flows.len() as u64;
+    proxy.decrypted = e.flows.len() as u64;
+    e.proxy = Some(proxy);
+    e
+}
+
 /// A session that has received nothing yet.
 pub fn empty_session() -> SessionExport {
     export(

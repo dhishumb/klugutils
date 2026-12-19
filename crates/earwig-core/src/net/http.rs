@@ -17,8 +17,9 @@ use crate::model::{HttpMessage, Millis};
 pub const MAX_HEAD: usize = 64 * 1024;
 /// Headers per message.
 const MAX_HEADERS: usize = 128;
-/// Body bytes kept for the preview.
-pub const PREVIEW_MAX: usize = 4 * 1024;
+/// Body bytes kept for the preview: enough for most API and agent
+/// payloads (LLM requests and answers, AWS calls) to be seen whole.
+pub const PREVIEW_MAX: usize = 16 * 1024;
 /// Longest chunk-size or trailer line.
 const MAX_LINE: usize = 4 * 1024;
 /// Request methods remembered for matching responses.
@@ -242,7 +243,7 @@ impl HttpHalf {
     }
 
     fn end(&mut self, ts: Millis, out: &mut Vec<HttpEvent>) {
-        let preview = (!self.preview.is_empty()).then(|| printable(&self.preview));
+        let preview = (!self.preview.is_empty()).then(|| crate::body::preview_text(&self.preview));
         out.push(HttpEvent::End {
             body_len: self.body_len,
             preview,

@@ -27,6 +27,7 @@ earwig profile <pid> [--for SECS] [--heap] [--leaks] [--alloc-sites] [--json]
                                  # where the time goes (sampled), heap growth, leaks
 earwig export <pid> [--for SECS] [-o FILE]  # record, then write one JSON file
 earwig open FILE                 # open an exported session in the window
+earwig aws FILE [--top N] [--json]   # the AWS calls in an export, by service and operation
 earwig info <pid> [--json]       # what the process is: command, folder, output, resources, runtime, project, git
 earwig info <pid> --env [--reveal-secrets]   # ... and its environment's values (secrets redacted)
 earwig restart <pid> [--dry-run] [--yes] [--proxy]   # stop it and start it again under earwig (see below)
@@ -39,7 +40,7 @@ earwig uninstall [--dry-run]     # undo install
 `stream`, `run` and `export` options: `--no-connections`, `--no-capture`,
 `--no-logs`, `--unified-log auto|always|never`, `--no-children`,
 `--poll-ms N`, `--reveal-secrets` (show credentials instead of redacting
-them), `--tap [PORT]` (see "Tap incoming requests"); `--proxy` (with `--proxy-port N`, `--proxy-passthrough HOST`,
+them), `--tap [PORT]` and `--tap-to PORT` (see "Tap incoming requests"); `--proxy` (with `--proxy-port N`, `--proxy-passthrough HOST`,
 `--ca-dir DIR`; only `run` can use it); profiling (off by default): `--profile` (continuous
 windows of `--profile-secs N`, default 5), `--runtime auto|native|node`,
 `--heap` (every `--heap-every SECS`, default 10), and `--export FILE` to
@@ -47,7 +48,11 @@ write the session when done. `run` only: `--malloc-stacks` (allocation
 sites and leak stacks; the program runs slower) and `--node-inspect` (opens
 node's inspector on a free port for JavaScript profiles). `stream` prints
 JSON whenever stdout is not a terminal. `run` exits with the command's exit
-code; Ctrl-C goes to the command, and earwig exits after it.
+code; Ctrl-C goes to the command, and earwig exits after it. SIGTERM and
+SIGHUP sent to earwig (a script's `kill`, a closed terminal) are passed on
+to the command too; earwig waits up to 10 s for it to exit, then writes
+`--export` and exits. `stream` and `export` stop on SIGINT, SIGTERM or
+SIGHUP and still write `--export` / the export file.
 
 `earwig profile` options: `--for SECS` (default 3), `--interval-ms N`
 (default 1), `--runtime`, `--no-sample`, `--heap`, `--heap-every SECS`
@@ -195,7 +200,11 @@ Always (reduced mode, no sudo):
   `lsof` as fallback), else the unified log (`log stream --process`). For
   `earwig run`, stdout and stderr. Lines are parsed as JSON, logfmt or
   `LEVEL msg` text (tracing, env_logger, Python logging, Rails, ...);
-  anything else keeps its raw text as the message.
+  anything else keeps its raw text as the message. `key=value` pairs that
+  end a text line (tracing's `prompt done agent=a ms=9647`) also become
+  the record's fields. Indented lines continue the line before them (stack
+  traces), except cargo's own status lines (`Compiling`, `Finished`,
+  `Running`).
 - **Traffic**: requests from the app's access log when its output is read
   (marked "from access log": method, path, status, size and time when
   logged; no headers or bodies), requests through the tap (below), and the
@@ -213,7 +222,10 @@ requests you want to see to `http://127.0.0.1:PORT` instead of the app's
 port (the window shows the address with a Copy button); everything else
 keeps going to the app directly and unchanged. No password, nothing
 system-wide; the relay stops with the session. Non-HTTP connections are
-relayed without decoding.
+relayed without decoding. The tap relays to the app's lowest listening
+port; `--tap-to PORT` picks another (implies `--tap`), for a process that
+listens on several, such as podman's `gvproxy` forwarding one port per
+container: `earwig stream <gvproxy pid> --tap 64081 --tap-to 8081`.
 
 #### Enable full capture
 
@@ -372,13 +384,77 @@ program, so:
 - **Redaction by default.** `Authorization`, `Proxy-Authorization`,
   `Cookie`, `Set-Cookie`, `X-Amz-Security-Token`, `X-Api-Key` and similar
   headers, secret-looking query parameters and JSON/form fields are shown
-  as their scheme and length (`AWS4-HMAC-SHA256 [redacted, 208 chars]`) in
-  events, the window and exports. `--reveal-secrets`
+  as their scheme and length (`Bearer [redacted, 43 chars]`) in events,
+  the window and exports. An AWS SigV4 `Authorization` keeps its scope and
+  signed headers and loses the key id and signature
+  (`AWS4-HMAC-SHA256 Credential=[redacted, 20 chars]/20261218/us-east-1/sts/aws4_request,
+  SignedHeaders=..., Signature=[redacted, 64 chars]`); a presigned URL's
+  `X-Amz-Credential` likewise. Keys named like a session id (`session`,
+  `sessionId`, `sid`, `PHPSESSID`) are redacted; keys that merely contain
+  the word (`sessionUpdate`, `session_count`) are not. `--reveal-secrets`
   (`SessionOptions::reveal_secrets`) shows them. This applies to cleartext
   HTTP from packet capture as well.
 - Upstream TLS uses rustls with the *ring* provider (no post-quantum key
   exchange; rustls deprecates that provider for this reason, and the
   alternative needs a C/cmake build).
+
+### Bodies
+
+Body previews keep the first 16 KiB of each request and response (enough
+for most API and agent payloads; the details say when a body was cut).
+AWS event streams (`application/vnd.amazon.eventstream`: Bedrock
+ConverseStream and InvokeModelWithResponseStream, Lambda's response
+streams) are decoded into one line per event (`event contentBlockDelta
+{...}`, `exception ThrottlingException {...}`), with Bedrock's padding
+field dropped and base64 `bytes` payloads decoded; a frame the preview cut
+is noted. In the details pane a body that is one JSON document on one line
+is indented. The Traffic search also looks in the first 4 KiB of each body,
+so rows that differ only in what they send (`POST /invocations`) can be
+told apart.
+
+### AWS calls
+
+Every flow to AWS gets an `aws` reading (in the stream, exports and the
+window), from the request and response earwig decoded:
+
+- **What was called**: service, operation, region, protocol, SigV4 signing
+  name. The operation comes from `X-Amz-Target` (JSON protocol: DynamoDB,
+  SQS, Kinesis, Secrets Manager, CloudWatch Logs, ...), `Action=` (Query:
+  STS, SNS, IAM, EC2), or the method and path (REST-JSON: Bedrock, Lambda,
+  API Gateway; REST-XML: S3, virtual-hosted and path-style).
+- **On what**: table and index, model, function, bucket and key, queue,
+  topic, role, secret, stream, log group (redacted values are never shown).
+- **How it went**: request id (header or XML body), error code and message
+  (`x-amzn-ErrorType`, `__type`, XML `<Code>`), throttling
+  (`ThrottlingException`, `ProvisionedThroughputExceededException`,
+  `SlowDown`, 429, ...), the SDK's retry attempt (`amz-sdk-request:
+  attempt=2; max=3`), the SDK (`Boto3/1.35.70`, `aws-cli/2.17.0`).
+- **DynamoDB**: key condition, filter, condition and update expressions
+  with `#names` and `:values` filled in, key, limit, scan segment,
+  consistent read, consumed capacity, item and scanned counts, a next-page
+  key, unprocessed items; batch and transaction item counts per table.
+- **Bedrock**: model, max tokens, message and tool counts, input and output
+  tokens, stop reason, AWS-side latency, for Converse, InvokeModel and both
+  streaming forms (from the decoded event stream). Lambda: invocation type,
+  function error, executed version.
+
+AWS emulators on localhost (DynamoDB Local, LocalStack) are recognised by
+the SigV4 signature or `X-Amz-Target`. Calls earwig only saw encrypted
+(TLS without the proxy, or a polled connection) are listed with the service
+and region from the host name and marked encrypted; start the app with
+`earwig run --proxy` (or "Decrypt HTTPS") to see the rest.
+
+The window's **AWS** tab (shown once a session has an AWS call) lists one
+row per call: time, service, operation, status (`400 throttled`, `404
+NoSuchKey`), duration, resource, region, attempt, bytes and request id,
+sortable, filterable and searchable like the other tables, with a summary
+per service and operation above it (calls, errors, throttled, retries,
+total and slowest time, bytes, tokens) that follows the filters. The
+details pane, here and in Traffic, starts with the AWS reading. `earwig
+run` and `stream` print a second line under each AWS call. `earwig aws
+FILE` prints the same summary and calls for an export (`--json`:
+`{schema, file, summary, calls}`); older exports are read again, so they
+get it too.
 
 ### Profile
 
@@ -449,7 +525,9 @@ Three crates:
   works out the project and runtime with the same code, so the two agree;
   `ListenerScanner` lists repeatedly and caches it per (pid, start time).
   The protocol parsers (`net::{packet, reasm, http, h2, hpack, grpc, protobuf,
-  dns, tls}`), redaction (`redact`), the proxy's options and helpers
+  dns, tls}`), redaction (`redact`), body previews and AWS event streams
+  (`body`), AWS call reading (`aws::{analyze, summarize, AwsCall, AwsRow}`),
+  the proxy's options and helpers
   (`proxy::{ProxyOptions, env_vars, ca_dir, trust_instructions,
   remove_ca}`), the shared proxy's state (`proxy::shared`:
   `shared_status`, `is_running`, `SharedProxyState`; started with
@@ -569,7 +647,14 @@ Event types:
   flows `grpc` (`service`, `method`, `status`, `message`, counts, sizes
   and `requests`/`responses` messages with schema-less `fields`). A TLS
   flow has `sni` and `alpn`. `proxied` and `decrypted` say the flow went
-  through earwig's proxy. `note` explains a gap or a cut-off;
+  through earwig's proxy. `note` explains a gap or a cut-off. `aws` (an
+  AWS call, see "AWS calls"; absent otherwise): `service`, `signing_name`,
+  `operation`, `region`, `protocol` (`json`, `rest_json`, `rest_xml`,
+  `query`), `resource` and `resources` (`[label, value]` pairs),
+  `request_id`, `error_code`, `error_message`, `throttled`, `attempt`,
+  `max_attempts`, `sdk`, `input_tokens`, `output_tokens`,
+  `consumed_capacity`, `item_count`, `details` (`[label, value]` pairs) and
+  `encrypted`;
 - `log`;
 - `notice`;
 - `exited`;

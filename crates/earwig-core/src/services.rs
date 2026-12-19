@@ -98,6 +98,12 @@ fn aws(name: &str, region: Option<String>) -> Service {
     }
 }
 
+/// The service name for one hostname label or signing name
+/// (`bedrock-runtime` → `Bedrock Runtime`, `dynamodb` → `DynamoDB`).
+pub fn aws_label_name(label: &str) -> Option<&'static str> {
+    aws_label(label)
+}
+
 /// Map one hostname label to an AWS service name.
 fn aws_label(label: &str) -> Option<&'static str> {
     let l = label.strip_suffix("-fips").unwrap_or(label);
@@ -147,6 +153,15 @@ fn aws_label(label: &str) -> Option<&'static str> {
         "bedrock" => "Bedrock",
         "bedrock-runtime" => "Bedrock Runtime",
         "bedrock-agent-runtime" => "Bedrock Agent Runtime",
+        "bedrock-agent" => "Bedrock Agent",
+        "bedrock-agentcore" => "Bedrock AgentCore",
+        "bedrock-agentcore-control" => "Bedrock AgentCore Control",
+        "bedrock-data-automation" => "Bedrock Data Automation",
+        "bedrock-data-automation-runtime" => "Bedrock Data Automation Runtime",
+        "ssmmessages" => "SSM Messages",
+        "ec2messages" => "EC2 Messages",
+        "servicequotas" => "Service Quotas",
+        "cloudtrail" => "CloudTrail",
         "sagemaker" => "SageMaker",
         "email" | "ses" | "email-smtp" => "SES",
         "xray" => "X-Ray",
