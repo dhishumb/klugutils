@@ -4,6 +4,7 @@ use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 use winit::event_loop::{ControlFlow, EventLoop};
 
+mod age;
 mod app;
 mod app_bundle;
 mod cli;

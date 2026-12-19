@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, RwLock};
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use glyphon::{
@@ -238,28 +239,63 @@ thread_local! {
     /// `&mut`. So instead of serialising row reshape behind a Mutex (which
     /// defeats the point of parallelising), each rayon thread keeps its
     /// own instance, cloned from `FONT_DB` and tagged with its generation.
-    static THREAD_FONT_SYSTEM: RefCell<Option<(u64, FontSystem)>> = const { RefCell::new(None) };
+    /// The second number is the `FONT_SYSTEMS_EPOCH` it was built in.
+    static THREAD_FONT_SYSTEM: RefCell<Option<(u64, u64, FontSystem)>> = const { RefCell::new(None) };
 }
 
+/// Bumped by `renew_font_systems`: every worker builds its system afresh
+/// on its next reshape, letting go of the faces and shape plans the old
+/// one had loaded.
+static FONT_SYSTEMS_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 /// Run `f` with this thread's `FontSystem`, (re)building it from the
-/// shared database if it's missing or from an older generation.
+/// shared database if it's missing, from an older generation, or from
+/// before the last `renew_font_systems`.
 fn with_thread_font_system<R>(f: impl FnOnce(&mut FontSystem) -> R) -> R {
     THREAD_FONT_SYSTEM.with(|cell| {
         let mut slot = cell.borrow_mut();
         let current = FONT_DB_GENERATION.load(AtomicOrdering::SeqCst);
-        if slot.as_ref().is_some_and(|(g, _)| *g != current) {
+        let epoch = FONT_SYSTEMS_EPOCH.load(AtomicOrdering::SeqCst);
+        if slot
+            .as_ref()
+            .is_some_and(|(g, e, _)| *g != current || *e != epoch)
+        {
             *slot = None;
         }
-        let (_, fs) = slot.get_or_insert_with(|| {
+        let (_, _, fs) = slot.get_or_insert_with(|| {
             let fonts = FONT_DB
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone()
                 .expect("font_db() runs before any reshape");
-            (fonts.generation, fonts.font_system())
+            (fonts.generation, epoch, fonts.font_system())
         });
         f(fs)
     })
+}
+
+/// Give every rayon worker a fresh `FontSystem`, warmed like the first:
+/// what the old ones loaded for glyphs seen once (a fallback face, its
+/// shape plans) goes with them. Faces IDs come from the shared database,
+/// so rows shaped by the old systems stay valid.
+fn renew_font_systems(family: &str, slant: Style) {
+    FONT_SYSTEMS_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
+    prewarm_font_systems(family, slant);
+}
+
+/// `renew_font_systems` on a thread of its own: warming every worker
+/// takes 10–25 ms (10 workers, Iosevka), which the event loop must not wait
+/// for. A frame that reshapes meanwhile shares the workers with it.
+fn renew_font_systems_in_background(family: Arc<str>, slant: Style) {
+    let spawned = std::thread::Builder::new()
+        .name("ply-font-renew".into())
+        .spawn(move || renew_font_systems(&family, slant));
+    if let Err(e) = spawned {
+        // The bump alone renews them: each worker rebuilds on its next
+        // reshape instead of ahead of it.
+        tracing::warn!(error = %e, "font renew thread");
+        FONT_SYSTEMS_EPOCH.fetch_add(1, AtomicOrdering::SeqCst);
+    }
 }
 
 /// Load the faces rows will be shaped with — regular, bold, italic,
@@ -421,13 +457,10 @@ impl RowShaper<'_> {
             buffer.shape_until_scroll(fs, false);
             return RowShapeStats::default();
         }
+        let row = self.pick_fonts(text, spans, cells);
+        let (text, cells) = (row.text.as_ref(), row.cells.as_ref());
         let shaping = shaping_for(text);
-        let rich = spans.iter().map(|s| {
-            (
-                &text[s.range.clone()],
-                self.attrs(s.color, s.bold, s.italic),
-            )
-        });
+        let rich = row.pieces.iter().map(|(r, a)| (&text[r.clone()], *a));
         buffer.set_rich_text(fs, rich, default_attrs, shaping);
         buffer.shape_until_scroll(fs, false);
         if !self.snap {
@@ -438,29 +471,28 @@ impl RowShaper<'_> {
             return RowShapeStats::default();
         }
 
-        // Split each span around the misfit cells inside it. A cell's
-        // bytes never straddle two spans (runs break between cells).
-        let mut rich: Vec<(&str, Attrs)> = Vec::with_capacity(spans.len() + misfits.len() * 2);
+        // Split each piece around the misfit cells inside it. A cell's
+        // bytes never straddle two pieces (runs break between cells).
+        let mut rich: Vec<(&str, Attrs)> = Vec::with_capacity(row.pieces.len() + misfits.len() * 2);
         let mut m = misfits.iter().peekable();
-        for s in spans {
-            let attrs = self.attrs(s.color, s.bold, s.italic);
-            let mut at = s.range.start;
+        for (range, attrs) in &row.pieces {
+            let mut at = range.start;
             while let Some(mf) = m.peek() {
                 let c = cells[mf.cell];
                 let (cs, ce) = (c.start as usize, c.end as usize);
-                if cs >= s.range.end {
+                if cs >= range.end {
                     break;
                 }
                 if cs > at {
-                    rich.push((&text[at..cs], attrs));
+                    rich.push((&text[at..cs], *attrs));
                 }
                 let metrics = Metrics::new(self.font_size * mf.factor, self.line_height);
                 rich.push((&text[cs..ce], attrs.metrics(metrics)));
                 at = ce;
                 m.next();
             }
-            if at < s.range.end {
-                rich.push((&text[at..s.range.end], attrs));
+            if at < range.end {
+                rich.push((&text[at..range.end], *attrs));
             }
         }
         buffer.set_rich_text(fs, rich, default_attrs, shaping);
@@ -479,8 +511,202 @@ impl RowShaper<'_> {
             still_off: still.len(),
         }
     }
+
+    /// The row as it is shaped (`fallback`): each span's attrs, split
+    /// around every cell whose cluster another face lends, and the text
+    /// and cells with the clusters no font has replaced. Spans and cells
+    /// cover `text` end to end and every span starts and ends on a cell.
+    fn pick_fonts<'t>(
+        &self,
+        text: &'t str,
+        spans: &[SpanEntry],
+        cells: &'t [CellRange],
+    ) -> ShapedRow<'t, '_> {
+        let attrs: Vec<Attrs> = spans
+            .iter()
+            .map(|s| self.attrs(s.color, s.bold, s.italic))
+            .collect();
+        let plain = |attrs| ShapedRow::plain(text, cells, spans, attrs);
+        if text.is_ascii() || old_fallback() {
+            return plain(attrs);
+        }
+        // The non-ASCII cells, each with its span.
+        let mut asked: Vec<(usize, usize)> = Vec::new();
+        let mut queries: Vec<(&str, Attrs)> = Vec::new();
+        let mut si = 0;
+        for (ci, c) in cells.iter().enumerate() {
+            let (cs, ce) = (c.start as usize, c.end as usize);
+            while spans.get(si).is_some_and(|s| s.range.end <= cs) {
+                si += 1;
+            }
+            let Some(s) = spans.get(si).filter(|s| s.range.start <= cs) else {
+                continue;
+            };
+            let cluster = &text[cs..ce];
+            if fallback::needs_pick(cluster) && ce <= s.range.end {
+                asked.push((ci, si));
+                queries.push((cluster, attrs[si]));
+            }
+        }
+        let changed: Vec<(usize, usize, fallback::Pick)> = asked
+            .into_iter()
+            .zip(fallback::picks(&queries))
+            .filter(|(_, p)| *p != fallback::Pick::Own)
+            .map(|((ci, si), p)| (ci, si, p))
+            .collect();
+        if changed.is_empty() {
+            return plain(attrs);
+        }
+
+        // Replacements change byte lengths: rebuild the text and cells,
+        // and move every offset after a replaced cell by what it grew.
+        let replaced = |ci: usize| {
+            changed.iter().find_map(|(c, _, p)| match p {
+                fallback::Pick::Replace(with, _) if *c == ci => Some(*with),
+                _ => None,
+            })
+        };
+        let (new_text, new_cells) = if changed
+            .iter()
+            .any(|(_, _, p)| matches!(p, fallback::Pick::Replace(..)))
+        {
+            let mut t = String::with_capacity(text.len() + 8);
+            let mut nc = Vec::with_capacity(cells.len());
+            let mut old_at = 0;
+            for (ci, c) in cells.iter().enumerate() {
+                let (cs, ce) = (c.start as usize, c.end as usize);
+                t.push_str(&text[old_at..cs]);
+                let start = t.len() as u32;
+                t.push_str(replaced(ci).unwrap_or(&text[cs..ce]));
+                nc.push(CellRange {
+                    start,
+                    end: t.len() as u32,
+                    cols: c.cols,
+                });
+                old_at = ce;
+            }
+            t.push_str(&text[old_at..]);
+            (Cow::Owned(t), Cow::Owned(nc))
+        } else {
+            (Cow::Borrowed(text), Cow::Borrowed(cells))
+        };
+        // An old byte offset on a cell boundary, in the new text.
+        let moved = |old: usize| -> usize {
+            let grown: isize = changed
+                .iter()
+                .filter(|(ci, _, _)| cells[*ci].end as usize <= old)
+                .filter_map(|(ci, _, _)| {
+                    let c = cells[*ci];
+                    replaced(*ci).map(|w| w.len() as isize - (c.end - c.start) as isize)
+                })
+                .sum();
+            (old as isize + grown) as usize
+        };
+
+        let mut pieces = Vec::with_capacity(spans.len() + changed.len() * 2);
+        let mut ch = changed.iter().peekable();
+        for (si, s) in spans.iter().enumerate() {
+            let (start, end) = (moved(s.range.start), moved(s.range.end));
+            let mut at = start;
+            while let Some((ci, _, pick)) = ch.next_if(|(_, csi, _)| *csi == si) {
+                let c = new_cells[*ci];
+                let (cs, ce) = (c.start as usize, c.end as usize);
+                if cs > at {
+                    pieces.push((at..cs, attrs[si]));
+                }
+                pieces.push((cs..ce, pick.attrs(attrs[si])));
+                at = ce;
+            }
+            if at < end {
+                pieces.push((at..end, attrs[si]));
+            }
+        }
+        ShapedRow {
+            text: new_text,
+            cells: new_cells,
+            pieces,
+        }
+    }
 }
+
+#[cfg(test)]
+thread_local! {
+    /// Shape this thread's rows the way cosmic-text did on its own, for
+    /// the before/after pictures (`fallback_pictures`).
+    static OLD_FALLBACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn old_fallback() -> bool {
+    OLD_FALLBACK.with(|c| c.get())
+}
+
+#[cfg(not(test))]
+fn old_fallback() -> bool {
+    false
+}
+
+/// A row ready for `set_rich_text`: see `RowShaper::pick_fonts`.
+struct ShapedRow<'t, 'a> {
+    text: Cow<'t, str>,
+    cells: Cow<'t, [CellRange]>,
+    pieces: Vec<(std::ops::Range<usize>, Attrs<'a>)>,
+}
+
+impl<'t, 'a> ShapedRow<'t, 'a> {
+    /// The row as built, one piece per span.
+    fn plain(
+        text: &'t str,
+        cells: &'t [CellRange],
+        spans: &[SpanEntry],
+        attrs: Vec<Attrs<'a>>,
+    ) -> Self {
+        Self {
+            text: Cow::Borrowed(text),
+            cells: Cow::Borrowed(cells),
+            pieces: spans.iter().map(|s| s.range.clone()).zip(attrs).collect(),
+        }
+    }
+}
+
+/// `set_rich_text` with `Shaping::Advanced`, every non-ASCII cluster
+/// shaped with the face `fallback` picked for it.
+fn set_rich_pinned<'r>(
+    buffer: &mut Buffer,
+    fs: &mut FontSystem,
+    spans: impl IntoIterator<Item = (&'r str, Attrs<'r>)>,
+    default_attrs: Attrs,
+) {
+    let pieces = fallback::pin_spans(spans);
+    buffer.set_rich_text(
+        fs,
+        pieces.iter().map(|(t, a)| (t.as_ref(), *a)),
+        default_attrs,
+        Shaping::Advanced,
+    );
+}
+
+#[path = "render_fallback.rs"]
+mod fallback;
+
+/// What `Renderer::sweep` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swept {
+    /// Nothing to rebuild.
+    Done,
+    /// Fonts and atlas are new: the next frame must draw.
+    Rebuilt,
+    /// They are due, but keys are being typed: ask again soon.
+    Waiting,
+}
+
+/// Keep the entries of `map` used within `age::UNUSED_FOR` of `now`.
+fn retain_used<K, V>(map: &mut HashMap<K, V>, now: Instant, used: impl Fn(&V) -> Instant) {
+    map.retain(|_, v| !crate::age::stale(used(v), now));
+}
+
 use ply_protocol::PaneId;
+use std::borrow::Cow;
 use wgpu::{
     Backends, CompositeAlphaMode, Device, DeviceDescriptor, Instance, InstanceDescriptor, LoadOp,
     MultisampleState, Operations, PresentMode, Queue, RenderPassColorAttachment,
@@ -511,8 +737,15 @@ pub struct Renderer {
     /// The style italic cells shape in for `family` (`italic_style`).
     slant: Style,
     viewport: Viewport,
+    /// What `atlas` is rebuilt from (`sweep`).
+    glyph_cache: Cache,
+    color_mode: glyphon::ColorMode,
     atlas: TextAtlas,
     text_renderer: TextRenderer,
+    /// When `font_system`, the workers' systems and `atlas` were last
+    /// built: `sweep` builds them afresh once this is a day old, so what
+    /// they loaded or rasterised for text gone from the screen goes too.
+    text_built: Instant,
 
     quads: QuadPipeline,
     /// Rects drawn *above* the text: the cursor block / bar / underline /
@@ -531,7 +764,9 @@ pub struct Renderer {
     /// GPU textures for decoded Kitty graphics-protocol images. Keyed by
     /// `(pane, image_id)` so re-transmits of the same id replace the
     /// previous upload's texture, and pane teardown can evict in one shot.
-    image_textures: HashMap<(PaneId, u32), GpuImage>,
+    /// With each, when it was last drawn: one off screen for a day goes
+    /// (`sweep`), and uploads again from `decoded_images` if it is shown.
+    image_textures: HashMap<(PaneId, u32), (GpuImage, Instant)>,
 
     pane_state: HashMap<PaneId, PaneRenderState>,
     palette_buffer: Buffer,
@@ -1297,8 +1532,11 @@ impl Renderer {
             family,
             slant,
             viewport,
+            glyph_cache: cache,
+            color_mode,
             atlas,
             text_renderer,
+            text_built: Instant::now(),
             quads,
             overlay_quads,
             overlay_rects: Vec::new(),
@@ -1730,6 +1968,56 @@ impl Renderer {
         self.image_textures.retain(|(p, _), _| *p != id);
     }
 
+    /// Let go of what has not been used for `age::UNUSED_FOR`: the row
+    /// buffers of panes not drawn (tabs not shown), picture textures not
+    /// drawn, the font picks no row asked for; and, once a day, the font
+    /// systems and the glyph atlas, rebuilt with only what the screen
+    /// shows. That rebuild waits for a pause in typing (`idle`): it
+    /// costs 2.5–4 ms here and 1–2 ms in the next frame (measured,
+    /// `fallback_pictures::rebuild_timing`), the workers' 10–25 ms on a
+    /// thread of its own. Nothing on screen changes or reshapes.
+    pub fn sweep(&mut self, now: Instant, idle: bool) -> Swept {
+        retain_used(&mut self.pane_state, now, |s| s.drawn);
+        retain_used(&mut self.image_textures, now, |(_, at)| *at);
+        fallback::sweep(now);
+        // Scratch vectors keep the capacity of their busiest frame.
+        self.rects = Vec::new();
+        self.overlay_rects = Vec::new();
+        self.tab_bounds = Vec::new();
+        self.toast_bounds = Vec::new();
+        self.bar_buffers = Vec::new();
+        if !crate::age::stale(self.text_built, now) {
+            return Swept::Done;
+        }
+        if !idle {
+            return Swept::Waiting;
+        }
+        self.text_built = now;
+        self.font_system = font_db(&self.family).font_system();
+        warm_faces(&mut self.font_system, &self.family, self.slant);
+        renew_font_systems_in_background(self.family.clone(), self.slant);
+        self.atlas = TextAtlas::with_color_mode(
+            &self.device,
+            &self.queue,
+            &self.glyph_cache,
+            self.config.format,
+            self.color_mode,
+        );
+        self.text_renderer = TextRenderer::new(
+            &mut self.atlas,
+            &self.device,
+            MultisampleState::default(),
+            None,
+        );
+        self.cursor_text = TextRenderer::new(
+            &mut self.atlas,
+            &self.device,
+            MultisampleState::default(),
+            None,
+        );
+        Swept::Rebuilt
+    }
+
     /// Discard all cached per-pane row buffers. The next frame will rebuild
     /// them from scratch at the current pane dimensions. Reserved for cases
     /// where the cell width truly changes (font size, scale factor); a row
@@ -2019,14 +2307,14 @@ impl Renderer {
             let base = Attrs::new().family(fam(&self.family));
             let label = format!(" {}", bar.label);
             let pos = format!("  {}", bar.position);
-            buf.set_rich_text(
+            set_rich_pinned(
+                &mut buf,
                 &mut self.font_system,
                 [
                     (label.as_str(), base.color(fg)),
                     (pos.as_str(), base.color(dim)),
                 ],
                 base,
-                Shaping::Advanced,
             );
             buf.shape_until_scroll(&mut self.font_system, false);
             self.bar_buffers.push(buf);
@@ -2258,11 +2546,11 @@ impl Renderer {
                     };
                     (&st.text[r.clone()], attrs)
                 });
-                self.title_buffer.set_rich_text(
+                set_rich_pinned(
+                    &mut self.title_buffer,
                     &mut self.font_system,
                     spans_iter,
                     base,
-                    Shaping::Advanced,
                 );
                 self.title_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -2325,11 +2613,11 @@ impl Renderer {
                 // window has now or later; the text area clips it.
                 self.banner_buffer
                     .set_size(&mut self.font_system, None, Some(self.line_height));
-                self.banner_buffer.set_rich_text(
+                set_rich_pinned(
+                    &mut self.banner_buffer,
                     &mut self.font_system,
                     [(text.as_str(), base.color(fg))],
                     base,
-                    Shaping::Advanced,
                 );
                 self.banner_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -2712,11 +3000,11 @@ impl Renderer {
                 };
                 (&content[r.clone()], attrs)
             });
-            self.finder_buffer.set_rich_text(
+            set_rich_pinned(
+                &mut self.finder_buffer,
                 &mut self.font_system,
                 spans_iter,
                 base,
-                Shaping::Advanced,
             );
             self.finder_buffer
                 .shape_until_scroll(&mut self.font_system, false);
@@ -2898,11 +3186,11 @@ impl Renderer {
                     };
                     (&text[r.clone()], attrs)
                 });
-                self.which_key_buffer.set_rich_text(
+                set_rich_pinned(
+                    &mut self.which_key_buffer,
                     &mut self.font_system,
                     spans_iter,
                     base,
-                    Shaping::Advanced,
                 );
                 self.which_key_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -2988,11 +3276,11 @@ impl Renderer {
                     .spans
                     .iter()
                     .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(6)]));
-                self.sidebar_buffer.set_rich_text(
+                set_rich_pinned(
+                    &mut self.sidebar_buffer,
                     &mut self.font_system,
                     spans_iter,
                     base,
-                    Shaping::Advanced,
                 );
                 self.sidebar_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -3120,11 +3408,11 @@ impl Renderer {
                     .spans
                     .iter()
                     .map(|(r, k)| (&p.text[r.clone()], attrs[(*k as usize).min(6)]));
-                self.popup_buffer.set_rich_text(
+                set_rich_pinned(
+                    &mut self.popup_buffer,
                     &mut self.font_system,
                     spans_iter,
                     base,
-                    Shaping::Advanced,
                 );
                 self.popup_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -3227,11 +3515,11 @@ impl Renderer {
                     };
                     (&text[r.clone()], attrs)
                 });
-                self.badge_buffer.set_rich_text(
+                set_rich_pinned(
+                    &mut self.badge_buffer,
                     &mut self.font_system,
                     spans_iter,
                     base,
-                    Shaping::Advanced,
                 );
                 self.badge_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -3339,11 +3627,11 @@ impl Renderer {
                     .spans
                     .iter()
                     .map(|(r, k)| (&st.text[r.clone()], attrs[(*k as usize).min(5)]));
-                self.toast_buffer.set_rich_text(
+                set_rich_pinned(
+                    &mut self.toast_buffer,
                     &mut self.font_system,
                     spans_iter,
                     base,
-                    Shaping::Advanced,
                 );
                 self.toast_buffer
                     .shape_until_scroll(&mut self.font_system, false);
@@ -3534,11 +3822,11 @@ impl Renderer {
             // the row count (and therefore the scroll maths) stays exact.
             self.help_buffer
                 .set_wrap(&mut self.font_system, glyphon::cosmic_text::Wrap::None);
-            self.help_buffer.set_rich_text(
+            set_rich_pinned(
+                &mut self.help_buffer,
                 &mut self.font_system,
                 spans_iter,
                 base,
-                Shaping::Advanced,
             );
             self.help_buffer
                 .shape_until_scroll(&mut self.font_system, false);
@@ -3644,27 +3932,29 @@ impl Renderer {
         // the pane so transparent fragments composite correctly.
         self.image_textures
             .retain(|key, _| decoded_images.contains_key(key));
-        for (key, dec) in decoded_images.iter() {
-            // Hidden entries don't need a GPU texture yet — they'll
-            // upload lazily on the first `a=p` that surfaces them.
-            // Skipping saves VRAM for emitters that pre-load an image
-            // bank up front.
-            if dec.hidden {
-                continue;
-            }
-            let needs_upload = match self.image_textures.get(key) {
-                Some(gpu) => gpu.width != dec.width || gpu.height != dec.height,
-                None => true,
-            };
-            if needs_upload {
-                let gpu = self.image_pipeline.upload(
-                    &self.device,
-                    &self.queue,
-                    dec.width,
-                    dec.height,
-                    &dec.rgba,
-                );
-                self.image_textures.insert(*key, gpu);
+        // Upload only what this frame draws: the panes on screen, and
+        // never a hidden (`a=t`) entry, which uploads on the `a=p` that
+        // surfaces it. A picture on a tab not shown holds no VRAM until
+        // it is, and one not drawn for a day lets its texture go.
+        let drawn_at = Instant::now();
+        for pr in panes.iter().filter(|_| !modal_covers_screen) {
+            for (id, dec) in per_pane_images.get(&pr.id).into_iter().flatten() {
+                let key = (pr.id, *id);
+                match self.image_textures.get_mut(&key) {
+                    Some((gpu, at)) if gpu.width == dec.width && gpu.height == dec.height => {
+                        *at = drawn_at;
+                    }
+                    _ => {
+                        let gpu = self.image_pipeline.upload(
+                            &self.device,
+                            &self.queue,
+                            dec.width,
+                            dec.height,
+                            &dec.rgba,
+                        );
+                        self.image_textures.insert(key, (gpu, drawn_at));
+                    }
+                }
             }
         }
         let mut image_draws: Vec<ImageDraw<'_>> = Vec::new();
@@ -3675,7 +3965,7 @@ impl Renderer {
                 continue;
             };
             for (id, dec) in imgs {
-                let Some(gpu) = self.image_textures.get(&(pr.id, *id)) else {
+                let Some((gpu, _)) = self.image_textures.get(&(pr.id, *id)) else {
                     continue;
                 };
                 let (w_px, h_px) = effective_image_size(dec, self.cell_width, self.line_height);
@@ -3979,11 +4269,11 @@ impl Renderer {
                         if c.italic() {
                             attrs = attrs.style(self.slant);
                         }
-                        self.cursor_buffer.set_text(
+                        set_rich_pinned(
+                            &mut self.cursor_buffer,
                             &mut self.font_system,
-                            raw,
+                            [(raw, attrs)],
                             attrs,
-                            Shaping::Advanced,
                         );
                         self.cursor_buffer
                             .shape_until_scroll(&mut self.font_system, false);
@@ -4073,9 +4363,11 @@ impl Renderer {
             .entry(pr.id)
             .or_insert_with(|| PaneRenderState {
                 rows: Vec::new(),
+                drawn: Instant::now(),
                 overall_revision: 0,
                 last_pane_w_px: 0.0,
             });
+        state.drawn = Instant::now();
 
         // Resize the row Vec to match the grid's row count. When growing,
         // ONLY allocate the new tail buffers — existing rows keep their
@@ -6306,6 +6598,12 @@ mod dividers_tests;
 mod marks_tests;
 
 #[cfg(test)]
+#[path = "render_fallback_pictures.rs"]
+mod fallback_pictures;
+#[cfg(test)]
+#[path = "render_memory_tests.rs"]
+mod memory_tests;
+#[cfg(test)]
 #[path = "render_toast_tests.rs"]
 mod toast_tests;
 
@@ -7501,6 +7799,10 @@ fn color_key(c: ply_term::Color) -> u64 {
 /// full maximized grid) off the critical path.
 struct PaneRenderState {
     rows: Vec<RowRender>,
+    /// The last frame that drew this pane: a pane not drawn for a day
+    /// (its tab not shown) loses its row buffers (`sweep`), and the frame
+    /// that shows it again reshapes it, once.
+    drawn: Instant,
     overall_revision: u64,
     /// Track the pane width we last shaped at; if it changes we need to
     /// reshape every row to pick up the new buffer width.

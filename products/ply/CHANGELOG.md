@@ -6,6 +6,13 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.29.3] — 2026-12-19
+
+### Fixed
+
+- **A window open for days no longer climbs toward a gigabyte, and a row with an icon, a bold emoji or italic CJK no longer costs CPU on every keystroke.** When a cell held a character its span's font lacked and no font of the same weight and slant had (a Nerd Font icon with plain Iosevka, an emoji in bold, Chinese or a symbol in italic, a codepoint no font has), the text shaper tried every installed font of that style, one after another, and kept each one loaded for good: 10 to 85 MB per style, in each of the window's shaping threads (one per core). On a 10-core Mac that was about 650 MB from one such cell, and every time its row changed it was shaped against them all again (20 to 40 ms). Ply now decides once, the first time it sees a character in a style, which installed font draws it, and names that font for the cell outright: an emoji in a bold span is drawn by the emoji font, a CJK, Arabic or symbol character in italic is drawn upright by the font that has it, still bold in a bold span (it was drawn as an empty box before), and a character no font has shows as `�` instead of a box. The trial runs on a scratch copy that is thrown away afterwards. Measured on a row of such characters across 10 threads: 1.5 GB of heap and 21 ms a reshape before, 8 MB and 0.35 ms after.
+- **The window lets go of what it hasn't used for a day.** It kept, for as long as it was open, the shaped rows of every pane it had ever drawn (a tab you haven't opened since keeps them), the GPU copy of every picture once uploaded, its glyph atlas at the largest size it ever grew to, fonts loaded for a character seen once, the file picker's last file list (tens of MB in a big repository, reused for a minute), and toasts and notices nobody looked at. Once an hour it now drops anything of these unused for 24 hours: a pane shown again after a day is reshaped once, a picture uploads again when drawn, and the fonts and glyph atlas are rebuilt once a day with only what the screen shows, at a pause in your typing (a few milliseconds; the shaping threads renew in the background). A picture on a tab you aren't looking at no longer takes GPU memory until it is shown. Your panes' scrollback is not touched.
+
 ## [3.29.2] — 2026-12-19
 
 ### Fixed

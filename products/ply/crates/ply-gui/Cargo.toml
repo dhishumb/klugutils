@@ -69,5 +69,6 @@ bytemuck = { workspace = true }
 arboard = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 rayon = { workspace = true }
+unicode-segmentation = { workspace = true }
 image = { workspace = true }
 age = "0.11"

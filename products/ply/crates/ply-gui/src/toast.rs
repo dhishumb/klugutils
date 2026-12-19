@@ -80,6 +80,8 @@ pub struct Toast {
     pub text: Text,
     pub tone: Tone,
     state: State,
+    /// When the notice came: one a day old goes (`sweep`).
+    at: Instant,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,8 +104,8 @@ impl Toast {
 pub struct Toasts {
     toasts: Vec<Toast>,
     /// Panes of the notices this window was given, newest first, each
-    /// once.
-    recent: VecDeque<PaneId>,
+    /// once, with when.
+    recent: VecDeque<(PaneId, Instant)>,
     /// The last `go_back`: where in `recent` it went, and when.
     walk: Option<(usize, Instant)>,
 }
@@ -122,8 +124,8 @@ impl Toasts {
 
     /// `n` came to this window: remember it for `last notice`.
     pub fn remember(&mut self, pane: PaneId) {
-        self.recent.retain(|p| *p != pane);
-        self.recent.push_front(pane);
+        self.recent.retain(|(p, _)| *p != pane);
+        self.recent.push_front((pane, Instant::now()));
         self.recent.truncate(MAX_RECENT);
         self.walk = None;
     }
@@ -149,6 +151,7 @@ impl Toasts {
             } else {
                 State::Waiting
             },
+            at: now,
         });
         focused
     }
@@ -272,7 +275,17 @@ impl Toasts {
             _ => 0,
         };
         self.walk = Some((at, now));
-        self.recent.get(at).copied()
+        self.recent.get(at).map(|(p, _)| *p)
+    }
+
+    /// Toasts and notices a day old go: news that stale is noise, and
+    /// a window open for weeks must not keep it (`age`).
+    pub fn sweep(&mut self, now: Instant) {
+        self.toasts.retain(|t| !crate::age::stale(t.at, now));
+        self.recent.retain(|(_, at)| !crate::age::stale(*at, now));
+        if self.walk.is_some_and(|(_, t)| crate::age::stale(t, now)) {
+            self.walk = None;
+        }
     }
 }
 
@@ -372,6 +385,31 @@ mod tests {
         assert_eq!(t.due(), None);
         assert!(!t.tick(now + Duration::from_secs(3600)));
         assert_eq!(panes(&t), [1]);
+    }
+
+    #[test]
+    fn a_toast_and_a_notice_a_day_old_go_and_newer_ones_stay() {
+        let mut t = Toasts::new();
+        let t0 = Instant::now();
+        let hour = 3600 * S;
+        let early = t0
+            .checked_sub(2 * hour)
+            .expect("the clock has run two hours");
+        t.push(&done(1, 0), ToastMode::Stay, true, early);
+        t.push(&done(2, 0), ToastMode::Stay, false, t0 + 20 * hour);
+        t.remember(PaneId(3));
+        let day = crate::age::UNUSED_FOR;
+        t.sweep(t0 + day - hour);
+        assert_eq!(
+            panes(&t),
+            Vec::<u64>::new(),
+            "1, a day and an hour old, went"
+        );
+        assert_eq!(t.toasts.len(), 1, "2 waits, 3 h old");
+        assert_eq!(t.go_back(t0), Some(PaneId(3)), "remembered 23 h ago");
+        t.sweep(t0 + 2 * day);
+        assert!(t.toasts.is_empty());
+        assert_eq!(t.go_back(t0 + 2 * day), None);
     }
 
     #[test]

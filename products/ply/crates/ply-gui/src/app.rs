@@ -1052,6 +1052,9 @@ struct State {
     /// When `heal_surface_size` last compared the window with the
     /// surface; it runs again every `SURFACE_CHECK`.
     surface_checked: Instant,
+    /// When `sweep` last let go of what a day went without using; it
+    /// runs again every `age::SWEEP_EVERY`.
+    swept: Instant,
 }
 
 /// How often an idle window checks that its surface still matches its
@@ -1507,6 +1510,7 @@ impl ApplicationHandler<UserEvent> for App {
             stable_size_frames: 0,
             window_created_at: Instant::now(),
             surface_checked: Instant::now(),
+            swept: Instant::now(),
         });
 
         // Send the actual grid dimensions to the daemon as soon as the
@@ -2619,6 +2623,13 @@ impl ApplicationHandler<UserEvent> for App {
         }
         want(state.surface_checked + SURFACE_CHECK, &mut wake);
 
+        // What nothing has used for a day goes (`age`).
+        if now >= state.swept + crate::age::SWEEP_EVERY {
+            state.swept = now;
+            state.sweep(now);
+        }
+        want(state.swept + crate::age::SWEEP_EVERY, &mut wake);
+
         // Debounced ripgrep: start the search once the input has been
         // still for the debounce window.
         if let Some(due) = state.rg_due {
@@ -3009,6 +3020,32 @@ impl State {
     /// Is `pane` one of the tab this window shows?
     fn on_shown_tab(&self, pane: PaneId) -> bool {
         self.shown_tab_panes().contains(&pane)
+    }
+
+    /// Let go of what the window kept for convenience and nobody used in
+    /// `age::UNUSED_FOR` (see `age`). What is on screen stays, and so do
+    /// the panes' terminals: their scrollback is the user's, and plyd
+    /// can only hand back part of it.
+    fn sweep(&mut self, now: Instant) {
+        // The daily font and atlas rebuild waits for a pause in typing.
+        let idle = self
+            .last_key_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= SWEEP_IDLE);
+        match self.renderer.sweep(now, idle) {
+            crate::render::Swept::Rebuilt => self.window.request_redraw(),
+            crate::render::Swept::Waiting => {
+                self.swept = now
+                    .checked_sub(crate::age::SWEEP_EVERY - SWEEP_IDLE)
+                    .unwrap_or(now);
+            }
+            crate::render::Swept::Done => {}
+        }
+        sweep_app_caches(
+            now,
+            &mut self.walk_cache,
+            &mut self.ctx_written_at,
+            &mut self.toasts,
+        );
     }
 
     fn draw_frame(&mut self) {
@@ -4901,7 +4938,7 @@ impl State {
         let cwd = self.pane_cwd();
         if let Some((ccwd, at, items)) = &self.walk_cache
             && *ccwd == cwd
-            && at.elapsed() < std::time::Duration::from_secs(60)
+            && at.elapsed() < WALK_REUSE
         {
             self.mode = Mode::Finder(FinderState::new_files(cwd, items.clone()));
             self.blink_anchor = Instant::now();
@@ -7791,6 +7828,34 @@ fn editable_tab_name(wi: usize, name: &str) -> String {
     }
 }
 
+/// A pause in typing this long lets the sweep rebuild fonts and atlas;
+/// while keys come faster it looks again after the same time.
+const SWEEP_IDLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long the file picker reuses its last walk.
+const WALK_REUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The window's own small caches, swept (`App::sweep`): the file
+/// picker's last walk (reused for `WALK_REUSE`, then only memory: a big
+/// repository's is tens of MB), when each pane's AI context file was
+/// last written (only the last 500 ms matter), and toasts and notices a
+/// day old.
+fn sweep_app_caches(
+    now: Instant,
+    walk_cache: &mut Option<(std::path::PathBuf, Instant, Arc<Vec<String>>)>,
+    ctx_written_at: &mut HashMap<PaneId, Instant>,
+    toasts: &mut crate::toast::Toasts,
+) {
+    if walk_cache
+        .as_ref()
+        .is_some_and(|(_, at, _)| now.saturating_duration_since(*at) >= WALK_REUSE)
+    {
+        *walk_cache = None;
+    }
+    ctx_written_at.retain(|_, at| !crate::age::stale(*at, now));
+    toasts.sweep(now);
+}
+
 /// Every pane of a tab, on screen or not: the tree's leaves (a zoom's
 /// hidden ones and collapsed stack members included) and its floats,
 /// their layer up or not. What "the tab the user is on" means for a
@@ -8065,6 +8130,25 @@ fn pane_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_windows_small_caches_let_go_of_what_went_unused() {
+        let t0 = Instant::now();
+        let hour = std::time::Duration::from_secs(3600);
+        let mut walk = Some((PathBuf::from("/repo"), t0, Arc::new(vec!["a".to_string()])));
+        let mut ctx: HashMap<PaneId, Instant> = HashMap::new();
+        ctx.insert(PaneId(1), t0);
+        ctx.insert(PaneId(2), t0 + 20 * hour);
+        let mut toasts = crate::toast::Toasts::new();
+        // Within its reuse window the walk stays; past it, it is only
+        // memory and goes at the next sweep.
+        sweep_app_caches(t0 + WALK_REUSE / 2, &mut walk, &mut ctx, &mut toasts);
+        assert!(walk.is_some());
+        sweep_app_caches(t0 + 25 * hour, &mut walk, &mut ctx, &mut toasts);
+        assert!(walk.is_none());
+        assert!(!ctx.contains_key(&PaneId(1)), "written 25 h ago");
+        assert!(ctx.contains_key(&PaneId(2)), "written 5 h ago");
+    }
 
     /// A stack's slot is its content and its title bars, so the
     /// dividers go round the bars too; another stack's bars stay out.
