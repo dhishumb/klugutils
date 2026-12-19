@@ -189,6 +189,59 @@ impl Db {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The last `limit` turns, oldest first: what the chat keeps in
+    /// memory (the rest is read back with [`Db::turns_before`]).
+    pub fn recent_turns(&self, story_id: i64, limit: usize) -> anyhow::Result<Vec<Turn>> {
+        let mut t = self.turns_where(story_id, i64::MAX, i64::MIN, limit)?;
+        t.reverse();
+        Ok(t)
+    }
+
+    /// Up to `limit` turns stored before turn `before`, oldest first:
+    /// the page above what the chat shows.
+    pub fn turns_before(
+        &self,
+        story_id: i64,
+        before: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Turn>> {
+        let mut t = self.turns_where(story_id, before, i64::MIN, limit)?;
+        t.reverse();
+        Ok(t)
+    }
+
+    /// The turns `from <= id < to`, oldest first.
+    pub fn turns_between(&self, story_id: i64, from: i64, to: i64) -> anyhow::Result<Vec<Turn>> {
+        let mut t = self.turns_where(story_id, to, from.saturating_sub(1), usize::MAX)?;
+        t.reverse();
+        Ok(t)
+    }
+
+    /// `after < id < before`, newest first, `limit` at most.
+    fn turns_where(
+        &self,
+        story_id: i64,
+        before: i64,
+        after: i64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<Turn>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, story_id, role, body, created_at FROM story_turns
+             WHERE story_id = ?1 AND id < ?2 AND id > ?3 ORDER BY id DESC LIMIT ?4",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = st.query_map(params![story_id, before, after, limit], |r| {
+            Ok(Turn {
+                id: r.get(0)?,
+                story_id: r.get(1)?,
+                role: TurnRole::parse(&r.get::<_, String>(2)?),
+                body: r.get(3)?,
+                created_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn clear_turns(&self, story_id: i64) -> anyhow::Result<()> {
         self.conn
             .execute("DELETE FROM story_turns WHERE story_id = ?1", [story_id])?;

@@ -1456,6 +1456,68 @@ fn story_tab_adds_a_story_picks_repos_and_the_agent_view_shows_the_session() {
     pump(&bus, &mut tab);
 }
 
+/// The chat keeps its last lines in memory; scrolled up past them, the
+/// older turns come back from the store a page at a time, up to the
+/// very first one - with an agent session on the story and without.
+#[test]
+fn the_chat_scrolls_back_past_what_it_keeps_into_the_store() {
+    use issei::{
+        model::{Story, TurnRole},
+        work::session::{AgentState, CHAT_CAP},
+    };
+    let (_d, ws) = workspace();
+    let bus: EventBus<Msg> = EventBus::new();
+    let n = 3 * CHAT_CAP;
+    let sid = {
+        let mut w = ws.borrow_mut();
+        let mut s = Story::new("LONG-1");
+        w.db.insert_story(&mut s).unwrap();
+        for i in 0..n {
+            w.db.add_turn(s.id.unwrap(), TurnRole::User, &format!("turn number {i}"))
+                .unwrap();
+        }
+        w.reload().unwrap();
+        w.wside.focus = false;
+        s.id.unwrap()
+    };
+    let mut agent = StoryTab::new(
+        ws.clone(),
+        bus.sender(),
+        Box::new(AgentView::new(ws.clone(), bus.sender())),
+        false,
+    );
+    let shown = |agent: &mut StoryTab| frame(agent, 100, 30);
+    for with_session in [false, true] {
+        if with_session {
+            let history = ws.borrow().db.recent_turns(sid, CHAT_CAP).unwrap();
+            let st = AgentState::new(sid, history);
+            assert!(st.chat.len() <= CHAT_CAP && st.earlier.is_some());
+            ws.borrow_mut().agent = Some(st);
+        }
+        let text = shown(&mut agent);
+        assert!(text.contains(&format!("turn number {}", n - 1)), "{text}");
+        // `g` goes to the top: of what is in memory, then of each page
+        // read back.
+        let mut presses = 0;
+        loop {
+            agent.on_key(key('g'));
+            let text = shown(&mut agent);
+            if text.contains("turn number 0\n") || text.contains("turn number 0 ") {
+                break;
+            }
+            presses += 1;
+            assert!(presses < 20, "never reached the first turn:\n{text}");
+        }
+        assert!(presses >= 2, "the first turns were not in memory");
+        // Back at the bottom: the tail again.
+        agent.on_key(key('G'));
+        let text = shown(&mut agent);
+        assert!(text.contains(&format!("turn number {}", n - 1)), "{text}");
+    }
+    // Every turn is still in the store.
+    assert_eq!(ws.borrow().db.list_turns(sid).unwrap().len(), n);
+}
+
 #[test]
 fn settings_mask_the_jira_token() {
     let (_d, ws) = workspace();

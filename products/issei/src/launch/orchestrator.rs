@@ -24,7 +24,11 @@ use crate::{
     model::{AppKind, AppRole, DebugKind, Mode},
 };
 
-use super::{AppLaunch, LaunchPlan, ReadyCheck, child, envwrite, ports};
+use super::{
+    AppLaunch, LaunchPlan, ReadyCheck, child, envwrite,
+    lane::{LaneRx, LaneTx, Lossy, dropped_text, lane, lines_in},
+    ports,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stream {
@@ -177,14 +181,59 @@ impl Supervisor {
     }
 }
 
+/// Where the supervisor's [`RunEvent`]s go: a [`super::lane`] (the TUI
+/// and `issei launch`: a reader that falls behind loses output lines,
+/// counted, never an event) or a plain channel (tests that read every
+/// line).
+pub trait RunSink: Send + Sync + 'static {
+    fn send_event(&self, ev: RunEvent);
+}
+
+impl RunSink for mpsc::UnboundedSender<RunEvent> {
+    fn send_event(&self, ev: RunEvent) {
+        let _ = self.send(ev);
+    }
+}
+
+impl RunSink for LaneTx<RunEvent> {
+    fn send_event(&self, ev: RunEvent) {
+        let _ = self.send(ev);
+    }
+}
+
+impl Lossy for RunEvent {
+    fn line(&self) -> Option<(&str, Stream, usize)> {
+        match self {
+            RunEvent::Output {
+                app_id,
+                stream,
+                line,
+            } => Some((app_id, *stream, line.len() + app_id.len())),
+            _ => None,
+        }
+    }
+
+    fn weight(&self) -> u64 {
+        match self {
+            RunEvent::Output { line, .. } => lines_in(line),
+            _ => 1,
+        }
+    }
+
+    fn dropped(app: &str, stream: Stream, n: u64) -> Self {
+        RunEvent::Output {
+            app_id: app.to_string(),
+            stream,
+            line: dropped_text(n),
+        }
+    }
+}
+
 /// Start the supervisor on the current runtime. `store_root` is where
 /// its own store connection (for the run journal) opens.
-pub fn spawn_supervisor(
-    store_root: PathBuf,
-    events: mpsc::UnboundedSender<RunEvent>,
-) -> Supervisor {
+pub fn spawn_supervisor(store_root: PathBuf, events: impl RunSink) -> Supervisor {
     let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(run(rx, events, store_root));
+    tokio::spawn(run(rx, Box::new(events), store_root));
     Supervisor { tx }
 }
 
@@ -202,6 +251,28 @@ enum Internal {
     /// A task of an ordered run looks long-running (its port listens,
     /// or it is still running after the settle time); why, as words.
     Settled(String, String),
+}
+
+/// The apps' lines wait in a lane on their way to the supervisor too
+/// (it does not read while a pre-step runs or a teardown waits).
+impl Lossy for Internal {
+    fn line(&self) -> Option<(&str, Stream, usize)> {
+        match self {
+            Internal::Output(app, stream, line) => Some((app, *stream, line.len() + app.len())),
+            _ => None,
+        }
+    }
+
+    fn weight(&self) -> u64 {
+        match self {
+            Internal::Output(_, _, line) => lines_in(line),
+            _ => 1,
+        }
+    }
+
+    fn dropped(app: &str, stream: Stream, n: u64) -> Self {
+        Internal::Output(app.to_string(), stream, dropped_text(n))
+    }
 }
 
 struct Proc {
@@ -225,7 +296,7 @@ struct Running {
     /// The run journal's store (pids are journaled at every spawn).
     db: Option<Db>,
     store_root: PathBuf,
-    itx: mpsc::UnboundedSender<Internal>,
+    itx: LaneTx<Internal>,
     /// An ordered run's apps not started yet, and the one the next
     /// waits for.
     queue: VecDeque<AppLaunch>,
@@ -258,14 +329,12 @@ impl Running {
 
 async fn run(
     mut cmds: mpsc::UnboundedReceiver<Cmd>,
-    events: mpsc::UnboundedSender<RunEvent>,
+    events: Box<dyn RunSink>,
     store_root: PathBuf,
 ) {
-    let (itx, mut irx) = mpsc::unbounded_channel::<Internal>();
+    let (itx, mut irx) = lane::<Internal>();
     let mut current: Option<Running> = None;
-    let emit = |e: RunEvent| {
-        let _ = events.send(e);
-    };
+    let emit = |e: RunEvent| events.send_event(e);
     loop {
         tokio::select! {
             cmd = cmds.recv() => match cmd {
@@ -624,8 +693,8 @@ async fn start(
     cfg: Config,
     store_root: &Path,
     emit: &(dyn Fn(RunEvent) + Sync),
-    itx: &mpsc::UnboundedSender<Internal>,
-    irx: &mut mpsc::UnboundedReceiver<Internal>,
+    itx: &LaneTx<Internal>,
+    irx: &mut LaneRx<Internal>,
 ) -> Result<Running, Box<Running>> {
     emit(RunEvent::Planned {
         apps: plan
@@ -771,7 +840,7 @@ async fn start(
             return Err(Box::new(r));
         }
         // Drain output produced by the pre-step so it reaches the UI in order.
-        while let Ok(ev) = irx.try_recv() {
+        while let Some(ev) = irx.try_recv() {
             if let Internal::Output(id, s, l) = ev {
                 emit(RunEvent::Output {
                     app_id: id,
@@ -1078,12 +1147,7 @@ fn write_launch_json(r: &mut Running, emit: &(dyn Fn(RunEvent) + Sync)) {
     }
 }
 
-async fn run_pre(
-    a: &AppLaunch,
-    pre: &[String],
-    timeout: Duration,
-    itx: &mpsc::UnboundedSender<Internal>,
-) -> bool {
+async fn run_pre(a: &AppLaunch, pre: &[String], timeout: Duration, itx: &LaneTx<Internal>) -> bool {
     let (set, unset) = a.spawn_env();
     let mut ch = match child::spawn(&a.exec_argv(pre), &a.cwd, &set, &unset) {
         Ok(c) => c,
@@ -1193,7 +1257,7 @@ async fn teardown(
     culprits: Vec<String>,
     store_root: &Path,
     emit: &(dyn Fn(RunEvent) + Sync),
-    irx: &mut mpsc::UnboundedReceiver<Internal>,
+    irx: &mut LaneRx<Internal>,
 ) {
     r.tearing_down = true;
     r.live.store(false, Ordering::SeqCst);
@@ -1211,7 +1275,7 @@ async fn teardown(
     let deadline = tokio::time::Instant::now() + grace;
     loop {
         // Consume exits (and output) while waiting.
-        while let Ok(ev) = irx.try_recv() {
+        while let Some(ev) = irx.try_recv() {
             match ev {
                 Internal::Exited(id, code, signal) => {
                     if let Some(p) = r.procs.get_mut(&id) {
@@ -1246,7 +1310,7 @@ async fn teardown(
             }
             // Give the waiters a moment to report.
             tokio::time::sleep(Duration::from_millis(200)).await;
-            while let Ok(ev) = irx.try_recv() {
+            while let Some(ev) = irx.try_recv() {
                 if let Internal::Exited(id, code, signal) = ev {
                     if let Some(p) = r.procs.get_mut(&id) {
                         p.exited = true;

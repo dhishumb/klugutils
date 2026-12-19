@@ -93,12 +93,44 @@ pub fn mask_secrets(line: &str, secrets: &[String]) -> String {
     // The longest first: a value inside another is not left half shown.
     let mut by_len: Vec<&String> = secrets.iter().collect();
     by_len.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for s in by_len {
+    for s in &by_len {
         if s.chars().count() >= MASK_MIN && out.contains(s.as_str()) {
             out = out.replace(s.as_str(), crate::db::browse::MASK);
         }
     }
-    out
+    mask_cut_secret(out, &by_len)
+}
+
+/// A line cut at [`super::child::LINE_CAP`] may end inside a secret:
+/// the start of it, just before the marker, is masked too.
+fn mask_cut_secret(line: String, secrets: &[&String]) -> String {
+    use super::child::TRUNCATED;
+    let Some(at) = line.rfind(TRUNCATED) else {
+        return line;
+    };
+    let (text, marker) = line.split_at(at);
+    if !marker.ends_with(" more bytes]") {
+        return line;
+    }
+    let longest = secrets
+        .iter()
+        .filter(|s| s.chars().count() >= MASK_MIN)
+        .filter_map(|s| {
+            s.char_indices()
+                .map(|(i, _)| i)
+                .skip(1)
+                .filter(|&i| text.ends_with(&s[..i]))
+                .max()
+        })
+        .max();
+    match longest {
+        Some(n) => format!(
+            "{}{}{marker}",
+            &text[..text.len() - n],
+            crate::db::browse::MASK
+        ),
+        None => line,
+    }
 }
 
 /// The shortest secret value [`mask_secrets`] hides.
@@ -489,6 +521,26 @@ mod tests {
         assert!(tail.iter().all(|l| !l.contains("s3cret")));
         // Too short to mask: left as printed.
         assert_eq!(mask_secrets("ab cd", &secrets), "ab cd");
+    }
+
+    #[test]
+    fn a_secret_cut_by_the_line_cap_is_masked_up_to_the_marker() {
+        use crate::launch::child::truncated;
+        let secrets = vec!["hunter22-long".to_string()];
+        // The cut fell after "hunter": its start is masked too.
+        let line = format!("pw=hunter{}", truncated(40));
+        assert_eq!(
+            mask_secrets(&line, &secrets),
+            format!("pw=********{}", truncated(40))
+        );
+        // A whole one before the cut is masked as ever.
+        let line = format!("pw=hunter22-long x{}", truncated(3));
+        assert_eq!(
+            mask_secrets(&line, &secrets),
+            format!("pw=******** x{}", truncated(3))
+        );
+        // Not cut: an ending like a secret's start is the app's text.
+        assert_eq!(mask_secrets("pw=hunter", &secrets), "pw=hunter");
     }
 
     #[test]

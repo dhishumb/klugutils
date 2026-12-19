@@ -101,8 +101,14 @@ an install). Issei's own part is `tests/scenarios/common.rs`:
   password, exits 3) or `Lingers` (keeps running, never opens its
   port); `files_only` without onboarding; `files()` (every path under
   the project, to compare before and after), `dotenv()`.
-- **`groups_gone(spawned)`**, `read_events`, `free_port`, `port_open`,
-  `wait_ready(term)`.
+- **`groups_gone(spawned)`**, `read_events`, `free_port` / `free_ports(n)`
+  (never `bind(0)`: the kernel gives those out in order, so a scenario
+  running beside yours got the port after yours, which issei takes for a
+  second debugged app; these come from 20000-32000, below every
+  ephemeral range, each once per run), `port_open`,
+  `wait_ready(term)`. Wait for a state on screen or in the events
+  (`wait_text`, `wait_event`), never assert a frame taken right after
+  another line: the next event may not be drawn yet.
 - From `klug-scenario`: `Term` (`keys`, `type_text`, `resize`, `shot`,
   `wait_text`, `wait_until`, `watch` / `seen`, `tty_modes`,
   `wait_exit`), the `keys` constants, `procs` (`alive`, `group_alive`,

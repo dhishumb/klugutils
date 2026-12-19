@@ -19,6 +19,8 @@
 //! - `debug`: `.vscode/launch.json` attach configs and the editor hook.
 //! - `tui`: the ratatui shell (vendored from sono-tui) and the views.
 //! - `work`: stories → their repos and a plan → a coding agent (local model or ACP).
+//! - `sweep`: the age rule: a copy kept for convenience and unused for a
+//!   day is released (it comes back from where it came from).
 
 pub mod cli;
 pub mod cli_out;
@@ -39,5 +41,6 @@ pub mod onboard;
 pub mod projenv;
 pub mod runnables;
 pub mod storeenv;
+pub mod sweep;
 pub mod tui;
 pub mod work;

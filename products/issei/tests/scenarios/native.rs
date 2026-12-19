@@ -18,9 +18,11 @@ const TEAMS: &str = r#"{
 }"#;
 
 /// Its own debug ports: scenarios run four at a time, and the default
-/// base (5678) is what every other debug scenario takes.
+/// base (5678) is what every other debug scenario takes. A block of
+/// them: issei takes the base for the first debugged app and the next
+/// free port for each after it.
 fn own_debug_ports(h: &Home) {
-    let base = free_port().to_string();
+    let base = free_ports(4).to_string();
     h.ok(&["settings", "set", "python-debug-port-base", &base]);
 }
 

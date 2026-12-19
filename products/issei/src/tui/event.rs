@@ -6,7 +6,15 @@
 //! enough: sending never blocks, works from sync and async code alike,
 //! and the UI side only ever needs `try_recv`.
 
-use std::{fmt::Write as _, sync::mpsc, time::Instant};
+use std::{
+    fmt::Write as _,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Instant,
+};
 
 use crossterm::event::KeyEvent;
 use tracing::{
@@ -56,11 +64,13 @@ impl LogLine {
 /// The engines' end of the bus. `Send + Clone` (for `M: Send`); sending
 /// to a UI that has already exited is silently dropped, so an engine
 /// winding down after the user quit never has to care.
-pub struct UiSender<M>(pub(crate) mpsc::Sender<UiEvent<M>>);
+/// (issei addition: the second field counts the events waiting on the
+/// bus, so an engine can hold back while the UI is behind.)
+pub struct UiSender<M>(pub(crate) mpsc::Sender<UiEvent<M>>, Arc<AtomicUsize>);
 
 impl<M> Clone for UiSender<M> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self(self.0.clone(), self.1.clone())
     }
 }
 
@@ -69,7 +79,14 @@ impl<M> UiSender<M> {
     pub fn send(&self, ev: UiEvent<M>) {
         // The only error is "receiver gone": the UI has exited and
         // nobody is left to show the event to.
-        let _ = self.0.send(ev);
+        if self.0.send(ev).is_ok() {
+            self.1.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Events posted and not yet taken by the UI. (issei addition.)
+    pub fn waiting(&self) -> usize {
+        self.1.load(Ordering::Relaxed)
     }
 
     /// Post an app message (`UiEvent::App`).
@@ -92,23 +109,35 @@ impl<M> UiSender<M> {
 pub struct EventBus<M> {
     pub(crate) rx: mpsc::Receiver<UiEvent<M>>,
     pub(crate) tx: mpsc::Sender<UiEvent<M>>,
+    /// Events waiting (issei addition).
+    pub(crate) waiting: Arc<AtomicUsize>,
 }
 
 impl<M> EventBus<M> {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        Self { rx, tx }
+        Self {
+            rx,
+            tx,
+            waiting: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
     /// A sender for an engine, the tracing layer, or a view.
     pub fn sender(&self) -> UiSender<M> {
-        UiSender(self.tx.clone())
+        UiSender(self.tx.clone(), self.waiting.clone())
     }
 
-    /// Take the next event without waiting (tests; the headless loop).
-    /// (issei addition.)
+    /// Take the next event without waiting (tests; the headless loop;
+    /// the UI loop's drain). (issei addition.)
     pub fn try_recv(&self) -> Option<UiEvent<M>> {
-        self.rx.try_recv().ok()
+        let ev = self.rx.try_recv().ok()?;
+        // Never below zero: an event put straight on `tx` was not
+        // counted. Only the receiver takes away, so this cannot race.
+        if self.waiting.load(Ordering::Relaxed) > 0 {
+            self.waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+        Some(ev)
     }
 }
 

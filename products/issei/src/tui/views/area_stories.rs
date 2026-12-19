@@ -137,6 +137,11 @@ impl View<Msg> for StoriesArea {
     fn on_tick(&mut self) {
         self.work.on_tick();
         self.agent.on_tick();
+        // The workspace's age rule rides this tab's tick (every tab
+        // ticks; one is enough).
+        if let Ok(mut ws) = self.ws.try_borrow_mut() {
+            ws.sweep(std::time::Instant::now());
+        }
     }
 
     fn poll(&mut self) -> bool {

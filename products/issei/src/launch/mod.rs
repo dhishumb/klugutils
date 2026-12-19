@@ -4,7 +4,11 @@
 //!   expanded, env resolved, ports and debug ports chosen).
 //! - [`preflight`]: what would go wrong before anything is started.
 //! - [`envwrite`]: the `.env` handed to each app, with backup/restore.
-//! - [`child`]: spawning in a process group, streaming output, killing.
+//! - [`child`]: spawning in a process group, streaming output (a line
+//!   cut at [`child::LINE_CAP`]), killing.
+//! - [`lane`]: the bounded queue the output and the events wait in: a
+//!   reader that falls behind loses output lines (counted, said), never
+//!   an event.
 //! - [`orchestrator`]: the supervisor: start everything, wait for every
 //!   service port and every task exit, tear it all down on the first
 //!   failure, put the `.env` files back.
@@ -21,6 +25,7 @@
 pub mod child;
 pub mod debugcmd;
 pub mod envwrite;
+pub mod lane;
 pub mod native;
 pub mod orchestrator;
 pub mod plan;
@@ -30,6 +35,6 @@ pub mod shellenv;
 pub mod state;
 pub mod venv;
 
-pub use orchestrator::{AppSummary, Cmd, RunEvent, Stream, Supervisor, spawn_supervisor};
+pub use orchestrator::{AppSummary, Cmd, RunEvent, RunSink, Stream, Supervisor, spawn_supervisor};
 pub use plan::{AppLaunch, LaunchPlan, ReadyCheck};
 pub use state::{AppRun, AppStatus, Phase, RunState};

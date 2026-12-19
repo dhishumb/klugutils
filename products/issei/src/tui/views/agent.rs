@@ -22,6 +22,8 @@ use ratatui::{
 
 use std::path::PathBuf;
 
+use crate::sweep::Stamp;
+
 use crate::{
     model::{Story, TurnRole},
     tui::{
@@ -34,7 +36,7 @@ use crate::{
     },
     work::{
         WorkEvent, intake, plan,
-        session::{ActKind, ChatLine, Stage},
+        session::{ActKind, CHAT_CAP, ChatLine, Stage, turn_lines},
     },
 };
 
@@ -49,9 +51,20 @@ pub struct AgentView {
     composing: bool,
     /// Lines back from the tail of the chat; 0 = follow.
     scroll_back: usize,
-    /// Stored transcript shown when no agent runs on the story.
+    /// Stored transcript shown when no agent runs on the story: its last
+    /// [`CHAT_CAP`] turns (older ones come with `older`).
     history: Vec<ChatLine>,
     history_for: Option<i64>,
+    /// The first turn in `history`: before it, the store.
+    history_floor: Option<i64>,
+    /// When the chat was last drawn (the age rule: a day undrawn, what
+    /// this view read from the store is dropped and read again when it
+    /// is drawn).
+    shown: Stamp,
+    /// Lines read back from the store above the chat, while it is
+    /// scrolled up past what is in memory; dropped at the bottom, on
+    /// another story, or after a day undrawn.
+    older: Older,
     /// A tab switch asked for by a message (`PickUp`, `PlanReady`).
     goto: Option<usize>,
     /// The selected story's plan file, as last read from disk.
@@ -62,6 +75,24 @@ pub struct AgentView {
     on_plan: bool,
     /// The plan pane is being edited.
     editing: bool,
+}
+
+/// Turns read back from the store per page.
+const OLDER_PAGE: usize = 200;
+
+/// The transcript above what the chat keeps in memory, read a page at
+/// a time as the chat is scrolled up to it.
+#[derive(Default)]
+struct Older {
+    story: Option<i64>,
+    lines: Vec<ChatLine>,
+    /// The oldest turn read (the next page is before it).
+    floor: Option<i64>,
+    /// The chat's own floor when the first page was read: when the chat
+    /// lets more lines go, the turns in between are read too.
+    base: Option<i64>,
+    /// Nothing older in the store.
+    done: bool,
 }
 
 /// The plan file in the pane.
@@ -81,6 +112,9 @@ impl AgentView {
             scroll_back: 0,
             history: Vec::new(),
             history_for: None,
+            history_floor: None,
+            shown: Stamp::new(std::time::Instant::now()),
+            older: Older::default(),
             goto: None,
             plan: None,
             plan_for: None,
@@ -191,18 +225,72 @@ impl AgentView {
             return;
         }
         self.history_for = id;
-        self.history = id
-            .and_then(|i| ws.db.list_turns(i).ok())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t.role != TurnRole::Tool)
-            .map(|t| ChatLine {
-                role: t.role,
-                text: t.body,
-                streaming: false,
-            })
-            .collect();
+        let turns = id
+            .and_then(|i| ws.db.recent_turns(i, CHAT_CAP).ok())
+            .unwrap_or_default();
+        self.history_floor = turns.first().map(|t| t.id);
+        self.history = turn_lines(turns, false);
         self.scroll_back = 0;
+    }
+
+    /// The age rule: what this view read from the store and has not
+    /// drawn for a day goes; drawing it again reads it again.
+    fn sweep(&mut self, now: std::time::Instant) {
+        if self.shown.stale(now) {
+            self.history = Vec::new();
+            self.history_for = None;
+            self.history_floor = None;
+            self.older = Older::default();
+        }
+    }
+
+    /// The lines above the chat: dropped when they are not wanted (the
+    /// bottom, another story), the gap filled when the chat let more go
+    /// since, and one more page read when the chat is scrolled past its
+    /// top (`want`). `base` is the chat's own floor, `tools` whether it
+    /// shows change lines.
+    fn older_lines(
+        older: &mut Older,
+        db: &crate::db::Db,
+        story: Option<i64>,
+        base: Option<i64>,
+        tools: bool,
+        bottom: bool,
+        want: bool,
+    ) {
+        if older.story != story || bottom {
+            *older = Older {
+                story,
+                ..Older::default()
+            };
+        }
+        let Some(story) = story else { return };
+        if !older.lines.is_empty()
+            && let (Some(from), Some(to)) = (older.base, base)
+            && to > from
+        {
+            let gap = db.turns_between(story, from, to).unwrap_or_default();
+            older.lines.extend(turn_lines(gap, tools));
+            older.base = Some(to);
+        }
+        if !want || older.done {
+            return;
+        }
+        let Some(floor) = older.floor.or(base) else {
+            older.done = true;
+            return;
+        };
+        let page = db
+            .turns_before(story, floor, OLDER_PAGE)
+            .unwrap_or_default();
+        older.done = page.len() < OLDER_PAGE;
+        if let Some(first) = page.first() {
+            older.floor = Some(first.id);
+        }
+        older.base = older.base.or(base);
+        let mut lines = turn_lines(page, tools);
+        lines.append(&mut older.lines);
+        older.lines = lines;
     }
 
     fn send(&mut self) {
@@ -263,10 +351,15 @@ impl AgentView {
         }
     }
 
-    fn chat_lines<'a>(&self, chat: &'a [ChatLine], width: usize, theme: &Theme) -> Vec<Line<'a>> {
+    fn chat_lines<'b>(
+        &self,
+        chat: impl Iterator<Item = &'b ChatLine>,
+        width: usize,
+        theme: &Theme,
+    ) -> Vec<Line<'static>> {
         let text_w = width.saturating_sub(GUTTER).max(8);
         let mut out = Vec::new();
-        for (i, l) in chat.iter().enumerate() {
+        for (i, l) in chat.enumerate() {
             let (label, style) = match l.role {
                 TurnRole::User => ("you", Style::default().fg(theme.ok)),
                 TurnRole::Agent => ("agent", Style::default().fg(theme.accent)),
@@ -353,8 +446,34 @@ impl AgentView {
             ));
         let inner = block.inner(log_area);
         f.render_widget(block, log_area);
-        let lines = self.chat_lines(chat, inner.width as usize, theme);
-        let h = inner.height as usize;
+        // What the chat holds in memory, and before it the store's
+        // turns, read a page at a time when scrolled up past its top.
+        self.shown.touch(std::time::Instant::now());
+        let (base, tools) = match agent {
+            Some(a) => (a.earlier, true),
+            None => (self.history_floor, false),
+        };
+        let story = ws.story().and_then(|s| s.id);
+        let (width, h) = (inner.width as usize, inner.height as usize);
+        let mut want = false;
+        let lines = loop {
+            Self::older_lines(
+                &mut self.older,
+                &ws.db,
+                story,
+                base,
+                tools,
+                self.scroll_back == 0,
+                want,
+            );
+            let lines = self.chat_lines(self.older.lines.iter().chain(chat), width, theme);
+            let max_back = lines.len().saturating_sub(h);
+            if self.scroll_back > max_back && !want && !self.older.done {
+                want = true;
+                continue;
+            }
+            break lines;
+        };
         let max_back = lines.len().saturating_sub(h);
         if self.scroll_back > max_back {
             self.scroll_back = max_back;
@@ -636,6 +755,10 @@ impl View<Msg> for AgentView {
         self.composing || self.editing
     }
 
+    fn on_tick(&mut self) {
+        self.sweep(std::time::Instant::now());
+    }
+
     fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme) {
         self.load_history();
         self.load_plan();
@@ -872,5 +995,44 @@ impl View<Msg> for AgentView {
             .as_ref()
             .filter(|a| a.alive && a.busy)
             .map(|_| "The agent is still working; quitting stops it.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::{db::Db, model::Story, tui::EventBus, tui::workspace::Workspace};
+
+    /// The transcript this view read from the store goes after a day
+    /// undrawn, and is read again (whole) when it is drawn.
+    #[test]
+    fn the_stored_transcript_read_for_the_view_goes_after_a_day_undrawn() {
+        let h = Duration::from_secs(3600);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut s = Story::new("OLD-1");
+        db.insert_story(&mut s).unwrap();
+        for i in 0..10 {
+            db.add_turn(s.id.unwrap(), TurnRole::User, &format!("t{i}"))
+                .unwrap();
+        }
+        let ws = Workspace::with_db(db).unwrap().shared();
+        ws.borrow_mut().reload().unwrap();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = AgentView::new(ws.clone(), bus.sender());
+        let t0 = Instant::now();
+        v.load_history();
+        assert_eq!(v.history.len(), 10);
+        v.sweep(t0 + 23 * h);
+        assert_eq!(v.history.len(), 10, "drawn within the day");
+        v.shown.touch(t0 + 20 * h);
+        v.sweep(t0 + 30 * h);
+        assert_eq!(v.history.len(), 10, "drawn at 20 h");
+        v.sweep(t0 + 45 * h);
+        assert!(v.history.is_empty() && v.history_for.is_none());
+        v.load_history();
+        assert_eq!(v.history.len(), 10, "read again when drawn");
     }
 }

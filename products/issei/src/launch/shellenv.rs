@@ -20,7 +20,8 @@
 //!
 //! Kept in memory only (it holds the user's secrets: never written,
 //! never logged, no value in any message), per process, and read again
-//! when a startup file changes ([`fingerprint`]). `ISSEI_LOGIN_SHELL`
+//! when a startup file changes ([`fingerprint`]), or after a day no
+//! launch used it ([`sweep`]: released, read again on the next one). `ISSEI_LOGIN_SHELL`
 //! names the shell (over `$SHELL`); set empty it turns the read off, as
 //! `.cargo/config.toml` does for every test; the *shell env* setting
 //! turns it off too.
@@ -300,6 +301,28 @@ struct Entry {
     state: State,
     /// The failure was said once (this process, this fingerprint).
     said: bool,
+    /// The last launch that took it.
+    used: crate::sweep::Stamp,
+}
+
+/// Release the environment read when no launch took it for
+/// [`crate::sweep::MAX_IDLE`]; the next launch reads the shell again.
+/// A read in progress is left alone. Nothing about it is logged (it
+/// holds the user's values).
+pub fn sweep(now: Instant) -> bool {
+    let (lock, _) = cache();
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    release_idle(&mut g, now)
+}
+
+fn release_idle(slot: &mut Option<Entry>, now: Instant) -> bool {
+    let idle = slot
+        .as_ref()
+        .is_some_and(|e| matches!(e.state, State::Done(_)) && e.used.stale(now));
+    if idle {
+        *slot = None;
+    }
+    idle
 }
 
 fn cache() -> &'static (Mutex<Option<Entry>>, Condvar) {
@@ -328,6 +351,7 @@ fn start(shell: &Path) -> String {
         print: print.clone(),
         state: State::Reading,
         said: false,
+        used: crate::sweep::Stamp::new(Instant::now()),
     });
     drop(g);
     let (sh, p) = (shell.to_path_buf(), print.clone());
@@ -375,6 +399,7 @@ pub fn base(on: bool, wait: Duration) -> Base {
         let Some(e) = g.as_mut().filter(|e| e.print == print) else {
             return Base::default();
         };
+        e.used.touch(Instant::now());
         match e.state.clone() {
             State::Done(Ok(vars)) => {
                 let layer = layer(&vars, std::env::vars_os(), &name);
@@ -451,6 +476,35 @@ pub fn layer(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_read_unused_for_a_day_is_released_and_a_used_one_stays() {
+        let h = Duration::from_secs(3600);
+        let t0 = Instant::now();
+        let read = |state| {
+            Some(Entry {
+                print: "p".into(),
+                state,
+                said: false,
+                used: crate::sweep::Stamp::new(t0),
+            })
+        };
+        let vars = Arc::new(vec![("A".to_string(), "1".to_string())]);
+        let mut slot = read(State::Done(Ok(vars.clone())));
+        assert!(!release_idle(&mut slot, t0 + 23 * h));
+        assert!(slot.is_some(), "used within the day: kept");
+        slot.as_mut().unwrap().used.touch(t0 + 20 * h);
+        assert!(!release_idle(&mut slot, t0 + 30 * h), "a launch at 20 h");
+        assert!(release_idle(&mut slot, t0 + 45 * h));
+        assert!(slot.is_none(), "released: the next launch reads again");
+        // A failure is released the same way (said again after a re-read).
+        let mut slot = read(State::Done(Err("x".into())));
+        assert!(release_idle(&mut slot, t0 + 25 * h));
+        // A read still going is never dropped under its waiter.
+        let mut slot = read(State::Reading);
+        assert!(!release_idle(&mut slot, t0 + 48 * h));
+        assert!(slot.is_some());
+    }
 
     fn os(pairs: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
         pairs

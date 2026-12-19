@@ -47,6 +47,8 @@ pub struct Workspace {
     pub mine: Mine,
     /// The agent session (one at a time), for whichever story started it.
     pub agent: Option<AgentState>,
+    /// When the age rule's sweep is next due ([`Workspace::sweep`]).
+    pub sweep_pace: crate::sweep::Pace,
     /// How a gitops repo is read (`gh`); tests put a fake here. Handed
     /// to the threads that read one, never the workspace itself.
     pub gh: std::sync::Arc<dyn crate::gitops::remote::Gh>,
@@ -140,6 +142,7 @@ impl Workspace {
             wside: SideState::default(),
             mine: Mine::default(),
             agent: None,
+            sweep_pace: crate::sweep::Pace::new(std::time::Instant::now()),
             gh: std::sync::Arc::new(crate::gitops::remote::GhCli::find()),
             watch: StoreWatch::default(),
         };
@@ -335,6 +338,20 @@ impl Workspace {
             self.sel_story = self.stories.len().saturating_sub(1);
         }
         self.sel_story = self.sel_story.min(self.story_rows().saturating_sub(1));
+    }
+
+    /// The age rule ([`crate::sweep`]) for what the workspace and the
+    /// process keep: the agent session (and the agent task behind it),
+    /// the login shell's environment. Asked every tick; does its work
+    /// once per [`crate::sweep::EVERY`].
+    pub fn sweep(&mut self, now: std::time::Instant) {
+        if !self.sweep_pace.due(now) {
+            return;
+        }
+        if let Some(a) = self.agent.as_mut() {
+            a.sweep(now);
+        }
+        crate::sweep::process(now);
     }
 
     /// The agent session, if it belongs to the selected story.

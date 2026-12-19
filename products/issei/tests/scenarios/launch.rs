@@ -136,6 +136,9 @@ fn a_headless_launch_stops_when_its_parent_dies() {
         assert!(procs::group_gone_within(*p, REACT), "group {p} still runs");
     }
     assert_eq!(acme.files(), before);
+    // `down` is its last line, written just before it exits: give the
+    // exit the same time as everything else (`finish` names it if not).
+    poll_until(REACT, || h.s.leftovers().is_empty());
     h.finish();
 }
 

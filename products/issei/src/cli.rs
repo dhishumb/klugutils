@@ -3150,8 +3150,14 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
         use tokio::signal::unix::{SignalKind, signal};
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        // A reader of stdout that falls behind (or stops reading)
+        // holds up this loop: the events wait in a lane, where the
+        // apps' lines are bounded and counted and no event is dropped.
+        let (tx, mut rx) = crate::launch::lane::lane::<RunEvent>();
         let sup = crate::launch::spawn_supervisor(root, tx);
+        // The age rule for what the process keeps (the login shell's
+        // environment), on the watch's clock.
+        let mut pace = crate::sweep::Pace::new(std::time::Instant::now());
         // SIGTERM (a parent that stops us, `kill`) tears down like Ctrl-C:
         // every child group is killed and every .env put back.
         let mut term = signal(SignalKind::terminate())?;
@@ -3171,6 +3177,10 @@ fn launch_run(args: LaunchArgs, sink: &mut Sink, label: &str) -> anyhow::Result<
         loop {
             tokio::select! {
                 _ = watch.tick(), if !stopping => {
+                    let now = std::time::Instant::now();
+                    if pace.due(now) {
+                        crate::sweep::process(now);
+                    }
                     if nix::unistd::getppid() != parent {
                         sink.stopping("parent exited");
                         stopping = true;

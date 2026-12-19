@@ -903,6 +903,7 @@ impl View<Msg> for ProjectsArea {
     fn on_tick(&mut self) {
         self.tab.on_tick();
         self.editor.on_tick();
+        self.configs.sweep(std::time::Instant::now());
     }
 
     fn poll(&mut self) -> bool {

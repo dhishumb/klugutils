@@ -106,8 +106,9 @@ fn a_failed_start_in_the_tui_shows_the_app_s_own_lines_with_the_secret_masked() 
     t.keys(&[DOWN, ENTER]);
     t.wait_text("refused, giving up", REACT);
     t.wait_text("as app:********", REACT);
-    let shot = t.shot();
-    assert!(shot.contains("service exited (code 3)"), "{}", shot.dump());
+    // The exit is its own event after the lines: a frame may show the
+    // lines before it.
+    t.wait_text("service exited (code 3)", REACT);
     assert!(!t.seen(PASSWORD), "the password was drawn");
     t.keys(&["q"]);
     let mut t = t;

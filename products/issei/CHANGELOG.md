@@ -7,6 +7,25 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [7.4.1] — 2026-12-19
+
+### Changed
+- **Nothing is held in memory for more than a day unused, and nothing grows without a bound.** Issei keeps some things in memory only to save time, and these could grow for as long as it ran. Each of them now has a size limit, and once a day nobody has used it, it is let go. A slow check every 10 minutes does this and costs nothing while issei is idle. Your content is never lost: what goes is only a copy, and it comes back from the store when you need it.
+  - **The agent chat** keeps its last 500 lines (at most 1 MiB) in memory. The whole transcript stays in the story's store. Scroll up past the top, or press `g` again, and older turns come back from the store 200 at a time, up to the first. A session nobody used for a day keeps 50 chat lines and 200 activity lines. Picking a story up reads its last 500 turns, not all of them.
+  - **The activity pane** keeps its last 2000 lines, as before. A single line (a long tool output, the agent's stderr, a thought) is cut at 4 KiB, and a long thought goes on in new lines.
+  - **The local model's conversation** (the agent on Ollama / aalpaca) stays under 512 KiB. Older tool results become a one-line stub first; the system prompt and the last two turns are kept whole. If that is not enough, the oldest turns go whole, and a system line tells the model how many went. A conversation unused for a day keeps its prompts and replies, and its tool results become the stub. The model reads files again when it needs them.
+  - **Your login shell's environment**, read for launches, is dropped after a day unused and read again on the next launch.
+  - **The launch configurations and Makefile targets** read for the projects page and the run tab are dropped after a day undrawn and read again when shown.
+  - The env chosen per project on the run tab, and per profile, goes when that project or profile is removed.
+
+### Fixed
+- **A long or fast app can no longer swell issei's memory.**
+  - An app's output line is kept up to 64 KiB. The rest is replaced by `… [truncated: N more bytes]`, everywhere that line goes: the log, `output` events and the failure box. A secret cut in two by that limit is still masked, up to the marker.
+  - Output that comes faster than it is read waits in a bounded queue: 4096 lines or 8 MiB. Examples are a stalled `launch --json` reader, a busy TUI, or a Pluck that stopped reading. Lines that do not fit are counted, and the app's output then says `issei: N lines dropped here (the output came faster than it was read)`.
+  - Every event that is not an output line is never dropped and keeps its order: `spawned`, `up`, `ready`, `debug_ready`, `fail`, `exited`, `down` and the rest.
+  - Measured with an app printing half a million lines to a `launch --json` whose reader had stopped: 175 MB before, 35 MB now.
+- **A tool update after its activity line was trimmed** no longer writes over another line. A tool call's id is forgotten once it ends or its line goes.
+
 ## [7.4.0] — 2026-12-18
 
 ### Added

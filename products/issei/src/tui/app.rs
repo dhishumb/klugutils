@@ -35,7 +35,6 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -436,15 +435,17 @@ impl<M: Send + 'static> App<M> {
         let mut draw = false;
         self.backlog = false;
         for _ in 0..BUS_BUDGET {
-            match self.bus.rx.try_recv() {
-                Ok(ev) => {
+            // (issei addition: through `try_recv`, which keeps the
+            // bus's count of waiting events.)
+            match self.bus.try_recv() {
+                Some(ev) => {
                     draw |= self.handle(ev);
                     if self.quit {
                         return true;
                     }
                 }
                 // The bus holds a sender itself, so it never disconnects.
-                Err(_) => return draw,
+                None => return draw,
             }
         }
         self.backlog = true;
@@ -1001,14 +1002,20 @@ fn panic_text(info: &std::panic::PanicHookInfo<'_>) -> String {
 /// `Quit` arrives or every sender is gone. Keys, pastes, resizes and
 /// ticks are ignored.
 pub fn run_headless<M: Send + 'static>(bus: EventBus<M>, on_app: impl FnMut(M)) {
-    let EventBus { rx, tx } = bus;
+    let EventBus { rx, tx, waiting } = bus;
     // Drop the bus's own sender so the loop ends when the engines' do.
     drop(tx);
-    headless_loop(rx, &mut std::io::stderr().lock(), on_app);
+    // (issei addition: keep the count of waiting events.)
+    let taken = rx.into_iter().inspect(|_| {
+        if waiting.load(Ordering::Relaxed) > 0 {
+            waiting.fetch_sub(1, Ordering::Relaxed);
+        }
+    });
+    headless_loop(taken, &mut std::io::stderr().lock(), on_app);
 }
 
 fn headless_loop<M>(
-    rx: mpsc::Receiver<UiEvent<M>>,
+    rx: impl IntoIterator<Item = UiEvent<M>>,
     out: &mut impl Write,
     mut on_app: impl FnMut(M),
 ) {
@@ -1525,7 +1532,7 @@ mod tests {
         tx.send(UiEvent::Tick);
         tx.quit();
         tx.app(8);
-        let EventBus { rx, tx: own } = bus;
+        let EventBus { rx, tx: own, .. } = bus;
         drop(own);
         let mut out = Vec::new();
         let mut got = Vec::new();

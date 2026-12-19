@@ -41,6 +41,9 @@ pub(crate) struct Configs {
     reading: HashSet<String>,
     tx: mpsc::Sender<ConfigsRead>,
     rx: mpsc::Receiver<ConfigsRead>,
+    /// When a page last drew from it (the age rule: a day undrawn, it is
+    /// dropped and read again).
+    used: std::cell::Cell<crate::sweep::Stamp>,
 }
 
 impl Default for Configs {
@@ -52,6 +55,7 @@ impl Default for Configs {
             reading: HashSet::new(),
             tx,
             rx,
+            used: std::cell::Cell::new(crate::sweep::Stamp::new(std::time::Instant::now())),
         }
     }
 }
@@ -59,12 +63,32 @@ impl Default for Configs {
 impl Configs {
     /// `p`'s configs, `None` while they are being read.
     pub(crate) fn of(&self, p: &Project) -> Option<&Vec<Candidate>> {
+        self.touch();
         self.read.get(&p.slug)
+    }
+
+    fn touch(&self) {
+        let mut s = self.used.get();
+        s.touch(std::time::Instant::now());
+        self.used.set(s);
+    }
+
+    /// The age rule: what no page drew for a day is dropped (read again
+    /// when asked for). `true` when something went.
+    pub(crate) fn sweep(&mut self, now: std::time::Instant) -> bool {
+        if self.read.is_empty() || !self.used.get().stale(now) {
+            return false;
+        }
+        self.clear();
+        self.read.shrink_to_fit();
+        self.makes.shrink_to_fit();
+        true
     }
 
     /// `p`'s root Makefile: `None` while it is being read, `Some(None)`
     /// when it has none.
     pub(crate) fn make(&self, p: &Project) -> Option<&Option<Makefile>> {
+        self.touch();
         self.makes.get(&p.slug)
     }
 
@@ -334,5 +358,31 @@ pub(crate) fn gitops_lines(ws: &Workspace, p: &Project) -> (String, String) {
             "no gitops folder".into(),
             "o onboards it: library, GitHub, the gitops folder its envs come from".into(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// What no page drew from for a day goes; drawn within the day, it
+    /// stays.
+    #[test]
+    fn launch_configs_undrawn_for_a_day_are_dropped() {
+        let h = Duration::from_secs(3600);
+        let t0 = Instant::now();
+        let mut c = Configs::default();
+        c.used.set(crate::sweep::Stamp::new(t0));
+        c.read.insert("a".into(), Vec::new());
+        c.makes.insert("a".into(), None);
+        assert!(!c.sweep(t0 + 23 * h));
+        let mut s = c.used.get();
+        s.touch(t0 + 20 * h);
+        c.used.set(s);
+        assert!(!c.sweep(t0 + 30 * h), "drawn at 20 h");
+        assert!(c.sweep(t0 + 45 * h));
+        assert!(c.read.is_empty() && c.makes.is_empty());
     }
 }

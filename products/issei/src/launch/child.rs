@@ -142,30 +142,131 @@ pub fn group_alive(pid: u32) -> bool {
     }
 }
 
-/// Read lines from `reader` until EOF, handing each to `on_line`.
-pub async fn read_lines<R>(reader: R, mut on_line: impl FnMut(String))
+/// The longest line kept from an app, in bytes: the rest of a longer
+/// line is not kept, and the line ends with [`truncated`]'s marker.
+pub const LINE_CAP: usize = 64 * 1024;
+
+/// What starts the marker at the end of a cut line.
+pub const TRUNCATED: &str = "… [truncated: ";
+
+/// The marker at the end of a line that had `more` bytes past
+/// [`LINE_CAP`].
+pub fn truncated(more: usize) -> String {
+    format!("{TRUNCATED}{more} more bytes]")
+}
+
+/// Read lines from `reader` until EOF, handing each to `on_line`. A
+/// line longer than [`LINE_CAP`] is cut there (at a character) and
+/// marked; the rest of it is read and counted, never held. A line that
+/// is not UTF-8 is skipped; `\r\n` ends a line like `\n`.
+pub async fn read_lines<R>(reader: R, on_line: impl FnMut(String))
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    let mut lines = BufReader::new(reader).lines();
+    read_lines_capped(reader, LINE_CAP, on_line).await
+}
+
+/// [`read_lines`] with the cap given.
+pub async fn read_lines_capped<R>(reader: R, cap: usize, mut on_line: impl FnMut(String))
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut r = BufReader::new(reader);
+    let mut line: Vec<u8> = Vec::new();
+    let mut more = 0usize;
+    let mut open = false;
     loop {
-        match lines.next_line().await {
-            Ok(Some(l)) => on_line(l),
-            Ok(None) => break,
-            Err(e) => {
-                // Non-UTF-8 output: skip the line rather than stop reading.
-                if e.kind() == std::io::ErrorKind::InvalidData {
-                    continue;
-                }
-                break;
+        let (used, end) = match r.fill_buf().await {
+            Ok([]) => break,
+            Ok(buf) => {
+                open = true;
+                let (part, used, end) = match buf.iter().position(|&b| b == b'\n') {
+                    Some(i) => (&buf[..i], i + 1, true),
+                    None => (buf, buf.len(), false),
+                };
+                let room = cap.saturating_sub(line.len()).min(part.len());
+                line.extend_from_slice(&part[..room]);
+                more += part.len() - room;
+                (used, end)
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        r.consume(used);
+        if end {
+            if let Some(l) = finish_line(&mut line, &mut more) {
+                on_line(l);
+            }
+            open = false;
         }
+    }
+    if open && let Some(l) = finish_line(&mut line, &mut more) {
+        on_line(l);
+    }
+}
+
+/// The line read so far as text (its `\r` taken off, the marker added
+/// when it was cut); `None` for a line that is not UTF-8. Resets both.
+fn finish_line(line: &mut Vec<u8>, more: &mut usize) -> Option<String> {
+    let mut bytes = std::mem::take(line);
+    let cut = std::mem::take(more);
+    if cut == 0 && bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    match String::from_utf8(bytes) {
+        Ok(t) if cut > 0 => Some(format!("{t}{}", truncated(cut))),
+        Ok(t) => Some(t),
+        // Cut inside a character: keep what is whole.
+        Err(e) if cut > 0 && e.utf8_error().error_len().is_none() => {
+            let valid = e.utf8_error().valid_up_to();
+            let mut b = e.into_bytes();
+            let dropped = b.len() - valid;
+            b.truncate(valid);
+            let t = String::from_utf8(b).ok()?;
+            Some(format!("{t}{}", truncated(cut + dropped)))
+        }
+        Err(_) => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn lines_of(input: &[u8], cap: usize) -> Vec<String> {
+        let mut got = Vec::new();
+        read_lines_capped(input, cap, |l| got.push(l)).await;
+        got
+    }
+
+    #[tokio::test]
+    async fn a_long_line_is_cut_at_the_cap_with_a_marker_and_the_next_line_is_whole() {
+        let mut input = vec![b'x'; 1 << 20];
+        input.extend_from_slice(b"\nnext\r\nlast");
+        let got = lines_of(&input, LINE_CAP).await;
+        let lens: Vec<usize> = got.iter().map(|l| l.len()).collect();
+        assert_eq!(got.len(), 3, "{lens:?}");
+        assert_eq!(
+            got[0],
+            format!(
+                "{}{}",
+                "x".repeat(LINE_CAP),
+                truncated((1 << 20) - LINE_CAP)
+            )
+        );
+        assert_eq!(got[1], "next");
+        assert_eq!(got[2], "last");
+    }
+
+    #[tokio::test]
+    async fn a_cut_inside_a_character_keeps_what_is_whole_and_bad_utf8_is_skipped() {
+        // "é" is two bytes; a cap of 4 falls inside the second one.
+        let got = lines_of("aééé\nok\n".as_bytes(), 4).await;
+        assert_eq!(got[0], format!("aé{}", truncated(4)));
+        assert_eq!(got[1], "ok");
+        let got = lines_of(b"\xff\xfe\nok\n", 64).await;
+        assert_eq!(got, vec!["ok".to_string()]);
+    }
 
     #[test]
     fn start_stamp_names_a_live_process_only() {

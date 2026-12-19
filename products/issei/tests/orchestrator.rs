@@ -1218,3 +1218,126 @@ async fn an_ordered_run_does_not_wait_on_a_task_waiting_for_its_debugger() {
     collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
     sup.shutdown().await.unwrap();
 }
+
+/// A flood of output against a reader that does not read (a stalled
+/// TUI, a `launch --json` reader that stopped): the lines waiting stay
+/// within the lane's bound however much the app prints, the lines that
+/// did not fit are counted and said in the app's own output, and every
+/// event that is not a line arrives, in order.
+#[tokio::test]
+async fn a_flood_against_a_stalled_reader_is_bounded_counted_and_keeps_every_event() {
+    use issei::launch::lane::{BYTES, LINES, lane};
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let done = work.path().join("flooded");
+    let n = 200_000;
+    let mut flood = app("flood", AppRole::Task, None, &[], work.path());
+    flood.argv = vec![
+        "sh".into(),
+        "-c".into(),
+        format!(
+            "yes 'a line of output from the app' | head -n {n}; touch '{}'",
+            done.display()
+        ),
+    ];
+    let port = free_port();
+    let (tx, mut rx) = lane::<RunEvent>();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    sup.launch(
+        plan(
+            vec![flood, listen("svc", port, 0, work.path())],
+            work.path(),
+            Mode::Run,
+        ),
+        cfg(10, 2),
+    );
+    // Nobody reads while the app prints.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut most = 0;
+    while !done.exists() {
+        most = most.max(rx.waiting_lines());
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the flood never ended"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Its exit comes after the last line.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    most = most.max(rx.waiting_lines());
+    assert!(most <= LINES + 8, "{most} lines waited");
+    assert!(rx.waiting_bytes() <= BYTES);
+    // The reader reads again: up to the run being up, then the stop.
+    let mut evs = collect_lane(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    sup.stop();
+    evs.extend(collect_lane(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await);
+    let (mut lines, mut dropped) = (0usize, 0usize);
+    for e in &evs {
+        if let RunEvent::Output { app_id, line, .. } = e
+            && app_id == "flood"
+        {
+            match line
+                .strip_prefix("issei: ")
+                .and_then(|r| r.split(' ').next())
+            {
+                Some(k) => dropped += k.parse::<usize>().unwrap(),
+                None => lines += 1,
+            }
+        }
+    }
+    assert!(
+        dropped > 0,
+        "the reader stalled: some lines must be dropped"
+    );
+    assert_eq!(lines + dropped, n, "every line arrived or was counted");
+    let order: Vec<String> = evs
+        .iter()
+        .filter(|e| !matches!(e, RunEvent::Output { .. }))
+        .map(|e| match e {
+            RunEvent::Planned { .. } => "planned".to_string(),
+            RunEvent::EnvWritten { app_id, .. } => format!("env {app_id}"),
+            RunEvent::Spawned { app_id, .. } => format!("spawned {app_id}"),
+            RunEvent::Ready { app_id } => format!("up {app_id}"),
+            RunEvent::Done { app_id } => format!("done {app_id}"),
+            RunEvent::Exited { app_id, .. } => format!("exited {app_id}"),
+            RunEvent::AllReady => "all_up".into(),
+            RunEvent::Teardown { .. } => "teardown".into(),
+            RunEvent::Stopped { .. } => "down".into(),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    let at = |s: &str| {
+        order
+            .iter()
+            .position(|o| o == s)
+            .unwrap_or_else(|| panic!("no {s}: {order:?}"))
+    };
+    assert_eq!(order[0], "planned");
+    assert!(at("spawned flood") < at("exited flood"), "{order:?}");
+    assert!(at("exited flood") < at("done flood"), "{order:?}");
+    assert!(at("up svc") < at("all_up") && at("done flood") < at("all_up"));
+    assert!(at("all_up") < at("teardown") && at("teardown") < at("exited svc"));
+    assert_eq!(order.last().map(String::as_str), Some("down"));
+    sup.shutdown().await.unwrap();
+}
+
+/// [`collect`] for a lane.
+async fn collect_lane(
+    rx: &mut issei::launch::lane::LaneRx<RunEvent>,
+    until: impl Fn(&RunEvent) -> bool,
+) -> Vec<RunEvent> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ev)) => {
+                let stop = until(&ev);
+                out.push(ev);
+                if stop {
+                    return out;
+                }
+            }
+            _ => panic!("timed out waiting; got {} events", out.len()),
+        }
+    }
+}

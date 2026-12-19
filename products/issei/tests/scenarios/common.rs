@@ -172,6 +172,17 @@ impl Home {
     /// `issei launch <args> --events <file>` in the background, stdout
     /// and stderr kept.
     pub fn launch(&self, args: &[&str]) -> Launch {
+        self.launch_gated(args, None)
+    }
+
+    /// Like [`Home::launch`], but nothing reads issei's stdout until
+    /// [`Launch::resume`]: a reader that stopped (its pipe fills, issei's
+    /// writes wait).
+    pub fn launch_stalled(&self, args: &[&str]) -> Launch {
+        self.launch_gated(args, Some(Default::default()))
+    }
+
+    fn launch_gated(&self, args: &[&str], gate: Option<Gate>) -> Launch {
         let events = self.path(&format!("events-{}.jsonl", next_id()));
         let mut all: Vec<&str> = vec!["launch"];
         all.extend_from_slice(args);
@@ -185,13 +196,14 @@ impl Home {
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn issei launch");
-        let out = drain(child.stdout.take().unwrap());
+        let out = drain_after(child.stdout.take().unwrap(), gate.clone());
         let err = drain(child.stderr.take().unwrap());
         Launch {
             child,
             events,
             out,
             err,
+            gate,
         }
     }
 
@@ -210,10 +222,24 @@ fn next_id() -> usize {
 
 type Drained = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
-fn drain(mut r: impl Read + Send + 'static) -> Drained {
+/// Opened (`true`) to let a stalled reader read.
+type Gate = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+fn drain(r: impl Read + Send + 'static) -> Drained {
+    drain_after(r, None)
+}
+
+fn drain_after(mut r: impl Read + Send + 'static, gate: Option<Gate>) -> Drained {
     let buf: Drained = Default::default();
     let sink = buf.clone();
     std::thread::spawn(move || {
+        if let Some(g) = gate {
+            let (open, cv) = &*g;
+            let mut o = open.lock().unwrap();
+            while !*o {
+                o = cv.wait(o).unwrap();
+            }
+        }
         let mut b = [0u8; 8192];
         loop {
             match r.read(&mut b) {
@@ -231,11 +257,40 @@ pub struct Launch {
     pub events: PathBuf,
     out: Drained,
     err: Drained,
+    gate: Option<Gate>,
 }
 
 impl Launch {
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// A stalled reader ([`Home::launch_stalled`]) reads again.
+    pub fn resume(&self) {
+        if let Some(g) = &self.gate {
+            *g.0.lock().unwrap() = true;
+            g.1.notify_all();
+        }
+    }
+
+    /// issei's resident memory, in KiB (`ps -o rss=`).
+    pub fn rss_kib(&self) -> u64 {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &self.pid().to_string()])
+            .output()
+            .expect("ps");
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0)
+    }
+
+    /// Every JSON line issei printed on stdout (`--json`).
+    pub fn stdout_events(&self) -> Vec<Value> {
+        self.stdout()
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .collect()
     }
 
     /// The events so far (whole lines only).
@@ -312,6 +367,8 @@ impl Launch {
 
 impl Drop for Launch {
     fn drop(&mut self) {
+        // A stalled reader reads to the end and its thread ends.
+        self.resume();
         if let Ok(None) = self.child.try_wait() {
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -328,13 +385,44 @@ pub fn read_events(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-/// A free TCP port on 127.0.0.1 (the kernel's pick; issei's pre-flight
-/// would refuse a taken one).
+/// Where the scenarios' ports come from: below every platform's
+/// ephemeral range (macOS 49152-65535, Linux 32768-60999), so the
+/// kernel never hands one out - not to another scenario's `bind(0)`, not
+/// as an outgoing connection's own port - between the pick and the
+/// app's bind.
+const PORTS: std::ops::Range<u32> = 20_000..32_000;
+
+/// A free TCP port on 127.0.0.1 (issei's pre-flight would refuse a
+/// taken one). See [`free_ports`].
 pub fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .expect("a free port")
+    free_ports(1)
+}
+
+/// The first of `n` consecutive free ports on 127.0.0.1, none of them
+/// ever given to another scenario of this run: a debug port base, from
+/// which issei takes the next free port for each debugged app.
+///
+/// The kernel's own pick (`bind(0)`) is not enough when scenarios run
+/// at once: it gives ports out in order, so the next scenario's pick is
+/// the port after this one's - the one issei takes for a second
+/// debugged app - and the scenario that started second found its app's
+/// port taken (`Address already in use`). Ports here come from
+/// [`PORTS`] by a counter of this process, each block once, from an
+/// offset of this process's own (another test run on the machine picks
+/// elsewhere), and a port something else holds is skipped.
+pub fn free_ports(n: u32) -> u16 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let span = PORTS.end - PORTS.start - n;
+    let offset = std::process::id().wrapping_mul(2_654_435_761) % span;
+    for _ in 0..span {
+        let i = NEXT.fetch_add(n, Ordering::Relaxed);
+        let base = PORTS.start + (offset + i) % span;
+        if (base..base + n).all(|p| std::net::TcpListener::bind(("127.0.0.1", p as u16)).is_ok()) {
+            return base as u16;
+        }
+    }
+    panic!("no {n} free ports in {PORTS:?}");
 }
 
 pub fn port_open(port: u16) -> bool {
@@ -351,7 +439,18 @@ pub enum Behaves {
     Fails,
     /// Prints a line, then keeps running without opening its port.
     Lingers,
+    /// Prints one line of over a MiB whose 64 KiB mark falls inside the
+    /// DB password, a short line, then exits 3.
+    LongLine,
+    /// Prints [`FLOOD`] lines as fast as it can, touches `flooded` in
+    /// the scratch folder, then serves its port like `Serves`.
+    Floods,
 }
+
+/// How many lines a [`Behaves::Floods`] app prints.
+pub const FLOOD: usize = 500_000;
+/// Each of them.
+pub const FLOOD_LINE: &str = "worker: a line of a flood of output, one of very many";
 
 /// The work-shaped fixture: `home/work/acme`, a project with two Python
 /// apps in their own folders (`api`, `worker`), each with a uv-style
@@ -413,6 +512,22 @@ impl Acme {
                 ),
                 Behaves::Lingers => format!(
                     "echo \"{app} working\"\n\"{issei}\" fake hang\n",
+                    issei = h.bin.display()
+                ),
+                // 65536 bytes kept: 65529 x's and the password's first 7.
+                Behaves::LongLine => format!(
+                    "head -c 65529 /dev/zero | tr '\\0' x\n\
+                     printf '%s' \"$DB_PASSWORD\"\n\
+                     head -c 1048576 /dev/zero | tr '\\0' y\n\
+                     echo\n\
+                     echo \"{app}: that was long, giving up\"\nexit 3\n"
+                ),
+                Behaves::Floods => format!(
+                    "yes '{FLOOD_LINE}' | head -n {FLOOD}\n\
+                     touch \"{flooded}\"\n\
+                     echo \"{app} serving on $PORT\"\n\
+                     \"{issei}\" fake listen \"$PORT\"\n",
+                    flooded = h.path("flooded").display(),
                     issei = h.bin.display()
                 ),
             };

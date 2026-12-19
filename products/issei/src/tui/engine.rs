@@ -8,13 +8,33 @@ use std::{path::PathBuf, time::Duration};
 
 use crate::{
     config::{Config, WorkConfig},
-    launch::{LaunchPlan, RunEvent, Supervisor, spawn_supervisor},
+    launch::{
+        LaunchPlan, RunEvent, Supervisor,
+        lane::{LaneRx, lane},
+        spawn_supervisor,
+    },
     tui::{event::UiSender, msg::Msg},
     work::{
         AgentBackend, BriefPurpose, WorkEvent,
         acp::{AgentEvent, AgentHandle},
     },
 };
+
+/// The UI bus holds at most about this many events before a run's
+/// events wait in their lane instead (where a flood of output lines is
+/// bounded and counted, and nothing else is dropped).
+pub const BUS_HIGH: usize = 1024;
+
+/// A run's events to the UI, in order; while the UI is behind (a flood,
+/// an editor in the foreground) they wait in the lane, not on the bus.
+async fn forward_run(mut erx: LaneRx<RunEvent>, tx: UiSender<Msg>) {
+    while let Some(ev) = erx.recv().await {
+        while tx.waiting() >= BUS_HIGH {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tx.app(Msg::Run(ev));
+    }
+}
 
 pub struct Engine {
     rt: tokio::runtime::Runtime,
@@ -31,17 +51,12 @@ impl Engine {
             .enable_all()
             .thread_name("issei-engine")
             .build()?;
-        let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
+        let (etx, erx) = lane::<RunEvent>();
         let sup = {
             let _g = rt.enter();
             spawn_supervisor(store_root.clone(), etx)
         };
-        let tx2 = tx.clone();
-        rt.spawn(async move {
-            while let Some(ev) = erx.recv().await {
-                tx2.app(Msg::Run(ev));
-            }
-        });
+        rt.spawn(forward_run(erx, tx.clone()));
         Ok(Self {
             rt,
             sup,
@@ -182,5 +197,91 @@ impl Engine {
             .rt
             .block_on(async { tokio::time::timeout(timeout, ack).await });
         self.rt.shutdown_timeout(Duration::from_millis(500));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        launch::{Stream, lane::lane_with},
+        tui::event::{EventBus, UiEvent},
+    };
+
+    /// A UI that does not read (a flood, an editor in the foreground):
+    /// the bus stops at [`BUS_HIGH`], the lane at its bound, and once
+    /// the UI reads again every event that is not a line arrives, in
+    /// order, with the dropped lines counted.
+    #[tokio::test]
+    async fn a_stalled_ui_keeps_the_bus_and_the_lane_bounded() {
+        let bus: EventBus<Msg> = EventBus::new();
+        let (etx, erx) = lane_with::<RunEvent>(500, 1 << 20);
+        let fwd = tokio::spawn(forward_run(erx, bus.sender()));
+        let line = |i: usize| RunEvent::Output {
+            app_id: "api".into(),
+            stream: Stream::Stdout,
+            line: format!("line {i}"),
+        };
+        let n = 20_000;
+        for i in 0..n {
+            etx.send(line(i));
+            if i % 5000 == 0 {
+                etx.send(RunEvent::Ready {
+                    app_id: format!("a{i}"),
+                });
+            }
+            if i % 1000 == 0 {
+                tokio::task::yield_now().await;
+            }
+        }
+        etx.send(RunEvent::AllReady);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            bus.sender().waiting() <= BUS_HIGH,
+            "{}",
+            bus.sender().waiting()
+        );
+        // The bound, plus a drop notice before each of the 5 events.
+        assert!(etx.waiting_lines() <= 500 + 5, "{}", etx.waiting_lines());
+        drop(etx);
+        // The UI reads again.
+        let mut got = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !fwd.is_finished() || bus.sender().waiting() > 0 {
+            while let Some(UiEvent::App(Msg::Run(ev))) = bus.try_recv() {
+                got.push(ev);
+            }
+            assert!(std::time::Instant::now() < deadline, "forwarder stuck");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let states: Vec<&RunEvent> = got
+            .iter()
+            .filter(|e| !matches!(e, RunEvent::Output { .. }))
+            .collect();
+        assert_eq!(states.len(), 5, "{states:?}");
+        assert!(matches!(states[4], RunEvent::AllReady));
+        for (k, s) in states[..4].iter().enumerate() {
+            assert_eq!(
+                **s,
+                RunEvent::Ready {
+                    app_id: format!("a{}", k * 5000)
+                }
+            );
+        }
+        let (mut lines, mut dropped) = (0usize, 0usize);
+        for e in &got {
+            if let RunEvent::Output { line, .. } = e {
+                match line
+                    .strip_prefix("issei: ")
+                    .and_then(|r| r.split(' ').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                {
+                    Some(k) => dropped += k,
+                    None => lines += 1,
+                }
+            }
+        }
+        assert!(dropped > 0);
+        assert_eq!(lines + dropped, n);
     }
 }

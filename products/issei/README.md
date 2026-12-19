@@ -254,7 +254,12 @@ recover` and `store check` take `--json` and print one JSON value with stable fi
 writes them to a file with `--events <path>` while the terminal gets
 text. A `fail` for an app that printed something carries `tail` too
 (5.0.0): its last 20 lines as it printed them, its secret values
-masked; `app` and `reason` are as before. A Python app with no venv
+masked; `app` and `reason` are as before. An `output` line is at most
+64 KiB, a longer one ending `… [truncated: N more bytes]`; output that
+comes faster than it is read waits in a bounded queue, and what did not
+fit is an `output` line of the same app and stream, `issei: N line(s)
+dropped here (the output came faster than it was read)`. Every other
+event is never dropped and keeps its order. A Python app with no venv
 (`uv run` included: issei runs it `--no-sync`, which would make an empty
 venv) is a pre-flight error and a `fail`
 naming it; nothing starts, `--force` or not (`uv sync` in its folder, or

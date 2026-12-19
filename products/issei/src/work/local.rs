@@ -11,7 +11,7 @@
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -217,6 +217,7 @@ pub async fn run(
         messages: Vec::new(),
         next_tool: 1,
         always: HashSet::new(),
+        used: crate::sweep::Stamp::new(Instant::now()),
     };
     s.messages
         .push(json!({"role": "system", "content": s.system_prompt()}));
@@ -227,15 +228,131 @@ pub async fn run(
         match cmds.recv().await {
             None | Some(AgentCmd::Stop) => break,
             Some(AgentCmd::Prompt(text)) => {
+                s.used.touch(Instant::now());
                 s.messages.push(json!({"role": "user", "content": text}));
                 if let Flow::Stop = s.turn(&mut cmds).await {
                     break;
                 }
+                s.used.touch(Instant::now());
+            }
+            Some(AgentCmd::Sweep) => {
+                sweep(&mut s.messages, &s.used, Instant::now());
             }
             // Nothing is running: nothing to cancel or answer.
             Some(AgentCmd::Cancel) | Some(AgentCmd::Answer { .. }) => {}
         }
     }
+}
+
+/// Bytes of conversation kept for the model, about. Past it, the
+/// results of older tool calls become [`STUB`]s (oldest first, the
+/// last [`KEEP_TURNS`] turns last), then the oldest whole turns go.
+/// The turn in flight is never cut: [`MAX_ROUNDS`] × [`OUTPUT_CAP`]
+/// bounds it.
+pub const MESSAGES_CAP: usize = 512 * 1024;
+/// The last turns kept whole while [`MESSAGES_CAP`] allows.
+pub const KEEP_TURNS: usize = 2;
+/// What a released tool result says instead.
+pub const STUB: &str =
+    "(this output was released to save memory; call the tool again if you need it)";
+const NOTE_START: &str = "(earlier turns of this conversation were released to save memory: ";
+
+/// About what a message costs (its text, its tool calls).
+fn size(m: &Value) -> usize {
+    m["content"].as_str().map_or(0, str::len)
+        + m.get("tool_calls").map_or(0, |t| t.to_string().len())
+        + 32
+}
+
+/// A tool result becomes the stub (its message, and so the pairing
+/// with the call before it, stays). `true` when it changed.
+fn stub(m: &mut Value) -> bool {
+    if m["role"] != "tool" || m["content"] == STUB {
+        return false;
+    }
+    m["content"] = Value::String(STUB.into());
+    true
+}
+
+/// Where each turn starts: the user's messages.
+fn turn_starts(messages: &[Value]) -> Vec<usize> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m["role"] == "user")
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The conversation within `cap` bytes (see [`MESSAGES_CAP`]): the
+/// system prompt stays, the last `keep_turns` turns stay whole while
+/// they fit, the turn in flight always does. A dropped turn goes whole
+/// (the user's message and everything that answered it), so every tool
+/// call keeps its results after it; a system line after the prompt
+/// says how many went.
+pub fn compact(messages: &mut Vec<Value>, cap: usize, keep_turns: usize) {
+    let mut total: usize = messages.iter().map(size).sum();
+    if total <= cap {
+        return;
+    }
+    let starts = turn_starts(messages);
+    let Some(&current) = starts.last() else {
+        return;
+    };
+    let keep_from = starts[starts.len().saturating_sub(keep_turns.max(1))];
+    for range in [1..keep_from, keep_from..current] {
+        for i in range {
+            if total <= cap {
+                return;
+            }
+            let before = size(&messages[i]);
+            if stub(&mut messages[i]) {
+                total = total - before + size(&messages[i]);
+            }
+        }
+    }
+    let mut dropped = 0;
+    while total > cap {
+        let starts = turn_starts(messages);
+        let [a, b, ..] = starts[..] else { break };
+        total -= messages[a..b].iter().map(size).sum::<usize>();
+        messages.drain(a..b);
+        dropped += 1;
+    }
+    if dropped > 0 {
+        let before = messages
+            .get(1)
+            .filter(|m| m["role"] == "system")
+            .and_then(|m| m["content"].as_str()?.strip_prefix(NOTE_START))
+            .and_then(|r| r.split(' ').next()?.parse::<usize>().ok());
+        let note = |n: usize| {
+            json!({"role": "system", "content": format!(
+                "{NOTE_START}{n} turn{}; the story's stored transcript keeps them)",
+                if n == 1 { "" } else { "s" }
+            )})
+        };
+        match before {
+            Some(n) => messages[1] = note(n + dropped),
+            None => messages.insert(1, note(dropped)),
+        }
+    }
+}
+
+/// The age rule at `now` for a conversation last prompted at `used`:
+/// a day unused, [`release_idle`]. `true` when something went.
+pub fn sweep(messages: &mut Vec<Value>, used: &crate::sweep::Stamp, now: Instant) -> bool {
+    used.stale(now) && release_idle(messages)
+}
+
+/// A conversation nobody used for a day ([`crate::sweep`]): every tool
+/// result becomes the stub; the prompts and replies stay.
+pub fn release_idle(messages: &mut Vec<Value>) -> bool {
+    let mut any = false;
+    for m in messages.iter_mut() {
+        any |= stub(m);
+    }
+    messages.shrink_to_fit();
+    any
 }
 
 /// How a turn, a wait or a tool ended.
@@ -250,11 +367,15 @@ struct Session {
     spec: LocalSpec,
     picked: Picked,
     events: mpsc::UnboundedSender<AgentEvent>,
-    /// The whole conversation, the wire's own shape.
+    /// The conversation, the wire's own shape, within [`MESSAGES_CAP`]
+    /// ([`compact`] before every request; [`release_idle`] after a day
+    /// unused).
     messages: Vec<Value>,
     next_tool: u64,
     /// Tools the user allowed "always" this session.
     always: HashSet<String>,
+    /// The last prompt (for the age rule).
+    used: crate::sweep::Stamp,
 }
 
 /// A turn stops after this many tool rounds.
@@ -357,6 +478,7 @@ impl Session {
 
     /// Stream one reply; text and thoughts go out as they arrive.
     async fn ask(&mut self, cmds: &mut mpsc::UnboundedReceiver<AgentCmd>) -> Result<Asked, String> {
+        compact(&mut self.messages, MESSAGES_CAP, KEEP_TURNS);
         let body = json!({
             "model": self.picked.model,
             "messages": self.messages,
@@ -376,7 +498,7 @@ impl Session {
                     None | Some(AgentCmd::Stop) => return Ok(Asked::Stop),
                     Some(AgentCmd::Cancel) => return Ok(Asked::Cancelled),
                     Some(AgentCmd::Prompt(_)) => self.busy(),
-                    Some(AgentCmd::Answer { .. }) => {}
+                    Some(AgentCmd::Answer { .. }) | Some(AgentCmd::Sweep) => {}
                 },
             }
         };
@@ -398,7 +520,7 @@ impl Session {
                     None | Some(AgentCmd::Stop) => return Ok(Asked::Stop),
                     Some(AgentCmd::Cancel) => return Ok(Asked::Cancelled),
                     Some(AgentCmd::Prompt(_)) => { self.busy(); continue; }
-                    Some(AgentCmd::Answer { .. }) => continue,
+                    Some(AgentCmd::Answer { .. }) | Some(AgentCmd::Sweep) => continue,
                 },
             };
             let Some(bytes) = chunk else { break };
@@ -565,6 +687,7 @@ impl Session {
                 None | Some(AgentCmd::Stop) => return Verdict::Stop,
                 Some(AgentCmd::Cancel) => return Verdict::Cancelled,
                 Some(AgentCmd::Prompt(_)) => self.busy(),
+                Some(AgentCmd::Sweep) => {}
                 Some(AgentCmd::Answer {
                     request: r,
                     option_id,
@@ -775,7 +898,7 @@ impl Session {
                         return ("cancelled".into(), Flow::Cancelled);
                     }
                     Some(AgentCmd::Prompt(_)) => self.busy(),
-                    Some(AgentCmd::Answer { .. }) => {}
+                    Some(AgentCmd::Answer { .. }) | Some(AgentCmd::Sweep) => {}
                 },
             }
         }
@@ -1030,6 +1153,99 @@ mod tests {
         assert!(resolve_in(&roots, "../outside").is_err());
         assert!(resolve_in(&roots, "/etc/passwd").is_err());
         assert!(resolve_in(&roots, "nodir/new.rs").is_err());
+    }
+
+    /// A conversation of `turns` turns, each a prompt, a reply calling
+    /// three tools, their results (`out` bytes each) and an answer.
+    fn conversation(turns: usize, out: usize, prompt: usize) -> Vec<Value> {
+        let mut m = vec![json!({"role": "system", "content": "the system prompt"})];
+        for t in 0..turns {
+            m.push(
+                json!({"role": "user", "content": format!("prompt {t} {}", "p".repeat(prompt))}),
+            );
+            let calls: Vec<Value> = (0..3)
+                .map(|k| json!({"function": {"name": "read_file", "arguments": {"path": format!("f{t}-{k}")}}}))
+                .collect();
+            m.push(json!({"role": "assistant", "content": "", "tool_calls": calls}));
+            for k in 0..3 {
+                m.push(json!({"role": "tool", "tool_name": "read_file",
+                    "content": format!("{t}-{k}:{}", "o".repeat(out))}));
+            }
+            m.push(json!({"role": "assistant", "content": format!("answer {t}")}));
+        }
+        m
+    }
+
+    fn total(m: &[Value]) -> usize {
+        m.iter().map(size).sum()
+    }
+
+    /// Every assistant message that calls tools is followed by one
+    /// result per call (the wire pairs them by order).
+    fn paired(m: &[Value]) -> bool {
+        m.iter().enumerate().all(|(i, a)| {
+            let n = a["tool_calls"].as_array().map_or(0, Vec::len);
+            (1..=n).all(|k| m.get(i + k).is_some_and(|t| t["role"] == "tool"))
+        })
+    }
+
+    #[test]
+    fn the_conversation_stays_within_its_bound_and_keeps_the_last_turns_whole() {
+        let mut m = conversation(40, OUTPUT_CAP, 10);
+        assert!(total(&m) > MESSAGES_CAP);
+        compact(&mut m, MESSAGES_CAP, KEEP_TURNS);
+        assert!(total(&m) <= MESSAGES_CAP, "{}", total(&m));
+        assert_eq!(m[0]["content"], "the system prompt");
+        assert!(paired(&m));
+        // Only stubs: no turn was dropped, every prompt is there.
+        assert_eq!(m.iter().filter(|x| x["role"] == "user").count(), 40);
+        // The last two turns are whole; older results are stubs.
+        let starts = turn_starts(&m);
+        let recent = &m[starts[starts.len() - 2]..];
+        assert!(recent.iter().all(|x| x["content"] != STUB));
+        assert_eq!(m[3]["content"], STUB);
+    }
+
+    #[test]
+    fn when_stubs_are_not_enough_the_oldest_turns_go_whole_and_it_says_so() {
+        // Long prompts: stubbing results cannot make room.
+        let mut m = conversation(20, 100, 60 * 1024);
+        compact(&mut m, MESSAGES_CAP, KEEP_TURNS);
+        assert!(total(&m) <= MESSAGES_CAP, "{}", total(&m));
+        assert!(paired(&m));
+        assert_eq!(m[0]["content"], "the system prompt");
+        let note = m[1]["content"].as_str().unwrap();
+        assert!(note.starts_with(NOTE_START), "{note}");
+        let left = m.iter().filter(|x| x["role"] == "user").count();
+        assert!(note.contains(&format!("{} turns", 20 - left)), "{note}");
+        // The newest turn is always there, the latest answer last.
+        assert_eq!(m.last().unwrap()["content"], "answer 19");
+        // Again: the note counts on.
+        m.extend(conversation(3, 100, 60 * 1024).into_iter().skip(1));
+        compact(&mut m, MESSAGES_CAP, KEEP_TURNS);
+        let again = m[1]["content"].as_str().unwrap().to_string();
+        let left2 = m.iter().filter(|x| x["role"] == "user").count();
+        assert!(again.contains(&format!("{} turns", 23 - left2)), "{again}");
+        assert_eq!(m.iter().filter(|x| x["role"] == "system").count(), 2);
+    }
+
+    #[test]
+    fn a_conversation_unused_for_a_day_releases_its_tool_results_and_a_used_one_stays() {
+        let h = Duration::from_secs(3600);
+        let t0 = Instant::now();
+        let mut m = conversation(3, 1000, 10);
+        let used = crate::sweep::Stamp::new(t0);
+        assert!(!sweep(&mut m, &used, t0 + 23 * h));
+        assert!(
+            m.iter().all(|x| x["content"] != STUB),
+            "kept within the day"
+        );
+        assert!(sweep(&mut m, &used, t0 + 25 * h));
+        let tools: Vec<&Value> = m.iter().filter(|x| x["role"] == "tool").collect();
+        assert_eq!(tools.len(), 9, "the pairing stays");
+        assert!(tools.iter().all(|x| x["content"] == STUB));
+        assert!(m.iter().any(|x| x["content"] == "answer 2"), "replies stay");
+        assert!(paired(&m));
     }
 
     #[test]

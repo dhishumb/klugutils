@@ -12,5 +12,6 @@ mod env;
 mod failures;
 mod launch;
 mod native;
+mod output;
 mod secrets;
 mod tui;

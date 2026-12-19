@@ -752,6 +752,7 @@ impl View<Msg> for RunArea {
 
     fn on_tick(&mut self) {
         self.running.on_tick();
+        self.configs.sweep(std::time::Instant::now());
     }
 
     fn poll(&mut self) -> bool {
@@ -772,6 +773,10 @@ impl View<Msg> for RunArea {
         let mut draw = self.profiles.on_msg(msg) | self.running.on_msg(msg);
         if matches!(msg, Msg::Reload) {
             self.configs.clear();
+            // The env chosen for a project that is gone goes with it.
+            let ws = self.ws.borrow();
+            self.envs
+                .retain(|slug, _| ws.projects.iter().any(|p| p.slug == *slug));
             draw = true;
         }
         draw
@@ -813,4 +818,35 @@ fn fit(parts: Vec<(String, Style)>, width: usize) -> Line<'static> {
         spans.push(Span::styled(t, style));
     }
     Line::from(spans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{db::Db, tui::EventBus};
+
+    /// The env chosen for a project that is gone goes on a reload; one
+    /// for a project still there stays.
+    #[test]
+    fn a_removed_project_s_env_choice_goes_on_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut p = Project {
+            id: None,
+            slug: "kept".into(),
+            name: "kept".into(),
+            root: dir.path().to_path_buf(),
+            apps: Vec::new(),
+            added_at: String::new(),
+        };
+        db.insert_project(&mut p).unwrap();
+        let ws = Workspace::with_db(db).unwrap().shared();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = RunArea::new(ws.clone(), bus.sender());
+        v.envs.insert("kept".into(), "dit".into());
+        v.envs.insert("gone".into(), "prod".into());
+        v.on_msg(&Msg::Reload);
+        assert_eq!(v.envs.len(), 1);
+        assert_eq!(v.envs.get("kept").map(String::as_str), Some("dit"));
+    }
 }

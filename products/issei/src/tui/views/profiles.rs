@@ -139,6 +139,10 @@ impl ProfilesView {
                 .filter(|p| !p.default)
                 .collect();
             self.sel = self.sel.min(self.profiles.len().saturating_sub(1));
+            // The env chosen for a profile that is gone goes with it.
+            let names: std::collections::HashSet<&str> =
+                self.profiles.iter().map(|p| p.name.as_str()).collect();
+            self.envs.retain(|name, _| names.contains(name.as_str()));
         }
     }
 
@@ -1029,5 +1033,42 @@ impl View<Msg> for ProfilesView {
             Msg::Run(_) => true,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        db::Db,
+        model::{EnvName, Mode},
+        tui::EventBus,
+    };
+
+    /// The env chosen for a profile that is gone goes on a reload; one
+    /// for a profile still there stays.
+    #[test]
+    fn a_removed_profile_s_env_choice_goes_on_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let mut p = Profile {
+            id: None,
+            name: "kept".into(),
+            env: EnvName::Local,
+            db_env: None,
+            mode: Mode::Run,
+            apps: vec![("a".into(), "web".into())],
+            created_at: String::new(),
+            default: false,
+        };
+        db.save_profile(&mut p).unwrap();
+        let ws = Workspace::with_db(db).unwrap().shared();
+        let bus: EventBus<Msg> = EventBus::new();
+        let mut v = ProfilesView::new(ws, bus.sender());
+        v.envs.insert("kept".into(), "dit".into());
+        v.envs.insert("gone".into(), "prod".into());
+        v.reload();
+        assert_eq!(v.envs.len(), 1);
+        assert_eq!(v.envs.get("kept").map(String::as_str), Some("dit"));
     }
 }

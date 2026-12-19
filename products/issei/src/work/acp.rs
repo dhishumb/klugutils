@@ -110,8 +110,15 @@ pub enum AgentEvent {
 pub enum AgentCmd {
     Prompt(String),
     Cancel,
-    Answer { request: Value, option_id: String },
+    Answer {
+        request: Value,
+        option_id: String,
+    },
     Stop,
+    /// The age rule's sweep ([`crate::sweep`]): release what the agent
+    /// task keeps for convenience if it went unused for a day (the local
+    /// model's conversation; an ACP agent keeps its own, nothing here).
+    Sweep,
 }
 
 /// The UI's side of a running agent.
@@ -142,6 +149,10 @@ impl AgentHandle {
 
     pub fn stop(&self) {
         let _ = self.tx.send(AgentCmd::Stop);
+    }
+
+    pub fn sweep(&self) {
+        let _ = self.tx.send(AgentCmd::Sweep);
     }
 }
 
@@ -592,6 +603,8 @@ pub(crate) async fn run(
                         json!({"outcome": {"outcome": "selected", "optionId": option_id}}),
                     );
                 }
+                // The agent holds its own conversation; issei keeps none.
+                Some(AgentCmd::Sweep) => {}
             },
             line = in_rx.recv() => match line {
                 Some(l) => client.on_line(&l),

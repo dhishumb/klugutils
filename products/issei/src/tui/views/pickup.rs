@@ -175,7 +175,9 @@ pub(crate) fn begin(ws: &Shared, story_id: i64) -> Result<(), String> {
     {
         return Ok(());
     }
-    let history = w.db.list_turns(story_id).unwrap_or_default();
+    let history =
+        w.db.recent_turns(story_id, crate::work::session::CHAT_CAP)
+            .unwrap_or_default();
     let mut state = AgentState::intake(story_id, history);
     let head = if story.summary.is_empty() {
         story.key.clone()
@@ -795,7 +797,9 @@ fn launch(ws: &Shared, story: &Story) -> Result<(), String> {
         .map_err(|e| format!("{e:#}"))?;
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let first = prompt::handover(&story.key, &rel, &cwd, &text);
-    let history = w.db.list_turns(story_id).unwrap_or_default();
+    let history =
+        w.db.recent_turns(story_id, crate::work::session::CHAT_CAP)
+            .unwrap_or_default();
     let mut state = AgentState::new(story_id, history);
     let how = if fresh {
         "written now"
