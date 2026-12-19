@@ -192,8 +192,53 @@ pub static CONFIRM_CLIPBOARD: BuiltinMode = BuiltinMode {
     }],
 };
 
-pub static BUILTIN_MODES: [&BuiltinMode; 4] =
-    [&COPY_MODE, &SEARCH_MODE, &CONFIRM_CLEAR, &CONFIRM_CLIPBOARD];
+/// The peek's keys (`peek::key`, which a test there walks for every key).
+/// The send field takes text, Enter and Esc; ↑↓ and the pages scroll
+/// there too.
+pub static PEEK: BuiltinMode = BuiltinMode {
+    name: "peek",
+    opened_by: Some(Action::Peek(None)),
+    topics: &[
+        KeyTopic {
+            name: "look",
+            keys: &[
+                key(
+                    "tab, shift+tab",
+                    "next pane",
+                    "the next pane, or the one before",
+                ),
+                key("up, down, k, j", "scroll", "scroll a line"),
+                key("pageup, pagedown", "page", "scroll a page"),
+                assumed("left, right, h, l", "pan", "pan a pane wider than the peek"),
+                assumed("home, end, G", "ends", "the oldest line, the live bottom"),
+            ],
+        },
+        KeyTopic {
+            name: "act",
+            keys: &[
+                key(
+                    "i, enter",
+                    "send a line",
+                    "type one line to the pane; Enter sends it with a Return",
+                ),
+                key("g", "go there", "go to the pane: its tab, its focus"),
+                key(
+                    "esc, q",
+                    "close",
+                    "close the peek (Esc first closes the field)",
+                ),
+            ],
+        },
+    ],
+};
+
+pub static BUILTIN_MODES: [&BuiltinMode; 5] = [
+    &COPY_MODE,
+    &SEARCH_MODE,
+    &CONFIRM_CLEAR,
+    &CONFIRM_CLIPBOARD,
+    &PEEK,
+];
 
 /// Chords the app takes before the keymap sees them (`is_copy_chord`,
 /// `is_paste_chord`, `is_quit_chord` in app.rs: ⌘ or Ctrl+Shift with the

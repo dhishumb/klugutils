@@ -13,5 +13,6 @@ mod window;
 mod daemon;
 mod notices;
 mod panes;
+mod peek;
 mod run;
 mod size;

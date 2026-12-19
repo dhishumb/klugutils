@@ -31,8 +31,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// finished-task notices: `WindowFocus`, `Marks`, `Notice`. 29 =
 /// `InspectPane` / `PaneState` and the replicas' `InspectReplica` /
 /// `ReplicaState` (`ply inspect`). 30 = `NoticeKind::Quiet`. 31 =
-/// `SessionInfo::focused_at`. 32 = `SendReport`.
-pub const PROTOCOL_VERSION: u32 = 32;
+/// `SessionInfo::focused_at`. 32 = `SendReport`. 33 = `Peek`.
+pub const PROTOCOL_VERSION: u32 = 33;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -647,6 +647,15 @@ pub enum ClientMsg {
     SendReport {
         pane: PaneId,
         bytes: Vec<u8>,
+    },
+    /// The pane this window's peek shows (`None`: the peek closed): an
+    /// overlay over the focused pane showing another pane of the session.
+    /// While the window has the keyboard focus, plyd counts that pane as
+    /// seen, as it does the panes of the tab on screen: its mark is
+    /// cleared and a notice from it is held back. The pane is not
+    /// focused, resized or shown in any layout. No reply.
+    Peek {
+        pane: Option<PaneId>,
     },
 }
 

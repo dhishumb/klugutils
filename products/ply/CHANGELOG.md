@@ -6,6 +6,10 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **Peek: look at another pane, and answer it, without leaving yours.** A Claude session in another tab finished or asked something, and seeing what it said meant going to its tab and coming back, losing your place twice. `⌘g p` (`peek` in the palette) now puts that pane over yours, live, about 70 % of the window: a list of the session's other panes first (marked ones first, newest mark first, then the most recently busy; type to narrow), or `⌘g P` (`peek newest`) for the pane with the newest mark at once, or `peek <tab name>`. The title strip says the tab, the program and the directory. The pane keeps its size: one bigger than the peek shows its bottom left, where the prompt is, and says `cropped`; the arrows and `hjkl` scroll and pan, PgUp and PgDn page through its history. Keys go to the peek, not the pane; `i` or Enter opens a one-line field, and Enter there types the line and a Return into that pane alone (`SendInputTo`, never the synchronized tab's other panes); a paste of several lines is refused, saying so. Tab moves to the next pane, `g` goes to the pane for real, Esc closes. While Ply has the keyboard, a peeked pane counts as looked at: its mark and its toast go (`ClientMsg::Peek`, protocol 33). Nothing of a peek is saved or kept after it closes, and it draws the pane through the same row path the pane's own tab does.
+
 ## [3.29.4] — 2026-12-19
 
 ### Fixed

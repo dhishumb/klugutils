@@ -910,6 +910,31 @@ in front of you never gets one.
   pane of the newest notice this window showed, its toast up or not;
   pressed again within a few seconds, to the one before, back through
   the last ten.
+- **Peeking.** **⌘g p** (`peek`) puts another pane of this session
+  over yours, live, about 70 % of the window, without leaving the pane
+  you are in: read what a Claude session in another tab said, answer
+  it, carry on. It opens on a list of the session's other panes, each
+  row `tab · program · title` with its mark, the marked ones first
+  (newest mark first), then the most recently busy; type to narrow,
+  Enter peeks. **⌘g P** (`peek newest`) skips the list for the pane
+  with the newest mark; `peek <tab name>` (or its number) in the
+  palette for that tab's pane.
+  - The title strip names the tab, the program and the directory.
+    The pane keeps its own size: one bigger than the peek is shown
+    from its bottom left, where the prompt is, and the title says
+    `cropped`. ↑ ↓ (or `k` `j`) and PgUp / PgDn scroll its history,
+    ← → (or `h` `l`) pan, End goes back to the bottom.
+  - Keys go to the peek, never to the pane. **`i`** or **Enter** opens
+    a one-line field, `send to <tab>:`; Enter there types the line
+    and a Return into that pane alone, even in a synchronized tab,
+    and the peek stays so you can watch the answer. A paste of more
+    than one line is refused, saying so. Esc closes the field, then
+    the peek (`q` too).
+  - **Tab** / **⇧Tab** go to the next pane in the list, **`g`** goes
+    to the pane for real (its tab, its focus) and closes the peek.
+  - Looking is seeing: while the peek shows a pane and Ply has the
+    keyboard, the pane's mark (and its toast) goes, as if you had
+    gone to its tab. Nothing of a peek is kept once it closes.
 
 Where they come from:
 
@@ -989,6 +1014,8 @@ fix last              ask the AI pane for a corrected version of the last failed
 history               every pane's commands, newest first (Enter types one, ⇧Enter runs it)
 dirs                  directories by frecency (Enter cds the pane there)
 clear history         forget the command history (sessions are untouched)
+peek [<tab name>]     look at another pane of this session and send it one line, without leaving yours (bare: pick the pane)
+peek newest           peek at the pane with the newest mark (finished, failed, asking)
 files | open          file picker
 rg | grep             ripgrep picker
 ai | ai down          open the AI sidecar right / below

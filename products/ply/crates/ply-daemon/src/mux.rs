@@ -1300,11 +1300,12 @@ impl Session {
         &mut self.windows[i]
     }
 
-    /// Whether a window with the keyboard focus has `pane` on screen.
+    /// Whether a window with the keyboard focus has `pane` on screen:
+    /// on its tab, or in its peek.
     pub fn seen(&self, pane: PaneId, notices: &crate::notices::Notices) -> bool {
         self.client_sizes
             .keys()
-            .any(|c| notices.is_focused(*c) && self.win_for(*c).shown_panes().contains(&pane))
+            .any(|c| self.looked_at(*c, notices).contains(&pane))
     }
 
     /// Clear the marks of every pane a focused window on this session
@@ -1313,12 +1314,28 @@ impl Session {
         let shown: Vec<PaneId> = self
             .client_sizes
             .keys()
-            .filter(|c| notices.is_focused(**c))
-            .flat_map(|c| self.win_for(*c).shown_panes())
+            .flat_map(|c| self.looked_at(*c, notices))
             .collect();
         if !shown.is_empty() {
             notices.clear(&shown);
         }
+    }
+
+    /// What window `conn` shows the user right now: nothing while it is
+    /// in the background, else its tab's panes on screen and the pane its
+    /// peek shows, if that is one of this session's (a peek names a pane
+    /// of its own session; a stale one from before a switch is ignored).
+    fn looked_at(&self, conn: u64, notices: &crate::notices::Notices) -> Vec<PaneId> {
+        if !notices.is_focused(conn) {
+            return Vec::new();
+        }
+        let mut v = self.win_for(conn).shown_panes();
+        if let Some(p) = notices.peeked(conn)
+            && self.window_of(p).is_some()
+        {
+            v.push(p);
+        }
+        v
     }
 
     /// A desktop notice for `pane` of this session, with where it is.
@@ -6179,6 +6196,80 @@ mod tests {
             }
         }
         v
+    }
+
+    /// A focused window's peek is looking (`ClientMsg::Peek`): the pane it
+    /// shows, on a tab the window is not on, is seen as the tab's panes
+    /// are. Its mark goes, and its next notice is held back; not while
+    /// the window is in the background, not once the peek closed, and a
+    /// peek naming another session's pane clears nothing here.
+    #[tokio::test]
+    async fn a_focused_windows_peek_counts_as_looking() {
+        use crate::notices::{Happened, Notices};
+        use ply_protocol::Mark;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
+        let mut mux = Mux::new(storage, test_image())
+            .with_notices(Notices::pinned(ply_config::Notify::default()));
+        let here = mux.create_with("here", 24, 80, sleeper()).unwrap();
+        let other = mux.create_with("other", 24, 80, sleeper()).unwrap();
+        let other_pane = other.lock().await.focused();
+        // A second tab of "here", which the window is not on.
+        let away = mux.alloc_pane_id();
+        {
+            let mut s = here.lock().await;
+            let tx = s.events_tx.clone();
+            let pane = Pane::spawn_with(away, 24, 80, tx, sleeper()).unwrap();
+            s.panes.insert(away, Arc::new(pane));
+            s.windows.push(Window::new("2".into(), away));
+        }
+        let notices = mux.notices();
+        notices.window_attached(1);
+        here.lock().await.set_client_size(1, 80, 24);
+        let quiet = || Happened::Quiet {
+            process: Some("claude".into()),
+            ms: 12_000,
+        };
+        let marked = || notices.mark_of(away) == Some(Mark::Done);
+
+        on_notice(&here, &notices, away, quiet()).await;
+        assert!(marked(), "a tab nobody is looking at");
+
+        // Peeked by a window in the background: not looked at.
+        notices.set_peek(1, Some(away));
+        here.lock().await.clear_seen(&notices);
+        assert!(marked(), "a background window's peek cleared the mark");
+
+        // The window comes forward with the peek up: cleared, and the
+        // pane's next notice is held back as for a pane on its tab.
+        notices.set_focus(1, true);
+        here.lock().await.clear_seen(&notices);
+        assert_eq!(notices.mark_of(away), None, "cleared by the peek");
+        assert!(here.lock().await.seen(away, &notices));
+        on_notice(&here, &notices, away, quiet()).await;
+        assert_eq!(notices.mark_of(away), None, "marked while peeked");
+
+        // The peek closed: the pane is out of sight again.
+        notices.set_peek(1, None);
+        assert!(!here.lock().await.seen(away, &notices));
+        on_notice(&here, &notices, away, quiet()).await;
+        assert!(marked(), "a closed peek still looking");
+
+        // A peek naming a pane of another session is not this session's
+        // to clear.
+        on_notice(&other, &notices, other_pane, quiet()).await;
+        notices.set_peek(1, Some(other_pane));
+        here.lock().await.clear_seen(&notices);
+        other.lock().await.clear_seen(&notices);
+        assert_eq!(notices.mark_of(other_pane), Some(Mark::Done));
+
+        for sess in [here, other] {
+            let mut s = sess.lock().await;
+            s.deleted = true;
+            for pane in s.panes.values() {
+                pane.kill();
+            }
+        }
     }
 
     /// "No matter what tab or session I am on": a pane in a session no

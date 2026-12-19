@@ -272,6 +272,10 @@ struct Win {
     focused: bool,
     /// Unix ms it last gained the keyboard focus; 0 for never.
     focused_at: u64,
+    /// The pane its peek shows (`ClientMsg::Peek`): looked at as the
+    /// panes of its tab are, while the window has the focus. Gone with
+    /// the window, never saved.
+    peek: Option<PaneId>,
 }
 
 fn unix_ms() -> u64 {
@@ -378,6 +382,23 @@ impl Notices {
 
     pub fn is_focused(&self, conn: u64) -> bool {
         lock(&self.windows).get(&conn).is_some_and(|w| w.focused)
+    }
+
+    /// Window `conn`'s peek now shows `pane` (`None`: it closed).
+    pub fn set_peek(&self, conn: u64, pane: Option<PaneId>) {
+        if let Some(w) = lock(&self.windows).get_mut(&conn) {
+            w.peek = pane;
+        }
+    }
+
+    /// The pane window `conn` is looking at besides its tab, if it has
+    /// the keyboard focus: its peek's. `None` while it is in the
+    /// background, as its tab's panes are then not looked at either.
+    pub fn peeked(&self, conn: u64) -> Option<PaneId> {
+        lock(&self.windows)
+            .get(&conn)
+            .filter(|w| w.focused)
+            .and_then(|w| w.peek)
     }
 
     /// When window `conn` last gained the keyboard focus (unix ms); 0

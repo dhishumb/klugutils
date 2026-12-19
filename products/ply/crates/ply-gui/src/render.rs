@@ -769,6 +769,11 @@ pub struct Renderer {
     image_textures: HashMap<(PaneId, u32), (GpuImage, Instant)>,
 
     pane_state: HashMap<PaneId, PaneRenderState>,
+    /// The peek's rows (`update_pane` with a crop), and its card's text
+    /// with what it was shaped from. Only while a peek is on screen: the
+    /// first frame without one drops both.
+    peek_state: Option<PaneRenderState>,
+    peek_card: Option<(Buffer, String)>,
     palette_buffer: Buffer,
     finder_buffer: Buffer,
     preview_buffer: Buffer,
@@ -1054,6 +1059,22 @@ pub struct WindowRender<'a> {
     /// The notices this window shows as toasts, newest first
     /// (`crate::toast`): stacked top right over the panes.
     pub toasts: &'a [ToastView<'a>],
+}
+
+/// The peek (`crate::peek`): a panel over the panes with another pane's
+/// replica in it, or the picker of panes.
+pub struct PeekOverlay<'a> {
+    pub layout: crate::peek::Layout,
+    pub card: crate::peek::Card,
+    /// The pane on show: its replica, borrowed, and the crop of it the
+    /// screen shows. `None` while picking.
+    pub view: Option<PeekView<'a>>,
+}
+
+pub struct PeekView<'a> {
+    pub pane: PaneId,
+    pub term: &'a ply_term::Term,
+    pub crop: crate::peek::Crop,
 }
 
 /// One toast: a notice's three lines (`notify::text`) and the pane it
@@ -1546,6 +1567,8 @@ impl Renderer {
             image_pipeline,
             image_textures: HashMap::new(),
             pane_state: HashMap::new(),
+            peek_state: None,
+            peek_card: None,
             palette_buffer,
             finder_buffer,
             preview_buffer,
@@ -1914,6 +1937,10 @@ impl Renderer {
         self.badge_last.clear();
         self.toast_last.clear();
         self.sidebar_last.clear();
+        // The peek's rows and card bake in colours, face and metrics;
+        // the next frame makes them again.
+        self.peek_state = None;
+        self.peek_card = None;
     }
 
     /// Hit-test against the toasts drawn last frame: a toast (go to its
@@ -2036,6 +2063,7 @@ impl Renderer {
         finder: Option<FinderOverlay>,
         which_key: Option<WhichKeyOverlay>,
         help: Option<HelpOverlay>,
+        peek: Option<PeekOverlay>,
         decoded_images: &HashMap<(PaneId, u32), DecodedImage>,
         window_focused: bool,
         blink_on: bool,
@@ -2044,6 +2072,11 @@ impl Renderer {
         self.rects.clear();
         self.overlay_rects.clear();
         self.cursor_glyph = None;
+        // Nothing of a closed peek is kept.
+        if peek.is_none() {
+            self.peek_state = None;
+            self.peek_card = None;
+        }
         // The finder and the help modal lay a full-screen scrim + card over
         // everything. Every text area — terminal rows included — goes into
         // one `text_renderer.render()` that runs *after* the quad pass, so
@@ -2134,18 +2167,15 @@ impl Renderer {
                 } else {
                     edge_bleed(self.px_rect(pr.cell_rect), tiled_px, win_w)
                 };
-                self.update_pane(
-                    pr,
-                    &win,
-                    window_focused,
-                    blink_on,
-                    bleed,
-                    coverage.get(&pr.id),
-                );
+                self.update_pane(pr, &win, window_focused, bleed, coverage.get(&pr.id), None);
             }
             if !floating {
                 self.push_dividers(panes, &slots, window_focused);
             }
+        }
+        // The peek goes over all of them, its quads after theirs.
+        if let Some(p) = peek.as_ref() {
+            self.push_peek(p, &win, window_focused);
         }
         for pr in panes {
             self.push_cursor_overlay(pr, window_focused, blink_on);
@@ -2180,7 +2210,11 @@ impl Renderer {
         // costs nothing. Their rects are holes the grid's text is cut
         // around below: glyphs render after every quad, so a card alone
         // can't hide the rows under it.
-        let (popup, badge) = if modal_covers_screen || dial_back() {
+        // The peek is what the user is reading: the popup, the badge,
+        // the toasts and the sidebar stay away while it is up.
+        let peek_rect = peek.as_ref().map(|p| self.px_rect(p.layout.panel));
+        let quiet = modal_covers_screen || peek.is_some();
+        let (popup, badge) = if quiet || dial_back() {
             (None, None)
         } else {
             (
@@ -2200,7 +2234,7 @@ impl Renderer {
         let sidebar = win
             .sidebar
             .as_ref()
-            .filter(|_| !modal_covers_screen && !dial_back())
+            .filter(|_| !quiet && !dial_back())
             .map(|sb| {
                 let (cols, lines) = sidebar_want(sb);
                 (sb, chrome.sidebar(cols, lines))
@@ -2237,7 +2271,7 @@ impl Renderer {
         // the which-key sheet or the palette. Composed only while there
         // are some: none costs one empty-slice check. Another hole the
         // grid's text is cut around.
-        let toast_stack = if modal_covers_screen {
+        let toast_stack = if quiet {
             None
         } else {
             let (cols, rows) = self.grid_size();
@@ -2270,10 +2304,13 @@ impl Renderer {
         });
         let mut hole_buf = [[0.0f32; 4]; 4];
         let mut n_holes = 0;
-        for r in [sidebar_rect, popup_rect, badge_rect, toast_rect]
-            .into_iter()
-            .flatten()
-        {
+        // With the peek up the others are put away (`quiet`): it is the
+        // one hole.
+        let cut = match peek_rect {
+            Some(r) => [Some(r), None, None, None],
+            None => [sidebar_rect, popup_rect, badge_rect, toast_rect],
+        };
+        for r in cut.into_iter().flatten() {
             hole_buf[n_holes] = r;
             n_holes += 1;
         }
@@ -2383,6 +2420,47 @@ impl Renderer {
                         custom_glyphs: &[],
                     });
                 }
+            }
+        }
+        // ---- The peek's rows, inside its screen, and its card's text.
+        if let (Some(p), Some([px, py, pw, ph])) = (peek.as_ref(), peek_rect) {
+            let [sx, sy, sw, sh] = self.px_rect(p.layout.screen);
+            if let (Some(_), Some(state)) = (&p.view, self.peek_state.as_ref()) {
+                for (row_idx, row) in state.rows.iter().enumerate() {
+                    if !row.has_content {
+                        continue;
+                    }
+                    text_areas.push(TextArea {
+                        buffer: &row.buffer,
+                        left: sx,
+                        top: sy + row_idx as f32 * self.line_height,
+                        scale: 1.0,
+                        bounds: TextBounds {
+                            left: sx as i32,
+                            top: sy as i32,
+                            right: (sx + sw) as i32,
+                            bottom: (sy + sh) as i32,
+                        },
+                        default_color,
+                        custom_glyphs: &[],
+                    });
+                }
+            }
+            if let Some((buf, _)) = self.peek_card.as_ref() {
+                text_areas.push(TextArea {
+                    buffer: buf,
+                    left: px + self.cell_width,
+                    top: py,
+                    scale: 1.0,
+                    bounds: TextBounds {
+                        left: px as i32,
+                        top: py as i32,
+                        right: (px + pw - self.cell_width) as i32,
+                        bottom: (py + ph) as i32,
+                    },
+                    default_color,
+                    custom_glyphs: &[],
+                });
             }
         }
 
@@ -3976,8 +4054,12 @@ impl Renderer {
                 if sidebar_rect.is_some_and(|r| overlaps(r, x, y, w_px, h_px)) {
                     continue;
                 }
-                // Nor over the toasts, the user's to read.
-                if toast_rect.is_some_and(|r| overlaps(r, x, y, w_px, h_px)) {
+                // Nor over the toasts, the user's to read, or the peek.
+                if [toast_rect, peek_rect]
+                    .into_iter()
+                    .flatten()
+                    .any(|r| overlaps(r, x, y, w_px, h_px))
+                {
                     continue;
                 }
                 image_draws.push(ImageDraw {
@@ -4166,6 +4248,110 @@ impl Renderer {
         Ok(())
     }
 
+    /// The peek's panel: an opaque card with an accent frame and a title
+    /// strip; the screen, with the replica's crop drawn by `update_pane`
+    /// (the panes' own row path, so its text looks as it does in its
+    /// tab) and a hollow cursor where the pane's is; the picker's
+    /// highlight; the card's text, shaped for pass 2, and its caret.
+    fn push_peek(&mut self, p: &PeekOverlay, win: &WindowRender, window_focused: bool) {
+        let [x, y, w, h] = self.px_rect(p.layout.panel);
+        let hair = self.scale_factor.max(1.0).round();
+        let (cw, lh) = (self.cell_width, self.line_height);
+        let fill = |x, y, w, h, color| Rect {
+            x,
+            y,
+            w,
+            h,
+            color,
+            alpha: 1.0,
+        };
+        let accent = self.theme.border_active;
+        let screen = p.view.as_ref().map(|_| self.px_rect(p.layout.screen));
+        self.rects.extend(peek_frame(
+            [x, y, w, h],
+            screen,
+            p.card.select_line,
+            &self.theme,
+            hair,
+            lh,
+        ));
+        if let (Some(v), Some([sx, sy, _, _])) = (p.view.as_ref(), screen) {
+            let pr = PaneRender {
+                id: v.pane,
+                cell_rect: p.layout.screen,
+                slot_rect: p.layout.screen,
+                term: v.term,
+                selection: None,
+                is_focused: false,
+                name: None,
+                highlights: &[],
+                floating: false,
+                copy_cursor: None,
+            };
+            self.update_pane(&pr, win, window_focused, [0.0; 2], None, Some(&v.crop));
+            // The pane's cursor, if the crop shows it: hollow, since
+            // keys don't go there.
+            let (rows, _) = v.term.size();
+            let (cur_row, cur_col) = v.term.cursor();
+            let abs = (v.term.abs_rows().1 + 1).saturating_sub(rows as u64) + cur_row as u64;
+            let c = v.crop;
+            if v.term.cursor_visible()
+                && (c.top..c.top + c.rows as u64).contains(&abs)
+                && (c.left..c.left + c.cols).contains(&cur_col)
+            {
+                let cx = sx + (cur_col - c.left) as f32 * cw;
+                let cy = sy + (abs - c.top) as f32 * lh;
+                let color = self.theme.cursor;
+                for (ex, ey, ew, eh) in [
+                    (cx, cy, cw, hair),
+                    (cx, cy + lh - hair, cw, hair),
+                    (cx, cy, hair, lh),
+                    (cx + cw - hair, cy, hair, lh),
+                ] {
+                    self.rects.push(fill(ex, ey, ew, eh, color));
+                }
+            }
+        }
+        // The card's text: reshaped only when it or the panel changes.
+        let card = &p.card;
+        let mut key = format!("{w}\u{0}{h}\u{0}{}\u{0}", card.text);
+        key.extend(card.spans.iter().map(|(_, k)| char::from(b'0' + k)));
+        if self.peek_card.as_ref().is_none_or(|(_, k)| *k != key) {
+            let mut buf = match self.peek_card.take() {
+                Some((b, _)) => b,
+                None => Buffer::new(
+                    &mut self.font_system,
+                    Metrics::new(self.font_size, self.line_height),
+                ),
+            };
+            let base = Attrs::new().family(fam(&self.family));
+            let attrs = peek_attrs(&self.theme, base);
+            buf.set_size(
+                &mut self.font_system,
+                Some((w - cw * 2.0 + 1.0).max(0.0)),
+                Some(h),
+            );
+            buf.set_wrap(&mut self.font_system, glyphon::cosmic_text::Wrap::None);
+            let spans = card
+                .spans
+                .iter()
+                .map(|(r, k)| (&card.text[r.clone()], attrs[(*k as usize).min(7)]));
+            set_rich_pinned(&mut buf, &mut self.font_system, spans, base);
+            buf.shape_until_scroll(&mut self.font_system, false);
+            self.peek_card = Some((buf, key));
+        }
+        if let (Some((line, byte)), Some((buf, _))) = (card.caret, self.peek_card.as_ref()) {
+            let cx = caret_x(buf, line, byte).unwrap_or(0.0);
+            self.rects.push(fill(
+                x + cw + cx,
+                y + line as f32 * lh,
+                hair * 2.0,
+                lh,
+                accent,
+            ));
+        }
+    }
+
     /// Cursor and copy-mode cursor for one pane, drawn above the text.
     /// Block cursors are reverse video: a block in the cell's fg with the
     /// glyph re-rendered in the cell's bg on top.
@@ -4340,16 +4526,20 @@ impl Renderer {
         pr: &PaneRender,
         win: &WindowRender,
         window_focused: bool,
-        _blink_on: bool,
         bleed: [f32; 2],
         coverage: Option<&std::collections::HashSet<(u16, u16)>>,
+        view: Option<&crate::peek::Crop>,
     ) {
         let pane_w_px = pr.cell_rect.w as f32 * self.cell_width;
         let pane_h_px = pr.cell_rect.h as f32 * self.line_height;
         let pane_left = pr.cell_rect.x as f32 * self.cell_width + self.padding;
         let pane_top = pr.cell_rect.y as f32 * self.line_height + self.grid_top();
 
-        let (rows, cols) = pr.term.size();
+        // A peek shows its crop of the replica; a pane, its own screen.
+        let (rows, cols) = match view {
+            Some(v) => (v.rows, v.cols),
+            None => pr.term.size(),
+        };
         let current_revision = pr.term.revision();
 
         // --- Get-or-create per-pane state. One Buffer per row, with a
@@ -4358,15 +4548,18 @@ impl Renderer {
         // content change triggered a `set_rich_text` over ~5000 cells which
         // took 600ms+ in release.
         let oversize_w = pane_w_px * 4.0;
-        let state = self
-            .pane_state
-            .entry(pr.id)
-            .or_insert_with(|| PaneRenderState {
-                rows: Vec::new(),
-                drawn: Instant::now(),
-                overall_revision: 0,
-                last_pane_w_px: 0.0,
-            });
+        // The peek's rows are its own slot, not the pane's: they hold
+        // another crop of it, and they go when the peek does.
+        let mut state = match view {
+            Some(_) => self.peek_state.take(),
+            None => self.pane_state.remove(&pr.id),
+        }
+        .unwrap_or_else(|| PaneRenderState {
+            rows: Vec::new(),
+            drawn: Instant::now(),
+            overall_revision: 0,
+            last_pane_w_px: 0.0,
+        });
         state.drawn = Instant::now();
 
         // Resize the row Vec to match the grid's row count. When growing,
@@ -4455,14 +4648,41 @@ impl Renderer {
         // into the row key: fall back to walking every row while they're
         // active (they're transient).
         let force_walk = pr.selection.is_some() || coverage.is_some() || !pr.highlights.is_empty();
+        let look = RowLook {
+            theme: &self.theme,
+            cell_width: self.cell_width,
+            line_height: self.line_height,
+            scale_factor: self.scale_factor,
+        };
+        let marks = RowMarks {
+            selection: pr.selection,
+            highlights: pr.highlights,
+            coverage,
+            bleed,
+        };
+        // The peek reads the replica's absolute rows from its crop's
+        // corner, leaving the pane's own view where it is.
+        let cell_at = |row: u16, col: u16| match view {
+            Some(v) => pr.term.abs_cell(v.top + row as u64, v.left + col),
+            None => pr.term.cell(row, col),
+        };
         for row in 0..rows {
             let row_top = pane_top + row as f32 * self.line_height;
+            let revision = match view {
+                // Which row of which pane, from which column: the slot
+                // shows another row as the peek scrolls or moves on.
+                Some(v) => pr.term.abs_row_revision(v.top + row as u64).map(|rev| {
+                    let k = fnv_mix(rev, v.top + row as u64);
+                    fnv_mix(fnv_mix(k, v.left as u64), pr.id.0)
+                }),
+                None => pr.term.row_revision(row),
+            };
             // ---- Fast path: nothing about this row changed since we last
             // walked it. Replay the cached rects and move on.
             let row_key = if force_walk {
                 u64::MAX
             } else {
-                match pr.term.row_revision(row) {
+                match revision {
                     None => u64::MAX,
                     Some(rev) => {
                         let mut k = fnv_mix(0xcbf29ce484222325, rev);
@@ -4500,7 +4720,7 @@ impl Renderer {
             // cursor row, selection move) invalidates the cache.
             let mut row_hash: u64 = 0xcbf29ce484222325;
             for col in 0..cols {
-                let cell = pr.term.cell(row, col);
+                let cell = cell_at(row, col);
                 row_hash = fnv_mix(row_hash, cell_key(cell));
                 if pr.selection.map(|s| s.contains(col, row)).unwrap_or(false) {
                     row_hash = fnv_mix(row_hash, 0x1111_2222_3333_4444);
@@ -4515,238 +4735,27 @@ impl Renderer {
             }
 
             let needs_reshape = state.rows[row as usize].content_hash != row_hash;
-
-            let mut text = String::new();
-            let mut spans: Vec<SpanEntry> = Vec::new();
-            let mut cells: Vec<CellRange> = Vec::new();
-            let mut run_start: usize = 0;
-            let mut run_color: Option<[u8; 3]> = None;
-            let mut run_bold = false;
-            let mut run_italic = false;
-            // Tracks whether the current run is all whitespace. We split on
-            // whitespace/visible transitions so no span ends with trailing
-            // whitespace — glyphon 0.6 / cosmic-text 0.12's Basic shaper
-            // mis-applies per-span colours when adjacent spans share a
-            // whitespace boundary inside a colored run. Splitting here lets
-            // us stay on cheap Basic shaping (vs HarfBuzz-level Advanced).
-            let mut run_is_ws = false;
-            let mut row_has_content = false;
-
-            for col in 0..cols {
-                let cell = pr.term.cell(row, col);
-                // The right half of a wide character is rendered by the left
-                // half — skip it entirely so we don't emit a phantom space
-                // that pushes everything after the wide glyph one cell over.
-                if cell.is_some_and(|c| c.is_wide_continuation()) {
-                    continue;
-                }
-                let is_wide = cell.is_some_and(|c| c.is_wide());
-                let span_cells: f32 = if is_wide { 2.0 } else { 1.0 };
-                // Borrow the glyph as `&str` instead of allocating a fresh
-                // String per cell — a maximised 76×302 reshape allocated
-                // ~23k Strings per frame here, all to feed a `push_str`.
-                let (fg, bg, bold, italic, contents): (_, _, _, _, &str) = match cell {
-                    Some(c) => {
-                        let (fg, bg) = palette::resolve_fg_bg(c, &self.theme);
-                        let raw = c.contents();
-                        // SGR 8 (hidden): paint the cell's bg, no glyph.
-                        let glyph: &str = if raw.is_empty() || c.hidden() {
-                            " "
-                        } else {
-                            raw
-                        };
-                        (fg, bg, c.bold(), c.italic(), glyph)
-                    }
-                    None => (self.theme.fg, self.theme.bg, false, false, " "),
-                };
-                // Cells under a Kitty graphics image render as blanks
-                // with no bg fill — the image draws between bg quads and
-                // glyphs, so we just have to make sure no glyph or per-
-                // cell bg layer sits on top of the picture. Cursor/
-                // selection/underline rects still emit so the user can
-                // move the cursor across an image.
-                let covered = coverage.map(|s| s.contains(&(col, row))).unwrap_or(false);
-                let contents: &str = if covered { " " } else { contents };
-                let bg = if covered { self.theme.bg } else { bg };
-
-                let is_selected = pr
-                    .selection
-                    .map(|s| {
-                        if !s.contains(col, row) {
-                            return false;
-                        }
-                        // Block-mode skips trailing blanks: a cell with no
-                        // glyph or default whitespace inside the rectangle
-                        // stays unhighlighted, so you visually see exactly
-                        // what `y` will yank.
-                        if s.mode == crate::selection::SelectionMode::Block {
-                            let blank = cell
-                                .map(|c| {
-                                    let raw = c.contents();
-                                    raw.is_empty() || raw == " "
-                                })
-                                .unwrap_or(true);
-                            if blank {
-                                return false;
-                            }
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-
-                let highlight = pr
-                    .highlights
-                    .iter()
-                    .find(|(r, c, len, _)| *r == row && col >= *c && col < c + len)
-                    .map(|(_, _, _, current)| *current);
-                let (effective_fg, effective_bg) = match highlight {
-                    // Current match: accent block, glyph in bg colour.
-                    Some(true) => (self.theme.bg, self.theme.border_active),
-                    Some(false) => (fg, self.theme.selection),
-                    None if is_selected => (fg, self.theme.selection),
-                    None => (fg, bg),
-                };
-
-                let cell_x = pane_left + col as f32 * self.cell_width;
-                let cell_y = pane_top + row as f32 * self.line_height;
-
-                let cell_w_px = self.cell_width * span_cells;
-                if effective_bg != self.theme.bg {
-                    let overlap = if dial_back() { 0.0 } else { 1.0 };
-                    // The program's own background (not a selection or a
-                    // match) runs on to the window's edge: `edge_bleed`.
-                    let own = highlight.is_none() && !is_selected;
-                    let left = if own && col == 0 { bleed[0] } else { 0.0 };
-                    let right = if own && col + span_cells as u16 >= cols {
-                        bleed[1].max(overlap)
-                    } else {
-                        overlap
-                    };
-                    self.rects.push(Rect {
-                        x: cell_x - left,
-                        y: cell_y,
-                        w: left + cell_w_px + right,
-                        h: self.line_height + overlap,
-                        color: effective_bg,
-                        ..Default::default()
-                    });
-                }
-
-                // Underline rendering for cells flagged with SGR underline.
-                // Skip cells with no visible glyph (empty or whitespace-only)
-                // — doom-emacs sets UNDERLINE once and then paints whole rows
-                // of " " across the dashboard without clearing it, which
-                // produces a 2-px stripe on every cell row if we draw under
-                // empty cells. Ghostty and most modern terminals only paint
-                // the underline beneath an actual glyph.
-                if let Some(c) = cell
-                    && c.underline()
-                    && !covered
-                {
-                    let raw = c.contents();
-                    let has_glyph = !raw.is_empty() && raw != " ";
-                    if has_glyph {
-                        let color = match c.underline_color() {
-                            ply_term::Color::Default => effective_fg,
-                            other => crate::palette::term_color_to_rgb(other, true, &self.theme),
-                        };
-                        push_underline(
-                            &mut self.rects,
-                            self.scale_factor,
-                            self.line_height,
-                            c.underline_style(),
-                            cell_x,
-                            cell_y,
-                            cell_w_px,
-                            color,
-                        );
-                    }
-                }
-                // SGR 9 strikethrough: a bar through the x-height.
-                if let Some(c) = cell
-                    && c.strikethrough()
-                    && !covered
-                {
-                    let raw = c.contents();
-                    if !raw.is_empty() && raw != " " {
-                        let t = self.scale_factor.max(1.0).round();
-                        self.rects.push(Rect {
-                            x: cell_x,
-                            y: (cell_y + self.line_height * 0.55 - t / 2.0).round(),
-                            w: cell_w_px,
-                            h: t,
-                            color: effective_fg,
-                            ..Default::default()
-                        });
-                    }
-                }
-
-                // Track whether the row has any visible content. Blank rows
-                // (all default fg/bg, no glyph, no styling) skip TextArea
-                // submission below — cosmic-text's per-buffer prepare cost is
-                // non-trivial and most of a fresh terminal grid is empty.
-                if !row_has_content {
-                    let blank_glyph = contents == " " || contents.is_empty();
-                    let is_default = blank_glyph
-                        && effective_bg == self.theme.bg
-                        && effective_fg == self.theme.fg
-                        && !bold
-                        && !italic;
-                    if !is_default {
-                        row_has_content = true;
-                    }
-                }
-
-                if needs_reshape {
-                    let style_key = (effective_fg, bold, italic);
-                    let is_ws = contents.is_empty() || contents == " ";
-                    let same_run = run_color == Some(style_key.0)
-                        && run_bold == style_key.1
-                        && run_italic == style_key.2
-                        && run_is_ws == is_ws;
-                    if !same_run {
-                        if let Some(color) = run_color
-                            && text.len() > run_start
-                        {
-                            spans.push(SpanEntry {
-                                range: run_start..text.len(),
-                                color,
-                                bold: run_bold,
-                                italic: run_italic,
-                            });
-                        }
-                        run_start = text.len();
-                        run_color = Some(style_key.0);
-                        run_bold = style_key.1;
-                        run_italic = style_key.2;
-                        run_is_ws = is_ws;
-                    }
-                    let start = text.len() as u32;
-                    text.push_str(contents);
-                    cells.push(CellRange {
-                        start,
-                        end: text.len() as u32,
-                        cols: span_cells as u8,
-                    });
-                }
-            }
-            if needs_reshape {
-                // Finalize the last run of this row.
-                if let Some(c) = run_color
-                    && text.len() > run_start
-                {
-                    spans.push(SpanEntry {
-                        range: run_start..text.len(),
-                        color: c,
-                        bold: run_bold,
-                        italic: run_italic,
-                    });
-                }
+            let at = RowAt {
+                row,
+                cols,
+                x: pane_left,
+                y: row_top,
+                cut_left: view.is_some_and(|v| v.left > 0),
+            };
+            let (row_has_content, text) = walk_row(
+                &|col| cell_at(row, col),
+                at,
+                look,
+                marks,
+                needs_reshape,
+                &mut self.rects,
+            );
+            if let Some(t) = text {
                 reshape_tasks.push(ReshapeTask {
                     row_idx: row,
-                    text,
-                    spans,
-                    cells,
+                    text: t.text,
+                    spans: t.spans,
+                    cells: t.cells,
                     new_hash: row_hash,
                 });
             }
@@ -4830,7 +4839,12 @@ impl Renderer {
             self.stat_rows_reshaped += n_reshape;
         }
         state.overall_revision = current_revision;
-        let _ = current_revision;
+        match view {
+            Some(_) => self.peek_state = Some(state),
+            None => {
+                self.pane_state.insert(pr.id, state);
+            }
+        }
     }
 }
 
@@ -4896,6 +4910,355 @@ fn mark_kind(m: ply_protocol::Mark, base: u8) -> u8 {
 
 /// A mark's colour (`mark_kind` less its base): the theme's green, red
 /// and yellow, so it reads with the rest of the palette.
+/// The peek panel's quads under its text, in px: an opaque card (window
+/// transparency or not: the panes under it must not show through what
+/// is being read), the title strip, an accent frame, the picker's
+/// highlighted row, and the screen's background for the replica.
+fn peek_frame(
+    [x, y, w, h]: [f32; 4],
+    screen: Option<[f32; 4]>,
+    select_line: Option<usize>,
+    theme: &ThemeColors,
+    hair: f32,
+    lh: f32,
+) -> Vec<Rect> {
+    let fill = |x, y, w, h, color| Rect {
+        x,
+        y,
+        w,
+        h,
+        color,
+        alpha: 1.0,
+    };
+    let accent = theme.border_active;
+    let mut v = vec![
+        fill(x, y, w, h, theme.palette_bg),
+        // The sidebar's quiet tint, which its accent text reads on.
+        fill(x, y, w, lh, sidebar_highlight(theme)),
+        fill(x, y, w, hair, accent),
+        fill(x, y + h - hair, w, hair, accent),
+        fill(x, y, hair, h, accent),
+        fill(x + w - hair, y, hair, h, accent),
+    ];
+    if let Some(line) = select_line {
+        let ry = y + line as f32 * lh;
+        v.push(fill(
+            x + hair,
+            ry,
+            (w - hair * 2.0).max(0.0),
+            lh,
+            sidebar_highlight(theme),
+        ));
+        v.push(fill(x + hair, ry, hair * 2.0, lh, accent));
+    }
+    if let Some([sx, sy, sw, sh]) = screen {
+        v.push(fill(sx, sy, sw, sh, theme.bg));
+    }
+    v
+}
+
+/// The peek card's text attributes, in `peek::style`'s order.
+fn peek_attrs<'a>(theme: &ThemeColors, base: Attrs<'a>) -> [Attrs<'a>; 8] {
+    let rgb = |c: [u8; 3]| Color::rgb(c[0], c[1], c[2]);
+    let bold = |c: [u8; 3]| base.color(rgb(c)).weight(Weight::BOLD);
+    let fg = theme.palette_fg;
+    [
+        bold(theme.border_active),
+        base.color(Color::rgba(fg[0], fg[1], fg[2], 0x99)),
+        base.color(rgb(fg)),
+        bold(theme.ansi[2]),
+        bold(mark_rgb(theme, 1)),
+        bold(mark_rgb(theme, 0)),
+        bold(mark_rgb(theme, 1)),
+        bold(mark_rgb(theme, 2)),
+    ]
+}
+
+/// What `walk_row` draws a row's cells with.
+#[derive(Clone, Copy)]
+struct RowLook<'a> {
+    theme: &'a ThemeColors,
+    cell_width: f32,
+    line_height: f32,
+    scale_factor: f32,
+}
+
+/// What lies over a pane's cells this frame (a selection, search
+/// matches, pictures) and how far its edge cells' backgrounds run.
+#[derive(Clone, Copy, Default)]
+struct RowMarks<'a> {
+    selection: Option<&'a Selection>,
+    highlights: &'a [(u16, u16, u16, bool)],
+    coverage: Option<&'a std::collections::HashSet<(u16, u16)>>,
+    bleed: [f32; 2],
+}
+
+/// Which row `walk_row` draws, how wide, and where its first cell's
+/// top left corner is, in px.
+#[derive(Clone, Copy)]
+struct RowAt {
+    row: u16,
+    cols: u16,
+    x: f32,
+    y: f32,
+    /// The row starts at a column other than its first (the peek's
+    /// crop): a wide character's right half there is drawn as a blank
+    /// instead of being skipped, which would pull the row a cell left.
+    cut_left: bool,
+}
+
+/// A row's text, for `RowShaper::shape`.
+struct RowText {
+    text: String,
+    spans: Vec<SpanEntry>,
+    cells: Vec<CellRange>,
+}
+
+/// One row of a pane as every frame draws it, the panes' and the peek's
+/// alike: its cell quads (backgrounds, underlines, strikes) pushed to
+/// `rects`, and with `shape` its text for the shaper. Returns whether the
+/// row has anything to draw, and the text.
+fn walk_row<'c>(
+    cell_at: &dyn Fn(u16) -> Option<&'c ply_term::Cell>,
+    at: RowAt,
+    look: RowLook,
+    marks: RowMarks,
+    shape: bool,
+    rects: &mut Vec<Rect>,
+) -> (bool, Option<RowText>) {
+    let theme = look.theme;
+    let (row, cols) = (at.row, at.cols);
+    let mut text = String::new();
+    let mut spans: Vec<SpanEntry> = Vec::new();
+    let mut cells: Vec<CellRange> = Vec::new();
+    let mut run_start: usize = 0;
+    let mut run_color: Option<[u8; 3]> = None;
+    let mut run_bold = false;
+    let mut run_italic = false;
+    // Tracks whether the current run is all whitespace. We split on
+    // whitespace/visible transitions so no span ends with trailing
+    // whitespace — glyphon 0.6 / cosmic-text 0.12's Basic shaper
+    // mis-applies per-span colours when adjacent spans share a
+    // whitespace boundary inside a colored run. Splitting here lets
+    // us stay on cheap Basic shaping (vs HarfBuzz-level Advanced).
+    let mut run_is_ws = false;
+    let mut row_has_content = false;
+
+    for col in 0..cols {
+        let cell = cell_at(col);
+        // The right half of a wide character is rendered by the left
+        // half — skip it entirely so we don't emit a phantom space
+        // that pushes everything after the wide glyph one cell over.
+        if cell.is_some_and(|c| c.is_wide_continuation()) && !(at.cut_left && col == 0) {
+            continue;
+        }
+        let is_wide = cell.is_some_and(|c| c.is_wide());
+        let span_cells: f32 = if is_wide { 2.0 } else { 1.0 };
+        // Borrow the glyph as `&str` instead of allocating a fresh
+        // String per cell — a maximised 76×302 reshape allocated
+        // ~23k Strings per frame here, all to feed a `push_str`.
+        let (fg, bg, bold, italic, contents): (_, _, _, _, &str) = match cell {
+            Some(c) => {
+                let (fg, bg) = palette::resolve_fg_bg(c, theme);
+                let raw = c.contents();
+                // SGR 8 (hidden): paint the cell's bg, no glyph.
+                let glyph: &str = if raw.is_empty() || c.hidden() {
+                    " "
+                } else {
+                    raw
+                };
+                (fg, bg, c.bold(), c.italic(), glyph)
+            }
+            None => (theme.fg, theme.bg, false, false, " "),
+        };
+        // Cells under a Kitty graphics image render as blanks
+        // with no bg fill — the image draws between bg quads and
+        // glyphs, so we just have to make sure no glyph or per-
+        // cell bg layer sits on top of the picture. Cursor/
+        // selection/underline rects still emit so the user can
+        // move the cursor across an image.
+        let covered = marks.coverage.is_some_and(|s| s.contains(&(col, row)));
+        let contents: &str = if covered { " " } else { contents };
+        let bg = if covered { theme.bg } else { bg };
+
+        let is_selected = marks
+            .selection
+            .map(|s| {
+                if !s.contains(col, row) {
+                    return false;
+                }
+                // Block-mode skips trailing blanks: a cell with no
+                // glyph or default whitespace inside the rectangle
+                // stays unhighlighted, so you visually see exactly
+                // what `y` will yank.
+                if s.mode == crate::selection::SelectionMode::Block {
+                    let blank = cell
+                        .map(|c| {
+                            let raw = c.contents();
+                            raw.is_empty() || raw == " "
+                        })
+                        .unwrap_or(true);
+                    if blank {
+                        return false;
+                    }
+                }
+                true
+            })
+            .unwrap_or(false);
+
+        let highlight = marks
+            .highlights
+            .iter()
+            .find(|(r, c, len, _)| *r == row && col >= *c && col < c + len)
+            .map(|(_, _, _, current)| *current);
+        let (effective_fg, effective_bg) = match highlight {
+            // Current match: accent block, glyph in bg colour.
+            Some(true) => (theme.bg, theme.border_active),
+            Some(false) => (fg, theme.selection),
+            None if is_selected => (fg, theme.selection),
+            None => (fg, bg),
+        };
+
+        let cell_x = at.x + col as f32 * look.cell_width;
+        let cell_y = at.y;
+
+        let cell_w_px = look.cell_width * span_cells;
+        if effective_bg != theme.bg {
+            let overlap = if dial_back() { 0.0 } else { 1.0 };
+            // The program's own background (not a selection or a
+            // match) runs on to the window's edge: `edge_bleed`.
+            let own = highlight.is_none() && !is_selected;
+            let left = if own && col == 0 { marks.bleed[0] } else { 0.0 };
+            let right = if own && col + span_cells as u16 >= cols {
+                marks.bleed[1].max(overlap)
+            } else {
+                overlap
+            };
+            rects.push(Rect {
+                x: cell_x - left,
+                y: cell_y,
+                w: left + cell_w_px + right,
+                h: look.line_height + overlap,
+                color: effective_bg,
+                ..Default::default()
+            });
+        }
+
+        // Underline rendering for cells flagged with SGR underline.
+        // Skip cells with no visible glyph (empty or whitespace-only)
+        // — doom-emacs sets UNDERLINE once and then paints whole rows
+        // of " " across the dashboard without clearing it, which
+        // produces a 2-px stripe on every cell row if we draw under
+        // empty cells. Ghostty and most modern terminals only paint
+        // the underline beneath an actual glyph.
+        if let Some(c) = cell
+            && c.underline()
+            && !covered
+        {
+            let raw = c.contents();
+            let has_glyph = !raw.is_empty() && raw != " ";
+            if has_glyph {
+                let color = match c.underline_color() {
+                    ply_term::Color::Default => effective_fg,
+                    other => crate::palette::term_color_to_rgb(other, true, theme),
+                };
+                push_underline(
+                    rects,
+                    look.scale_factor,
+                    look.line_height,
+                    c.underline_style(),
+                    cell_x,
+                    cell_y,
+                    cell_w_px,
+                    color,
+                );
+            }
+        }
+        // SGR 9 strikethrough: a bar through the x-height.
+        if let Some(c) = cell
+            && c.strikethrough()
+            && !covered
+        {
+            let raw = c.contents();
+            if !raw.is_empty() && raw != " " {
+                let t = look.scale_factor.max(1.0).round();
+                rects.push(Rect {
+                    x: cell_x,
+                    y: (cell_y + look.line_height * 0.55 - t / 2.0).round(),
+                    w: cell_w_px,
+                    h: t,
+                    color: effective_fg,
+                    ..Default::default()
+                });
+            }
+        }
+
+        // Track whether the row has any visible content. Blank rows
+        // (all default fg/bg, no glyph, no styling) skip TextArea
+        // submission below — cosmic-text's per-buffer prepare cost is
+        // non-trivial and most of a fresh terminal grid is empty.
+        if !row_has_content {
+            let blank_glyph = contents == " " || contents.is_empty();
+            let is_default = blank_glyph
+                && effective_bg == theme.bg
+                && effective_fg == theme.fg
+                && !bold
+                && !italic;
+            if !is_default {
+                row_has_content = true;
+            }
+        }
+
+        if shape {
+            let style_key = (effective_fg, bold, italic);
+            let is_ws = contents.is_empty() || contents == " ";
+            let same_run = run_color == Some(style_key.0)
+                && run_bold == style_key.1
+                && run_italic == style_key.2
+                && run_is_ws == is_ws;
+            if !same_run {
+                if let Some(color) = run_color
+                    && text.len() > run_start
+                {
+                    spans.push(SpanEntry {
+                        range: run_start..text.len(),
+                        color,
+                        bold: run_bold,
+                        italic: run_italic,
+                    });
+                }
+                run_start = text.len();
+                run_color = Some(style_key.0);
+                run_bold = style_key.1;
+                run_italic = style_key.2;
+                run_is_ws = is_ws;
+            }
+            let start = text.len() as u32;
+            text.push_str(contents);
+            cells.push(CellRange {
+                start,
+                end: text.len() as u32,
+                cols: span_cells as u8,
+            });
+        }
+    }
+    if !shape {
+        return (row_has_content, None);
+    }
+    // Finalize the last run of this row.
+    if let Some(c) = run_color
+        && text.len() > run_start
+    {
+        spans.push(SpanEntry {
+            range: run_start..text.len(),
+            color: c,
+            bold: run_bold,
+            italic: run_italic,
+        });
+    }
+    (row_has_content, Some(RowText { text, spans, cells }))
+}
+
 fn mark_rgb(theme: &ThemeColors, which: u8) -> [u8; 3] {
     match which {
         0 => theme.ansi[2],
@@ -6603,6 +6966,9 @@ mod fallback_pictures;
 #[cfg(test)]
 #[path = "render_memory_tests.rs"]
 mod memory_tests;
+#[cfg(test)]
+#[path = "render_peek_tests.rs"]
+mod peek_tests;
 #[cfg(test)]
 #[path = "render_toast_tests.rs"]
 mod toast_tests;

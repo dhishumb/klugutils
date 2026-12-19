@@ -221,6 +221,13 @@ pub enum Action {
     /// `last notice`: go to the pane of the newest notice this window
     /// showed; again, the one before, back through the last few.
     LastNotice,
+    /// `peek`: look at another pane of the session, and send it one
+    /// line, without leaving this one. Bare, the picker of panes; `peek
+    /// <tab name>`, that tab's pane at once.
+    Peek(Option<String>),
+    /// `peek newest`: peek at the pane with the newest mark (finished,
+    /// failed, asking), the one most likely waiting for you.
+    PeekNewest,
     Nop,
     /// `restart` — explains what `restart now` does, and does nothing.
     Restart,
@@ -356,6 +363,9 @@ impl Action {
             Notify(true) => "notices on".into(),
             Notify(false) => "notices off".into(),
             LastNotice => "go to the last notice's pane".into(),
+            Peek(None) => "peek at a pane (pick one)".into(),
+            Peek(Some(t)) => format!("peek at tab {t}"),
+            PeekNewest => "peek at the pane with the newest mark".into(),
             Nop => "nothing".into(),
             Restart => "restart (explain)".into(),
             RestartNow => "restart plyterm and its shells".into(),
@@ -635,6 +645,11 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         ["notify", "off"] | ["notices", "off"] => Notify(false),
         ["notify" | "notices", ..] => return Err(ParseError::BadNotify),
         ["last", "notice"] | ["notice"] | ["go", "notice"] => LastNotice,
+        ["peek"] => Peek(None),
+        // A tab called "newest" is peeked by its number (`tab 3`) or
+        // from the picker.
+        ["peek", "newest"] | ["peek", "marked"] => PeekNewest,
+        ["peek", _, ..] => Peek(Some(tail(input, 1))),
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),
@@ -694,6 +709,8 @@ dirs                  directories by frecency (Enter cds the pane there)
 clear history         forget the command history (sessions are untouched)
 notify on|off         marks (✓ ✗ •) on tabs and sessions, and desktop notices, for what finishes where you aren't looking (saved)
 last notice           go to the pane of the newest notice; again for the one before
+peek [<tab name>]     look at another pane of this session and send it one line, without leaving yours (bare: pick the pane)
+peek newest           peek at the pane with the newest mark (finished, failed, asking)
 diff [staged|<rev>|<a> <b>|<file.patch>]   open a diff viewer pane (delta / bat / less)
 files | open          file picker (opens in $EDITOR)
 rg | grep             ripgrep picker
@@ -754,6 +771,25 @@ mod tests {
         assert_eq!(parse("notify maybe"), Err(ParseError::BadNotify));
         assert_eq!(parse("last notice").unwrap(), Action::LastNotice);
         assert_eq!(parse("notice").unwrap(), Action::LastNotice);
+    }
+
+    #[test]
+    fn parses_peek() {
+        assert_eq!(parse("peek").unwrap(), Action::Peek(None));
+        assert_eq!(parse(" Peek ").unwrap(), Action::Peek(None));
+        assert_eq!(parse("peek newest").unwrap(), Action::PeekNewest);
+        assert_eq!(parse("peek marked").unwrap(), Action::PeekNewest);
+        // A tab's name keeps its case, hyphens and spaces.
+        assert_eq!(
+            parse("peek Claude Work").unwrap(),
+            Action::Peek(Some("Claude Work".into()))
+        );
+        assert_eq!(
+            parse("peek my-tab").unwrap(),
+            Action::Peek(Some("my-tab".into()))
+        );
+        assert!(COMMAND_REFERENCE.contains("\npeek [<tab name>] "));
+        assert!(COMMAND_REFERENCE.contains("\npeek newest "));
     }
 
     #[test]

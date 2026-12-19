@@ -32,7 +32,7 @@ use crate::copy_mode::{CopyState, Outcome as CopyOutcome, copy_key};
 use crate::input_map::translate_key;
 use crate::render::{
     FinderKindHint, FinderOverlay, HelpCategory, HelpOverlay, HelpRow, PaletteOverlay, PaneRender,
-    Renderer, WhichKeyOverlay, WindowRender,
+    PeekOverlay, PeekView, Renderer, WhichKeyOverlay, WindowRender,
 };
 use crate::selection::{CellPos, Selection};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -318,6 +318,10 @@ enum Mode {
     /// The title row carries the question (`State::confirm_title`);
     /// Esc / `n` says no.
     Confirm(ConfirmAction),
+    /// Another pane of the session over this one, live, or the picker
+    /// of them (`crate::peek`). Every key is the peek's; only its send
+    /// field reaches a pane, that pane alone.
+    Peek(crate::peek::Peek),
 }
 
 #[derive(Debug, Clone)]
@@ -1055,6 +1059,17 @@ struct State {
     /// When `sweep` last let go of what a day went without using; it
     /// runs again every `age::SWEEP_EVERY`.
     swept: Instant,
+    /// The pane plyd was last told the peek shows (`ClientMsg::Peek`),
+    /// so it hears each change once (`sync_peek`).
+    peek_told: Option<PaneId>,
+    /// Lines the peek sent that plyd hasn't answered yet: their `Ack` or
+    /// `Error` is the peek's, not the sidebar's.
+    peek_waiting: usize,
+    /// When this window first saw each pane's current mark, and when
+    /// each pane last printed: the peek's picker order. One instant per
+    /// live pane of the session; a pane's go with it.
+    mark_at: HashMap<PaneId, Instant>,
+    pane_active: HashMap<PaneId, Instant>,
 }
 
 /// How often an idle window checks that its surface still matches its
@@ -1511,6 +1526,10 @@ impl ApplicationHandler<UserEvent> for App {
             window_created_at: Instant::now(),
             surface_checked: Instant::now(),
             swept: Instant::now(),
+            peek_told: None,
+            peek_waiting: 0,
+            mark_at: HashMap::new(),
+            pane_active: HashMap::new(),
         });
 
         // Send the actual grid dimensions to the daemon as soon as the
@@ -1578,8 +1597,19 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     state.close_stale_clipboard_prompt();
                 }
+                // The peek is of this session's panes: another one's
+                // attach closes it. Either way the connection is new and
+                // plyd has heard of no peek on it.
+                if state.current_session.as_deref() != Some(session.as_str()) {
+                    state.close_peek();
+                    state.mark_at.clear();
+                    state.pane_active.clear();
+                }
+                state.peek_told = None;
+                state.peek_waiting = 0;
                 state.current_session = Some(session);
                 state.apply_layout(layout);
+                state.sync_peek();
                 // A new connection (a swap, a restart) starts unfocused
                 // as far as plyd knows.
                 let _ = state.commands.send(ClientMsg::WindowFocus {
@@ -1691,6 +1721,7 @@ impl ApplicationHandler<UserEvent> for App {
                     tracing::info!(rt_us = rt_us as u64, "rx output (round-trip)");
                 }
                 parser.feed(&bytes);
+                state.pane_active.insert(pane, Instant::now());
                 // Drain any Kitty graphics protocol images this batch just
                 // finalised, and dispatch base64+PNG decode to a rayon
                 // worker. Heavy work stays off the GUI thread; the worker
@@ -1841,6 +1872,16 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(ServerMsg::PaneExit { pane, .. }) => {
                 state.panes.remove(&pane);
+                state.pane_active.remove(&pane);
+                state.mark_at.remove(&pane);
+                // A peek at it has nothing left to show.
+                if matches!(&state.mode, Mode::Peek(p) if p.pane() == Some(pane)) {
+                    state.close_peek();
+                    state.notice = Some((
+                        "the peeked pane closed".into(),
+                        Some(Instant::now() + NOTICE_TTL),
+                    ));
+                }
                 state.osc52_gate.forget_pane(pane);
                 state.close_stale_clipboard_prompt();
                 let dropped: Vec<(PaneId, u32)> = state
@@ -1960,8 +2001,19 @@ impl ApplicationHandler<UserEvent> for App {
                 tracing::error!(error = %e, "server error");
                 // A refusal of what the sidebar just sent shows at its
                 // foot (a rename's field reopens with it), where the eyes
-                // are; anything else on the title strip.
-                if state.sidebar.as_mut().is_some_and(|sb| sb.refused(&e)) {
+                // are; of a line the peek sent, in the peek; anything
+                // else on the title strip.
+                if state.peek_waiting > 0 {
+                    state.peek_waiting -= 1;
+                    if let Mode::Peek(crate::peek::Peek::Show(v)) = &mut state.mode {
+                        v.note = Some(crate::peek::Note {
+                            text: format!("not sent: {e}"),
+                            refused: true,
+                        });
+                    } else {
+                        state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
+                    }
+                } else if state.sidebar.as_mut().is_some_and(|sb| sb.refused(&e)) {
                     state.which_key.pin();
                 } else {
                     state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
@@ -1969,7 +2021,10 @@ impl ApplicationHandler<UserEvent> for App {
                 state.window.request_redraw();
             }
             UserEvent::Server(ServerMsg::Ack) => {
-                if let Some(sb) = state.sidebar.as_mut() {
+                // A peek's line arrived: nothing the sidebar asked for.
+                if state.peek_waiting > 0 {
+                    state.peek_waiting -= 1;
+                } else if let Some(sb) = state.sidebar.as_mut() {
                     sb.settled();
                 }
             }
@@ -1982,6 +2037,14 @@ impl ApplicationHandler<UserEvent> for App {
                 // focused one: so was its toast.
                 let old = std::mem::replace(&mut state.marks, marks);
                 let marks = &state.marks;
+                // The peek's picker puts the newest mark first.
+                let now = Instant::now();
+                state.mark_at.retain(|p, _| marks.contains_key(p));
+                for (p, m) in marks.iter() {
+                    if old.get(p) != Some(m) {
+                        state.mark_at.insert(*p, now);
+                    }
+                }
                 state
                     .toasts
                     .seen(|p| old.contains_key(&p) && !marks.contains_key(&p));
@@ -2339,6 +2402,12 @@ impl ApplicationHandler<UserEvent> for App {
 
             WindowEvent::CursorMoved { position, .. } => {
                 state.cursor_px = position;
+                // The peek is keys only: the mouse reaches no pane under
+                // it. A release still goes through, so a press from
+                // before it opened doesn't stick.
+                if state.peeking() {
+                    return;
+                }
                 // Divider drag takes priority over selection-extend. The
                 // drag handler quantizes sub-pixel deltas and sends
                 // incremental `ResizeSplit` messages; the daemon's
@@ -2372,6 +2441,7 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseButton::Right
                 };
                 match bstate {
+                    ElementState::Pressed if state.peeking() => {}
                     ElementState::Pressed => {
                         let px = state.cursor_px.x as f32;
                         let py = state.cursor_px.y as f32;
@@ -2398,7 +2468,7 @@ impl ApplicationHandler<UserEvent> for App {
                 ..
             } => match bstate {
                 ElementState::Pressed => {
-                    if !state.mouse_enabled {
+                    if !state.mouse_enabled || state.peeking() {
                         return;
                     }
                     state.left_pressed = true;
@@ -2545,6 +2615,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             },
 
+            WindowEvent::MouseWheel { .. } if state.peeking() => {}
             WindowEvent::MouseWheel { delta, .. } => {
                 let lines = match delta {
                     MouseScrollDelta::LineDelta(_x, y) => y,
@@ -3046,6 +3117,11 @@ impl State {
             &mut self.ctx_written_at,
             &mut self.toasts,
         );
+        // The peek's order is kept per live pane; one that went without
+        // a word from plyd (a lost connection) goes here.
+        let panes = &self.panes;
+        self.pane_active.retain(|p, _| panes.contains_key(p));
+        self.mark_at.retain(|p, _| panes.contains_key(p));
     }
 
     fn draw_frame(&mut self) {
@@ -3380,6 +3456,15 @@ impl State {
                 .is_some_and(|m| self.keymap.is_sticky(m)),
             sidebar: sidebar_overlay,
         };
+        let peek_overlay = match &self.mode {
+            Mode::Peek(p) => peek_overlay(
+                p,
+                &self.panes,
+                &self.peek_candidates(),
+                self.renderer.grid_size(),
+            ),
+            _ => None,
+        };
         if let Err(e) = self.renderer.render(
             &panes,
             window_render,
@@ -3387,6 +3472,7 @@ impl State {
             finder_overlay,
             which_key_overlay,
             help_overlay,
+            peek_overlay,
             &self.decoded_images,
             self.focused,
             blink_on,
@@ -4044,6 +4130,15 @@ impl State {
                 self.key_probe = Some(probe);
                 self.window.request_redraw();
             }
+            Action::Peek(None) => self.open_peek(None),
+            Action::Peek(Some(name)) => match crate::peek::in_tab(&self.peek_candidates(), &name) {
+                Some(pane) => self.open_peek(Some(pane)),
+                None => return Some(format!("no other pane in a tab called {name}")),
+            },
+            Action::PeekNewest => match crate::peek::newest_marked(&self.peek_candidates()) {
+                Some(pane) => self.open_peek(Some(pane)),
+                None => return Some("no pane has a mark: nothing is waiting".into()),
+            },
             Action::LastNotice => match self.toasts.go_back(Instant::now()) {
                 Some(pane) => {
                     if self.toasts.dismiss(pane) {
@@ -5055,6 +5150,9 @@ impl State {
         if !self.sidebar_key(&event) {
             self.handle_key_inner(event);
         }
+        // Whatever the key did to the peek, plyd hears which pane it
+        // shows now.
+        self.sync_peek();
         self.sync_sidebar();
         let after = self.which_key_level();
         if after != before {
@@ -5213,6 +5311,111 @@ impl State {
             self.which_key.clear();
             self.window.request_redraw();
         }
+    }
+
+    fn peeking(&self) -> bool {
+        matches!(self.mode, Mode::Peek(_))
+    }
+
+    /// Open the peek: on `pane`, or on its picker.
+    fn open_peek(&mut self, pane: Option<PaneId>) {
+        use crate::peek::{Peek, Picker, View};
+        // Fresh programs and directories for the rows and the title.
+        let _ = self.commands.send(ClientMsg::ListSessions);
+        self.mode = Mode::Peek(match pane {
+            Some(p) => Peek::Show(View::new(p)),
+            None => Peek::Pick(Picker::default()),
+        });
+        self.sync_peek();
+    }
+
+    /// Close the peek, if it is open; nothing of it is kept.
+    fn close_peek(&mut self) {
+        if self.peeking() {
+            self.mode = Mode::Terminal;
+        }
+        self.sync_peek();
+    }
+
+    /// Tell plyd which pane the peek shows, when that changed: a focused
+    /// window's peek counts as looking at it (its mark clears, its
+    /// notices are held back as for a pane on screen).
+    fn sync_peek(&mut self) {
+        let showing = match &self.mode {
+            Mode::Peek(p) => p.pane(),
+            _ => None,
+        };
+        if showing != self.peek_told {
+            self.peek_told = showing;
+            let _ = self.commands.send(ClientMsg::Peek { pane: showing });
+        }
+    }
+
+    /// The send field's line: to the peeked pane alone, by name, never
+    /// `SendInput` (which a synchronized tab copies into every pane of
+    /// the focused one). Its `Ack` or `Error` is the peek's.
+    fn peek_send(&mut self, pane: PaneId, bytes: Vec<u8>) {
+        let Some(session) = self.current_session.clone() else {
+            return;
+        };
+        self.peek_waiting += 1;
+        let _ = self.commands.send(peek_send_msg(session, pane, bytes));
+    }
+
+    /// The session's panes the peek offers, best first (`peek::order`):
+    /// every tab's, never the focused one.
+    fn peek_candidates(&self) -> Vec<crate::peek::Candidate> {
+        let info = self
+            .sessions
+            .iter()
+            .find(|s| Some(s.name.as_str()) == self.current_session.as_deref());
+        let summary = |p: PaneId| info.and_then(|s| s.panes.iter().find(|x| x.id == p));
+        let mut v = Vec::new();
+        for (tab, w) in self.windows.iter().enumerate() {
+            let tab_name = peek_tab_name(tab, &w.name);
+            for pane in crate::marks::tab_panes(w) {
+                let Some(term) = self.panes.get(&pane) else {
+                    continue;
+                };
+                let s = summary(pane);
+                let label = self
+                    .pane_names
+                    .get(&pane)
+                    .cloned()
+                    .or_else(|| s.map(|s| s.name.clone()))
+                    .filter(|n| !n.is_empty());
+                let cwd = s
+                    .map(|s| s.cwd.clone())
+                    .filter(|c| !c.is_empty())
+                    .or_else(|| term.cwd().map(str::to_string))
+                    .unwrap_or_default();
+                v.push(crate::peek::Candidate {
+                    pane,
+                    tab,
+                    tab_name: tab_name.clone(),
+                    process: s.map(|s| s.process.clone()).unwrap_or_default(),
+                    title: label.unwrap_or_else(|| term.title().to_string()),
+                    cwd: home_short(&cwd),
+                    mark: self
+                        .marks
+                        .get(&pane)
+                        .copied()
+                        .filter(|_| self.notify.enabled),
+                    marked_at: self.mark_at.get(&pane).copied(),
+                    active_at: self.pane_active.get(&pane).copied(),
+                });
+            }
+        }
+        crate::peek::order(v, self.focused_pane)
+    }
+
+    /// The crop the peek shows of its pane, if it shows one.
+    fn peek_crop(&self, peek: &crate::peek::Peek) -> Option<crate::peek::Crop> {
+        let crate::peek::Peek::Show(v) = peek else {
+            return None;
+        };
+        let term = self.panes.get(&v.pane)?;
+        Some(peek_geometry(term, v, self.renderer.grid_size()).1)
     }
 
     /// The question on a `Mode::Confirm` sheet's title row.
@@ -5770,6 +5973,39 @@ impl State {
                 } else {
                     self.selection = self.panes.get(&pane_id).and_then(|t| cs.view_selection(t));
                     self.mode = Mode::Copy(cs);
+                }
+                self.blink_anchor = Instant::now();
+                self.window.request_redraw();
+            }
+
+            Mode::Peek(mut peek) => {
+                let key = if is_paste_chord(&event, self.mods) {
+                    match self.clipboard.as_mut().map(|cb| cb.get_text()) {
+                        Some(Ok(text)) => crate::peek::Key::Paste(text),
+                        _ => crate::peek::Key::Other,
+                    }
+                } else {
+                    peek_key(&event.logical_key, self.mods)
+                };
+                let ordered = self.peek_candidates();
+                let limits = self.peek_crop(&peek).map(|c| c.limits).unwrap_or_default();
+                match crate::peek::key(&mut peek, key, &ordered, limits) {
+                    crate::peek::Outcome::Close => {
+                        self.mode = Mode::Terminal;
+                    }
+                    crate::peek::Outcome::Go(pane) => {
+                        // Its tab and its focus, on this window's own
+                        // connection, as a click on its tab would.
+                        let _ = self.commands.send(ClientMsg::FocusPane { pane });
+                        self.mode = Mode::Terminal;
+                    }
+                    crate::peek::Outcome::Send { pane, bytes } => {
+                        self.mode = Mode::Peek(peek);
+                        self.peek_send(pane, bytes);
+                    }
+                    crate::peek::Outcome::Show(_) | crate::peek::Outcome::Stay => {
+                        self.mode = Mode::Peek(peek);
+                    }
                 }
                 self.blink_anchor = Instant::now();
                 self.window.request_redraw();
@@ -7685,6 +7921,140 @@ pub(crate) fn session_matches(
     (matches, best.map_or(0, |(pos, _)| pos))
 }
 
+/// What the peek's send field sends: `bytes` typed into `pane` of
+/// `session` and no other (`SendInputTo`). `SendInput` would be copied
+/// into every pane of a synchronized tab.
+fn peek_send_msg(session: String, pane: PaneId, bytes: Vec<u8>) -> ClientMsg {
+    ClientMsg::SendInputTo {
+        session,
+        pane: Some(pane),
+        bytes,
+    }
+}
+
+/// A tab as the peek names it: its name, or `tab 3` for one plyd
+/// numbered by default.
+fn peek_tab_name(index: usize, name: &str) -> String {
+    if name.is_empty() || name == (index + 1).to_string() {
+        format!("tab {}", index + 1)
+    } else {
+        name.to_string()
+    }
+}
+
+/// `path` with the home directory as `~`, for the peek's title.
+fn home_short(path: &str) -> String {
+    match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && path.starts_with(&home) => {
+            let rest = &path[home.len()..];
+            if rest.is_empty() || rest.starts_with('/') {
+                format!("~{rest}")
+            } else {
+                path.to_string()
+            }
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// The peek's panel for the pane `v` shows, and the crop of its replica
+/// the panel's screen holds, in a grid of `grid` (cols, rows).
+fn peek_geometry(
+    term: &Term,
+    v: &crate::peek::View,
+    (grid_cols, grid_rows): (u16, u16),
+) -> (crate::peek::Layout, crate::peek::Crop) {
+    let (rows, cols) = term.size();
+    let layout = crate::peek::view_layout(grid_cols, grid_rows, rows, cols);
+    let crop = crate::peek::crop(
+        term.abs_rows(),
+        (rows, cols),
+        (layout.screen.h, layout.screen.w),
+        v.up,
+        v.left,
+    );
+    (layout, crop)
+}
+
+/// The peek as the renderer draws it this frame: the picker's card, or
+/// the pane's panel with its replica borrowed (never copied or resized).
+fn peek_overlay<'a>(
+    peek: &crate::peek::Peek,
+    panes: &'a HashMap<PaneId, Term>,
+    ordered: &[crate::peek::Candidate],
+    grid: (u16, u16),
+) -> Option<PeekOverlay<'a>> {
+    use crate::peek::Peek;
+    match peek {
+        Peek::Pick(p) => {
+            let rows = crate::peek::filter(ordered, &p.query.text);
+            let layout = crate::peek::picker_layout(grid.0, grid.1, rows.len());
+            let card = crate::peek::picker_card(p, &rows, &layout);
+            Some(PeekOverlay {
+                layout,
+                card,
+                view: None,
+            })
+        }
+        Peek::Show(v) => {
+            let term = panes.get(&v.pane)?;
+            let (layout, crop) = peek_geometry(term, v, grid);
+            let who = ordered.iter().find(|c| c.pane == v.pane);
+            let card = crate::peek::view_card(v, who, &crop, &layout);
+            Some(PeekOverlay {
+                layout,
+                card,
+                view: Some(PeekView {
+                    pane: v.pane,
+                    term,
+                    crop,
+                }),
+            })
+        }
+    }
+}
+
+/// A key as the peek reads it (`peek::Key`). A character typed with ⌘
+/// or Ctrl held is a chord, not text, and does nothing there; ⌥ and ⌘
+/// arrows move by words and to the ends, as in the other fields.
+fn peek_key(key: &winit::keyboard::Key, mods: ModifiersState) -> crate::peek::Key {
+    use crate::peek::Key as P;
+    use winit::keyboard::{Key as WKey, NamedKey};
+    let chord = mods.super_key() || mods.control_key();
+    match key {
+        WKey::Named(NamedKey::Escape) => P::Esc,
+        WKey::Named(NamedKey::Enter) => P::Enter,
+        WKey::Named(NamedKey::Tab) if mods.shift_key() => P::BackTab,
+        WKey::Named(NamedKey::Tab) => P::Tab,
+        WKey::Named(NamedKey::ArrowUp) => P::Up,
+        WKey::Named(NamedKey::ArrowDown) => P::Down,
+        WKey::Named(NamedKey::ArrowLeft) if mods.super_key() => P::Home,
+        WKey::Named(NamedKey::ArrowRight) if mods.super_key() => P::End,
+        WKey::Named(NamedKey::ArrowLeft) if mods.alt_key() => P::WordLeft,
+        WKey::Named(NamedKey::ArrowRight) if mods.alt_key() => P::WordRight,
+        WKey::Named(NamedKey::ArrowLeft) => P::Left,
+        WKey::Named(NamedKey::ArrowRight) => P::Right,
+        WKey::Named(NamedKey::PageUp) => P::PageUp,
+        WKey::Named(NamedKey::PageDown) => P::PageDown,
+        WKey::Named(NamedKey::Home) => P::Home,
+        WKey::Named(NamedKey::End) => P::End,
+        WKey::Named(NamedKey::Backspace) => P::Backspace,
+        WKey::Named(NamedKey::Delete) => P::Delete,
+        WKey::Named(NamedKey::Space) if !chord => P::Char(' '),
+        // One key, one character: a dead key's or an input method's
+        // several arrive as a paste of them.
+        WKey::Character(s) if !chord => {
+            let mut chars = s.chars().filter(|c| !c.is_control());
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => P::Char(c),
+                (Some(_), Some(_)) => P::Paste(s.to_string()),
+                _ => P::Other,
+            }
+        }
+        _ => P::Other,
+    }
+}
+
 /// What a key did to a one-line editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LineEdit {
@@ -9129,6 +9499,39 @@ mod tests {
 
     fn chr(s: &str) -> winit::keyboard::Key {
         winit::keyboard::Key::Character(s.into())
+    }
+
+    /// The peek's line goes to its pane by name, never as `SendInput`
+    /// (copied into every pane of a synchronized tab); its keys are the
+    /// peek's, a chord is nothing and ⌘← / ⌥← move as in the other
+    /// fields.
+    #[test]
+    fn the_peeks_line_is_typed_into_its_pane_alone() {
+        use crate::peek::Key as P;
+        use winit::keyboard::NamedKey::*;
+        let msg = peek_send_msg("s".into(), PaneId(4), b"yes\r".to_vec());
+        assert!(
+            matches!(
+                &msg,
+                ClientMsg::SendInputTo { session, pane: Some(PaneId(4)), bytes }
+                    if session == "s" && bytes == b"yes\r"
+            ),
+            "{msg:?}"
+        );
+        let none = ModifiersState::empty();
+        assert_eq!(peek_key(&chr("q"), none), P::Char('q'));
+        assert_eq!(peek_key(&chr("q"), ModifiersState::SUPER), P::Other);
+        assert_eq!(peek_key(&chr("c"), ModifiersState::CONTROL), P::Other);
+        assert_eq!(peek_key(&named(Tab), ModifiersState::SHIFT), P::BackTab);
+        assert_eq!(peek_key(&named(ArrowLeft), ModifiersState::SUPER), P::Home);
+        assert_eq!(
+            peek_key(&named(ArrowLeft), ModifiersState::ALT),
+            P::WordLeft
+        );
+        assert_eq!(peek_key(&named(Escape), none), P::Esc);
+        assert_eq!(peek_key(&named(F5), none), P::Other);
+        assert_eq!(peek_tab_name(1, "2"), "tab 2");
+        assert_eq!(peek_tab_name(1, "claude"), "claude");
     }
 
     #[test]

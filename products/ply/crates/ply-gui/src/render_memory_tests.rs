@@ -166,7 +166,7 @@ fn a_bold_italic_cluster_only_upright_faces_have_is_drawn_bold() {
 }
 
 #[cfg(target_os = "macos")]
-fn heap_in_use() -> usize {
+pub(super) fn heap_in_use() -> usize {
     #[repr(C)]
     #[derive(Default)]
     struct MallocStats {

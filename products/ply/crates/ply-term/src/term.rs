@@ -2092,6 +2092,15 @@ impl Term {
         Some(self.state.grid.row_rev(row))
     }
 
+    /// `row_revision` of absolute row `abs`, wherever the viewport is: a
+    /// screen row's stamp. `None` for a history row (not stamped): treat
+    /// it as dirty. The peek reads another pane's rows this way without
+    /// moving that pane's view.
+    pub fn abs_row_revision(&self, abs: u64) -> Option<u64> {
+        let row = u16::try_from(abs.checked_sub(self.state.abs_base)?).ok()?;
+        (row < self.state.grid.rows()).then(|| self.state.grid.row_rev(row))
+    }
+
     pub fn cursor_visible(&self) -> bool {
         !self.state.mode.contains(TermMode::CURSOR_HIDDEN)
     }
