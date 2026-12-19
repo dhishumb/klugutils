@@ -916,11 +916,45 @@ Frames are `u32` little-endian length + JSON, capped at 16 MiB.
 `Request { id, args, protocol }` gets `Response { id, ok, stdout,
 error, data }`. `subscribe <topic>…` gets an ack, then `IpcEvent`
 frames tagged `event`: `workspace`, `focus`, `mode`, `monitors`,
-`restore`, `config`; a subscriber whose send fails is dropped.
+`restore`, `config`.
 `PROTOCOL_VERSION` (1) bumps on any shape change to these types. A
 mismatch is an error naming both versions, never an auto-restart:
 killing the WM is worse than a stale CLI. `protocol: 0` (a hand-made
 client) is accepted.
+
+Threads and bounds. One listener thread; one thread per connection, at
+most 64 at once (a new one past that is closed at once). A request
+connection silent for 60 s is closed. A subscription has two threads:
+`pump_events` writes the events, and the connection's own thread
+blocks reading for the hang-up, so a reader that leaves is dropped at
+once (`IpcMsg::Unsubscribe`), not at the next event of its topics. The
+main thread offers each event with `try_send` to a queue of
+`SUBSCRIBER_QUEUE` (512): a full queue means the reader stopped, and
+the subscriber is dropped and its socket shut. The reader gets what was
+already on the wire, then end of file (`tatami subscribe` exits 0), and
+subscribes again.
+
+## Memory over weeks
+
+The rule (`tatami_core::idle`): every table or cache that outlives a
+step has a size bound, and what has gone unused for `UNUSED_FOR` (a
+day) is released. One sweep runs on the daemon's existing timer once
+an hour (`SWEEP_EVERY`, `Daemon::after_step` → `Reactor::sweep_idle` →
+`Platform::sweep_idle`); it adds no wake-up of its own beyond that and
+changes nothing on screen. Every clock is passed in, so tests let a day
+pass in a line.
+
+- Expected raise echoes (`raise_echo`) carry their time, expire after
+  `RAISE_ECHO_FOR`, are capped at 32, and go with their window.
+- `Reactor::forget_window` calls `Platform::forget_window`: the core's
+  forgetting is the only word a backend gets for a Chromium window
+  closed without its destroy notification. macOS's sweep also drops
+  window-table entries for unmanaged windows the window server no
+  longer lists, and app entries for dead processes it never observed.
+- X11: the sheet's glyphs (at most 2048) and fallback fonts (at most 4,
+  the main font never released) carry a last-used stamp; a sheet not on
+  screen also lets go of its pixel buffer after a day. A released glyph
+  is rasterised again when next drawn, the same pixels in the same call.
 
 ## Platform layer notes
 

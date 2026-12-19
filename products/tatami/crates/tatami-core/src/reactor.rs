@@ -214,8 +214,14 @@ const LEAVE_FULLSCREEN_TRIES: u8 = 5;
 /// like a glance.
 const PEEK_AFTER: Duration = Duration::from_millis(150);
 /// After our raise, a focus event for a parked sibling window within this
-/// long is the app activating, not the user reaching for it.
+/// long is the app activating, not the user reaching for it. It is also
+/// how long the echo of a raise is waited for (`raise_echo`): a raise
+/// that echoes nothing (the window was already the app's key window)
+/// must not swallow the user's own focus of that window later.
 const RAISE_ECHO_FOR: Duration = Duration::from_secs(1);
+/// Echoes waited for at most at once; past it the oldest goes. An
+/// accordion raises every window of its workspace in one pass.
+const RAISE_ECHO_CAP: usize = 32;
 /// Read-back deadlines after each attempt. Short, because a window that is
 /// going to refuse a size does so at once and every retry is a visible
 /// twitch; a slow app (Electron) still gets three chances.
@@ -450,8 +456,10 @@ pub struct Reactor<P: Platform> {
     /// A `WindowFocused` for a handle we don't know yet (AX sends it before
     /// `WindowCreated`); applied when the window arrives.
     pending_focus: Option<WindowHandle>,
-    /// Focus events our own z-order raises will echo; dropped once each.
-    raise_echo: Vec<WindowHandle>,
+    /// Focus events our own z-order raises will echo, with when we
+    /// raised: dropped once each, or after `RAISE_ECHO_FOR`, at most
+    /// `RAISE_ECHO_CAP`.
+    raise_echo: Vec<(WindowHandle, Instant)>,
     /// Windows on screen that we do not manage, as of the last sweep
     /// (`pick_up_missed`).
     unknown_seen: Vec<WindowHandle>,
@@ -1508,6 +1516,15 @@ impl<P: Platform> Reactor<P> {
             }
         }
         (res.map(|()| text), self.finish())
+    }
+
+    /// The hourly sweep (`idle`): echoes nobody will send, and whatever
+    /// the platform has not used for a day. Nothing on screen changes.
+    pub fn sweep_idle(&mut self, now: Instant) {
+        self.now = now;
+        self.expire_echoes();
+        let managed: Vec<WindowHandle> = self.wins.values().map(|m| m.w.handle).collect();
+        self.p.sweep_idle(now, &managed);
     }
 
     /// Which-key clock, frame-transaction verify, restore deadlines.
@@ -6304,6 +6321,8 @@ impl<P: Platform> Reactor<P> {
         let next = self.detach(id);
         let m = self.wins.remove(id).expect("live window");
         self.by_handle.remove(&m.w.handle);
+        self.raise_echo.retain(|&(h, _)| h != m.w.handle);
+        self.p.forget_window(m.w.handle);
         self.txs.retain(|t| t.win != id);
         if self.prev_focused == Some(id) {
             self.prev_focused = None;
@@ -6643,8 +6662,9 @@ impl<P: Platform> Reactor<P> {
     }
 
     fn on_window_focused(&mut self, h: WindowHandle) {
-        if let Some(i) = self.raise_echo.iter().position(|&x| x == h) {
-            self.raise_echo.swap_remove(i);
+        self.expire_echoes();
+        if let Some(i) = self.raise_echo.iter().position(|&(x, _)| x == h) {
+            self.raise_echo.remove(i);
             return;
         }
         let Some(id) = self.by_handle.get(&h).copied() else {
@@ -7013,8 +7033,20 @@ impl<P: Platform> Reactor<P> {
     /// platform reports those: that one is not the user's doing.
     fn expect_echo(&mut self, h: WindowHandle) {
         if self.p.raise_echoes() {
-            self.raise_echo.push(h);
+            self.expire_echoes();
+            if self.raise_echo.len() >= RAISE_ECHO_CAP {
+                self.raise_echo.remove(0);
+            }
+            self.raise_echo.push((h, self.now));
         }
+    }
+
+    /// An echo not heard within `RAISE_ECHO_FOR` is not coming: the
+    /// raise reached a window that was already the app's key window.
+    fn expire_echoes(&mut self) {
+        let now = self.now;
+        self.raise_echo
+            .retain(|&(_, at)| now.saturating_duration_since(at) < RAISE_ECHO_FOR);
     }
 
     fn raise_h(&mut self, h: WindowHandle) -> bool {

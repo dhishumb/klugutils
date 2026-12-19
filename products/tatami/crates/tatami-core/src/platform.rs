@@ -496,4 +496,14 @@ pub trait Platform {
     fn screen_locked(&self) -> Option<bool> {
         None
     }
+    /// The core has forgotten `w` (destroyed, its app gone, no longer in
+    /// the window server's list, closed on request): whatever the
+    /// platform keeps for it can go. Chromium and Electron skip the
+    /// destroy notification, so this is the only word a backend gets
+    /// for those.
+    fn forget_window(&mut self, _w: WindowHandle) {}
+    /// The hourly sweep (`idle`): release what has gone unused for
+    /// `idle::UNUSED_FOR`. `managed` are the windows the core still
+    /// manages; nothing of theirs is dropped here.
+    fn sweep_idle(&mut self, _now: std::time::Instant, _managed: &[WindowHandle]) {}
 }

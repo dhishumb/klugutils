@@ -1241,13 +1241,25 @@ tatami subscribe workspace focus mode     # or --all
 # {"event":"workspace_changed","monitor":"<uuid>","workspace":"3","prev":"1"}
 ```
 
+A subscription lasts as long as its reader keeps reading. One that stops
+(a bar that hung) is closed once 512 events are waiting for it, so the
+daemon never holds more for it than that; the daemon's log says so. The
+stream then ends cleanly and `tatami subscribe` exits 0, as it does when
+the daemon quits or swaps. Something that should keep listening runs it
+in a loop:
+
+```sh
+while :; do tatami subscribe workspace focus; sleep 1; done | my-bar
+```
+
 The daemon listens on a Unix socket (`$XDG_RUNTIME_DIR/tatami/sock`, else
 `~/.klugutils/data/tatami/run/sock`; `tatami socket-path` prints it). Frames are a
 4-byte little-endian length and a JSON body:
 `{"id":1,"args":["focus","left"],"protocol":1}` →
 `{"id":1,"ok":true,"stdout":"..."}`. A client built against another
 protocol version gets an error naming both; the daemon never restarts
-itself over it.
+itself over it. A connection may carry several requests, but one silent
+for 60 seconds is closed; at most 64 connections are served at once.
 
 ## Diagnostics
 

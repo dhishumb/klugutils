@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 
 use tatami_core::platform::Platform;
 use tatami_core::reactor::{Outcome, Reactor};
-use tatami_core::{KeyDisposition, PlatformEvent};
+use tatami_core::{KeyDisposition, PlatformEvent, idle};
 use tatami_protocol::{Action, DeskCmd, IpcEvent, ProfileCmd, Response, socket_path};
 use tatami_state::SavedState;
 
@@ -78,12 +78,16 @@ struct Daemon {
     tx: Sender<MainMsg>,
     /// Platform events queued by callbacks while the daemon was busy.
     pending: Rc<RefCell<VecDeque<PlatformEvent>>>,
-    subscribers: Vec<(Vec<String>, Sender<IpcEvent>)>,
+    /// At most `ipc::SUBSCRIBER_QUEUE` events each; dropped when the
+    /// reader hangs up or stops reading.
+    subscribers: Vec<ipc::Subscriber>,
     config_path: PathBuf,
     state_path: PathBuf,
     dirty_since: Option<Instant>,
     last_periodic: Instant,
     last_log_trim: Instant,
+    /// The age sweep (`tatami_core::idle`), once an hour.
+    last_sweep: Instant,
     last_saved: Vec<u8>,
     /// Automatic profiles (`[profiles] auto_every_min`).
     snapshots: snapshots::Snapshots,
@@ -316,6 +320,7 @@ fn main() {
         dirty_since: Some(now),
         last_periodic: now,
         last_log_trim: now,
+        last_sweep: now,
         last_saved: Vec::new(),
         snapshots,
         tap_installed: false,
@@ -582,7 +587,8 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
                 by_request(false);
                 let _ = reply.send(resp.unwrap_or_else(|| Response::err(0, "daemon busy")));
             }
-            MainMsg::Ipc(IpcMsg::Subscribe { topics, ack, sink }) => {
+            MainMsg::Ipc(IpcMsg::Subscribe { ack, sub }) => {
+                let topics = &sub.topics;
                 let bad: Vec<&String> = topics
                     .iter()
                     .filter(|t| !IpcEvent::TOPICS.contains(&t.as_str()))
@@ -598,8 +604,13 @@ fn drain_channel(daemon: &Rc<RefCell<Daemon>>) {
                 } else {
                     let _ = ack.send(Response::ok(0, ""));
                     if let Ok(mut d) = daemon.try_borrow_mut() {
-                        d.subscribers.push((topics, sink));
+                        d.subscribers.push(sub);
                     }
+                }
+            }
+            MainMsg::Ipc(IpcMsg::Unsubscribe(id)) => {
+                if let Ok(mut d) = daemon.try_borrow_mut() {
+                    ipc::unsubscribe(&mut d.subscribers, id);
                 }
             }
             MainMsg::ReloadConfig => reload(daemon),
@@ -1200,13 +1211,7 @@ impl Daemon {
     }
 
     fn broadcast(&mut self, ev: IpcEvent) {
-        let topic = ev.topic();
-        self.subscribers.retain(|(topics, sink)| {
-            if !topics.iter().any(|t| t == topic) {
-                return true;
-            }
-            sink.send(ev.clone()).is_ok()
-        });
+        ipc::broadcast(&mut self.subscribers, &ev);
     }
 
     /// Timer re-arm and autosave, after every step.
@@ -1236,6 +1241,15 @@ impl Daemon {
             trim_log();
         } else {
             due = Some(due.map_or(trim, |d| d.min(trim)));
+        }
+        // The age rule (`tatami_core::idle`): once an hour, what has not
+        // been used for a day is released. No timer of its own.
+        let sweep = self.last_sweep + idle::SWEEP_EVERY;
+        if sweep <= now {
+            self.last_sweep = now;
+            self.reactor.sweep_idle(now);
+        } else {
+            due = Some(due.map_or(sweep, |d| d.min(sweep)));
         }
         self.snapshot_if_due(now);
         if let Some(t) = self.snapshots.due() {

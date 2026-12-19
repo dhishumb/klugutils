@@ -11,7 +11,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use tatami_protocol::{
-    IpcEvent, PROTOCOL_VERSION, Request, Response, read_frame, socket_path, write_frame,
+    FrameError, IpcEvent, PROTOCOL_VERSION, Request, Response, read_frame, socket_path, write_frame,
 };
 
 const VERSION: &str = tatami_protocol::VERSION;
@@ -308,7 +308,14 @@ fn subscribe(args: Vec<String>) -> ExitCode {
                     return ExitCode::SUCCESS; // reader went away (pipe closed)
                 }
             }
+            // The daemon ended the stream: it quit, or this reader fell
+            // `SUBSCRIBER_QUEUE` events behind and was closed, possibly
+            // in the middle of a frame. Either way the stream is over and
+            // a new `tatami subscribe` starts a fresh one.
             Ok(None) => return ExitCode::SUCCESS,
+            Err(FrameError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return ExitCode::SUCCESS;
+            }
             Err(e) => return fail(&format!("recv: {e}")),
         }
     }

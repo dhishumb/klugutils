@@ -6,6 +6,46 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.2.0] — 2026-12-19
+
+### Fixed
+
+- Nothing the daemon keeps in memory is held for more than a day unused,
+  and nothing grows without a bound. `tatamid` runs for weeks, and a few
+  of its tables only ever grew:
+  - A subscriber that stayed connected but stopped reading (a status bar
+    that hung) had every event queued for it, without limit. Each
+    subscriber now has room for 512 events; a full queue means the
+    reader stopped, and it is closed with a line in the log. The stream
+    ends cleanly, `tatami subscribe` exits 0 (a frame cut short by the
+    close is no longer a `recv:` error), and the reader can subscribe
+    again; the user guide shows the loop. A reader that hangs up is now
+    let go at once, not at the next event of its topics.
+  - A socket connection that sent nothing kept its thread for good. A
+    request connection silent for 60 seconds is now closed, and at most
+    64 connections are served at once.
+  - macOS: a raise of a window that was already its app's key window
+    echoes no focus event, and the echo Tatami waited for stayed waiting
+    until it swallowed the user's own next focus of that window, however
+    much later. An echo is now waited for one second, at most 32 at a
+    time, and not at all once its window is gone.
+  - macOS: the platform's table of windows kept an entry for every
+    window Chromium and Electron closed without the destroy notification
+    until the app quit, and one for every app ever asked about. A window
+    the core forgets is now dropped from it at once, and an hourly sweep
+    drops entries for windows the window server no longer lists and for
+    processes that are gone.
+  - Linux: every glyph the key sheet ever drew, and every fallback font
+    it loaded for a character its own font lacks (a CJK window title
+    loads tens of megabytes), stayed for the life of the session. Glyphs
+    and fallback fonts unused for a day are released, at most 2048
+    glyphs and 4 fallback fonts are kept, and a sheet not shown for a
+    day lets go of its pixels. A released glyph is drawn again the same,
+    in the same call.
+
+  The sweep runs on the daemon's existing timer once an hour and changes
+  nothing on screen.
+
 ## [3.1.3] - 2026-12-14
 
 ### Fixed

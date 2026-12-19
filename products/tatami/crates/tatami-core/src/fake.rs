@@ -112,6 +112,10 @@ struct State {
     window_scans: usize,
     /// What `screen_locked` answers.
     locked: Option<bool>,
+    /// Windows the core told us it forgot (`forget_window`), in order.
+    forgotten: Vec<WindowHandle>,
+    /// Each `sweep_idle`: when, and the windows the core still manages.
+    sweeps: Vec<(std::time::Instant, Vec<WindowHandle>)>,
 }
 
 impl State {
@@ -466,6 +470,16 @@ impl FakePlatform {
     pub fn take_events(&self) -> Vec<PlatformEvent> {
         std::mem::take(&mut self.st.borrow_mut().events)
     }
+
+    /// The windows `forget_window` was called for, oldest first.
+    pub fn forgotten(&self) -> Vec<WindowHandle> {
+        self.st.borrow().forgotten.clone()
+    }
+
+    /// The `sweep_idle` calls so far.
+    pub fn sweeps(&self) -> Vec<(std::time::Instant, Vec<WindowHandle>)> {
+        self.st.borrow().sweeps.clone()
+    }
 }
 
 impl Platform for FakePlatform {
@@ -755,6 +769,14 @@ impl Platform for FakePlatform {
 
     fn set_key_scope(&mut self, scope: &crate::KeyScope, _leader: tatami_keymap::Mods) {
         self.st.get_mut().key_scope = Some(scope.clone());
+    }
+
+    fn forget_window(&mut self, w: WindowHandle) {
+        self.st.get_mut().forgotten.push(w);
+    }
+
+    fn sweep_idle(&mut self, now: std::time::Instant, managed: &[WindowHandle]) {
+        self.st.get_mut().sweeps.push((now, managed.to_vec()));
     }
 }
 

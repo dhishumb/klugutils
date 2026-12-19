@@ -1694,6 +1694,92 @@ fn accordion_raises_back_to_front_with_the_focused_window_last() {
 }
 
 #[test]
+fn a_raise_that_never_echoes_does_not_swallow_a_later_focus() {
+    // A raise of the window that is already its app's key window echoes
+    // nothing on macOS. The echo it was expected to cause must not stay
+    // waiting, or the user's own focus of that window, any time later,
+    // is taken for it and dropped.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.a", "b", 300.0),
+            win("com.a", "c", 600.0),
+        ],
+    );
+    // The platform's own focus is on c, so the accordion's raise of c
+    // below echoes nothing.
+    t.fake().raise(h[2]).unwrap();
+    t.pump();
+    t.focus(h[0]);
+    t.ok("layout h_accordion");
+    assert_eq!(t.focused(), Some(h[0]));
+    // A click on c, later.
+    t.elapse(Duration::from_secs(2));
+    t.focus(h[2]);
+    assert_eq!(
+        t.focused(),
+        Some(h[2]),
+        "the user's focus of c was taken for the echo of a raise long past"
+    );
+}
+
+#[test]
+fn echoes_waited_for_are_capped_and_go_with_their_window() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    for _ in 0..(3 * super::RAISE_ECHO_CAP) {
+        t.r.expect_echo(h[1]);
+    }
+    assert_eq!(t.r.raise_echo.len(), super::RAISE_ECHO_CAP);
+    t.fake().remove_window(h[1]);
+    t.pump();
+    assert!(
+        t.r.raise_echo.is_empty(),
+        "a closed window's echoes are not waited for"
+    );
+    assert_eq!(t.fake().forgotten(), [h[1]]);
+}
+
+#[test]
+fn a_window_that_vanishes_unannounced_is_forgotten_by_the_platform_too() {
+    // Chromium and Electron skip the destroy notification: the core's
+    // forgetting is the only word the backend gets to drop its entry.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.fake().vanish_window(h[1]);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&h[1]));
+    assert_eq!(t.fake().forgotten(), [h[1]]);
+}
+
+#[test]
+fn the_idle_sweep_drops_stale_echoes_and_hands_the_platform_what_it_manages() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 500.0)],
+    );
+    t.r.expect_echo(h[0]);
+    // Within the echo's window the sweep leaves it alone.
+    t.r.sweep_idle(t.now);
+    assert_eq!(t.r.raise_echo.len(), 1);
+    t.now += crate::idle::SWEEP_EVERY;
+    t.r.sweep_idle(t.now);
+    assert!(t.r.raise_echo.is_empty());
+    let sweeps = t.fake().sweeps();
+    assert_eq!(sweeps.len(), 2);
+    let (at, mut managed) = sweeps[1].clone();
+    managed.sort_by_key(|w| w.0);
+    assert_eq!(at, t.now);
+    assert_eq!(managed, h);
+}
+
+#[test]
 fn fullscreen_fills_the_visible_rect_and_toggles_back() {
     let (mut t, h) = setup(
         vec![mon("m1", 0.0)],

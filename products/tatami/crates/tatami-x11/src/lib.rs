@@ -250,6 +250,13 @@ impl Platform for X11Platform {
 
     fn set_menu(&mut self, _items: &[MenuItem]) {}
 
+    /// The window table is the server's own list (a window goes with its
+    /// `DestroyNotify` or `UnmapNotify`), so `forget_window` has nothing
+    /// to do here; the sheet's pixels and text caches age out.
+    fn sweep_idle(&mut self, now: std::time::Instant, _managed: &[WindowHandle]) {
+        self.sh.overlay.borrow_mut().sweep(now);
+    }
+
     fn mouse_location(&self) -> Option<Point> {
         let p = self
             .sh

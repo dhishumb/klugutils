@@ -1,23 +1,59 @@
 //! The Unix socket server. One listener thread, one thread per connection,
 //! std only. A connection thread never touches window-manager state: it
 //! parses a frame, hands the request to the main thread through the channel
-//! and blocks until the reply comes back. Subscriptions hand over a sender
-//! instead and the main thread pushes events into it.
+//! and blocks until the reply comes back. Subscriptions hand over a
+//! `Subscriber` instead and the main thread pushes events into it.
+//!
+//! Nothing here grows with time (`tatami_core::idle`): at most
+//! `MAX_CONNS` connections at once, a request connection silent for
+//! `IDLE_CONN` is closed, and a subscriber holds at most
+//! `SUBSCRIBER_QUEUE` events; one that stops reading is closed.
 //!
 //! The socket grants control of every window, so the directory is 0700, the
 //! socket 0600, and the peer's uid must match ours.
 
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::net::Shutdown;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, sync_channel};
 use std::thread;
+use std::time::Duration;
 
-use tatami_protocol::{IpcEvent, PROTOCOL_VERSION, Request, Response, read_frame, write_frame};
+use tatami_protocol::{
+    FrameError, IpcEvent, PROTOCOL_VERSION, Request, Response, read_frame, write_frame,
+};
+
+/// Events waiting for one subscriber, at most. A reader that keeps up
+/// never has more than the handful one step sends; one with this many
+/// waiting has stopped reading (a hung bar), and is closed rather than
+/// queued for without end.
+pub const SUBSCRIBER_QUEUE: usize = 512;
+/// A request connection that sends nothing for this long is closed and
+/// its thread ends. The CLI sends its request at once.
+const IDLE_CONN: Duration = Duration::from_secs(60);
+/// Connections served at once, requests and subscriptions together; a
+/// new one past it is closed at once.
+const MAX_CONNS: usize = 64;
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    queue: usize,
+    idle: Duration,
+    conns: usize,
+}
+
+impl Limits {
+    const DEFAULT: Limits = Limits {
+        queue: SUBSCRIBER_QUEUE,
+        idle: IDLE_CONN,
+        conns: MAX_CONNS,
+    };
+}
 
 /// What a connection thread asks the main thread to do.
 pub enum IpcMsg {
@@ -25,13 +61,78 @@ pub enum IpcMsg {
         req: Request,
         reply: SyncSender<Response>,
     },
-    /// `subscribe <topics>`: the main thread keeps `sink` and sends matching
-    /// events until it fails (reader gone).
+    /// `subscribe <topics>`: the main thread keeps `sub` and offers it
+    /// every event of its topics (`broadcast`).
     Subscribe {
-        topics: Vec<String>,
         ack: SyncSender<Response>,
-        sink: Sender<IpcEvent>,
+        sub: Subscriber,
     },
+    /// The subscriber's reader hung up, or its socket failed: drop it
+    /// now, not at the next event of its topics.
+    Unsubscribe(u64),
+}
+
+/// One `subscribe` connection, as the main thread holds it.
+pub struct Subscriber {
+    pub id: u64,
+    pub topics: Vec<String>,
+    sink: SyncSender<IpcEvent>,
+    /// The connection itself, to close it when the reader is dropped.
+    conn: UnixStream,
+}
+
+impl Subscriber {
+    /// End the stream: the reader gets what is already on the wire, then
+    /// end of file, and can subscribe again.
+    fn close(&self) {
+        let _ = self.conn.shutdown(Shutdown::Both);
+    }
+}
+
+static NEXT_SUBSCRIBER: AtomicU64 = AtomicU64::new(1);
+
+/// Offer `ev` to every subscriber of its topic. One whose reader is gone
+/// is dropped; one with `SUBSCRIBER_QUEUE` events already waiting is not
+/// reading, and is dropped with its socket closed, so nothing it misses
+/// piles up here.
+pub fn broadcast(subs: &mut Vec<Subscriber>, ev: &IpcEvent) {
+    let topic = ev.topic();
+    subs.retain(|s| {
+        if !s.topics.iter().any(|t| t == topic) {
+            return true;
+        }
+        match s.sink.try_send(ev.clone()) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(
+                    subscriber = s.id,
+                    topics = %s.topics.join(","),
+                    "a subscriber stopped reading with its queue full; closed (it can subscribe again)"
+                );
+                s.close();
+                false
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                tracing::debug!(subscriber = s.id, "subscriber gone");
+                s.close();
+                false
+            }
+        }
+    });
+}
+
+/// `IpcMsg::Unsubscribe`: the reader hung up.
+pub fn unsubscribe(subs: &mut Vec<Subscriber>, id: u64) {
+    subs.retain(|s| s.id != id);
+}
+
+/// One connection being served: counted while its thread lives.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Pokes the main run loop so it drains the channel; the platform layer
@@ -51,6 +152,16 @@ pub struct IpcServer {
 impl IpcServer {
     /// Bind and start accepting. Fails if another daemon holds the socket.
     pub fn start(path: PathBuf, tx: Sender<crate::MainMsg>, wake: Waker) -> io::Result<IpcServer> {
+        Self::start_with(path, tx, wake, Limits::DEFAULT, Arc::default())
+    }
+
+    fn start_with(
+        path: PathBuf,
+        tx: Sender<crate::MainMsg>,
+        wake: Waker,
+        limits: Limits,
+        live: Arc<AtomicUsize>,
+    ) -> io::Result<IpcServer> {
         if let Some(dir) = path.parent() {
             tatami_protocol::private::create_dir(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
@@ -70,7 +181,7 @@ impl IpcServer {
         }
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        Self::serve_on(listener, path, tx, wake)
+        Self::serve_on(listener, path, tx, wake, limits, live)
     }
 
     /// Serve on the listener a previous image handed over as standard
@@ -87,7 +198,7 @@ impl IpcServer {
                 path.display()
             )));
         }
-        Self::serve_on(listener, path, tx, wake)
+        Self::serve_on(listener, path, tx, wake, Limits::DEFAULT, Arc::default())
     }
 
     /// The listening socket itself, to pass to the next image.
@@ -120,6 +231,8 @@ impl IpcServer {
         path: PathBuf,
         tx: Sender<crate::MainMsg>,
         wake: Waker,
+        limits: Limits,
+        live: Arc<AtomicUsize>,
     ) -> io::Result<IpcServer> {
         #[cfg(target_os = "linux")]
         let keep = listener.try_clone()?;
@@ -127,6 +240,8 @@ impl IpcServer {
         thread::Builder::new()
             .name("tatami-ipc".into())
             .spawn(move || {
+                // Said once per run of refusals, not once per connection.
+                let mut refusing = false;
                 for conn in listener.incoming() {
                     match conn {
                         Ok(stream) => {
@@ -134,11 +249,26 @@ impl IpcServer {
                                 tracing::warn!("rejecting socket client with a different uid");
                                 continue;
                             }
+                            if live.load(Ordering::SeqCst) >= limits.conns {
+                                if !std::mem::replace(&mut refusing, true) {
+                                    tracing::warn!(
+                                        "{} socket connections open at once; closing new ones until some end",
+                                        limits.conns
+                                    );
+                                }
+                                continue;
+                            }
+                            refusing = false;
+                            live.fetch_add(1, Ordering::SeqCst);
+                            let counted = Live(live.clone());
                             let tx = tx.clone();
                             let wake = wake.clone();
-                            let _ = thread::Builder::new()
-                                .name("tatami-conn".into())
-                                .spawn(move || serve(stream, tx, wake));
+                            let _ = thread::Builder::new().name("tatami-conn".into()).spawn(
+                                move || {
+                                    let _counted = counted;
+                                    serve(stream, tx, wake, limits);
+                                },
+                            );
                         }
                         Err(e) => {
                             tracing::warn!("accept failed: {e}");
@@ -192,11 +322,24 @@ pub fn settle(limit: std::time::Duration) {
     }
 }
 
-fn serve(mut stream: UnixStream, tx: Sender<crate::MainMsg>, wake: Waker) {
+fn serve(mut stream: UnixStream, tx: Sender<crate::MainMsg>, wake: Waker, limits: Limits) {
+    // A request client sends its frame at once and reads the answer; one
+    // silent for `idle` either way is gone or stuck, and its thread ends.
+    let _ = stream.set_read_timeout(Some(limits.idle));
+    let _ = stream.set_write_timeout(Some(limits.idle));
     loop {
         let req: Request = match read_frame(&mut stream) {
             Ok(Some(r)) => r,
             Ok(None) => return,
+            Err(FrameError::Io(e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                tracing::debug!("socket client idle for {:?}; closed", limits.idle);
+                return;
+            }
             Err(e) => {
                 tracing::debug!("client frame error: {e}");
                 return;
@@ -214,33 +357,7 @@ fn serve(mut stream: UnixStream, tx: Sender<crate::MainMsg>, wake: Waker) {
             return;
         }
         if req.args.first().map(String::as_str) == Some("subscribe") {
-            let (ack_tx, ack_rx) = sync_channel(1);
-            let (sink_tx, sink_rx) = std::sync::mpsc::channel();
-            let mut topics = req.args[1..].to_vec();
-            if topics.iter().any(|t| t == "--all") {
-                topics = IpcEvent::TOPICS.iter().map(|s| s.to_string()).collect();
-            }
-            if tx
-                .send(
-                    IpcMsg::Subscribe {
-                        topics,
-                        ack: ack_tx,
-                        sink: sink_tx,
-                    }
-                    .into(),
-                )
-                .is_err()
-            {
-                return;
-            }
-            wake();
-            let Ok(mut ack) = ack_rx.recv() else { return };
-            ack.id = req.id;
-            let ok = ack.ok;
-            if write_frame(&mut stream, &ack).is_err() || !ok {
-                return;
-            }
-            pump_events(stream, sink_rx);
+            subscribe(stream, &req, &tx, &wake, limits.queue);
             return;
         }
         let (reply_tx, reply_rx) = sync_channel(1);
@@ -269,15 +386,81 @@ fn serve(mut stream: UnixStream, tx: Sender<crate::MainMsg>, wake: Waker) {
     }
 }
 
-/// Forward events until the reader hangs up. Dropping `rx` is how the main
-/// thread learns the subscriber is gone: its next `send` fails and it
-/// removes the sink.
+/// A `subscribe` connection from the request to its end. Events are
+/// written by a thread of their own (`pump_events`); this one waits for
+/// the reader to hang up, which a subscriber does by closing its end (it
+/// sends nothing more), and tells the main thread at once, so a reader
+/// that went away is not kept until an event of its topics comes.
+fn subscribe(
+    mut stream: UnixStream,
+    req: &Request,
+    tx: &Sender<crate::MainMsg>,
+    wake: &Waker,
+    queue: usize,
+) {
+    let mut topics = req.args[1..].to_vec();
+    if topics.iter().any(|t| t == "--all") {
+        topics = IpcEvent::TOPICS.iter().map(|s| s.to_string()).collect();
+    }
+    let (Ok(conn), Ok(writer)) = (stream.try_clone(), stream.try_clone()) else {
+        return;
+    };
+    let id = NEXT_SUBSCRIBER.fetch_add(1, Ordering::Relaxed);
+    let (ack_tx, ack_rx) = sync_channel(1);
+    let (sink, events) = sync_channel(queue);
+    let sub = Subscriber {
+        id,
+        topics,
+        sink,
+        conn,
+    };
+    if tx
+        .send(IpcMsg::Subscribe { ack: ack_tx, sub }.into())
+        .is_err()
+    {
+        return;
+    }
+    wake();
+    let Ok(mut ack) = ack_rx.recv() else { return };
+    ack.id = req.id;
+    let ok = ack.ok;
+    if write_frame(&mut stream, &ack).is_err() || !ok {
+        let _ = tx.send(IpcMsg::Unsubscribe(id).into());
+        wake();
+        return;
+    }
+    // From here the stream is held as long as the reader wants it.
+    let _ = stream.set_read_timeout(None);
+    let _ = stream.set_write_timeout(None);
+    let pump = thread::Builder::new()
+        .name("tatami-sub".into())
+        .spawn(move || pump_events(writer, events));
+    if pump.is_ok() {
+        let mut buf = [0u8; 256];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = stream.shutdown(Shutdown::Both);
+    let _ = tx.send(IpcMsg::Unsubscribe(id).into());
+    wake();
+}
+
+/// Forward events until the main thread drops the subscriber or a write
+/// fails. Either way the socket is shut, which ends the wait in
+/// `subscribe` and tells the reader the stream is over.
 fn pump_events(mut stream: UnixStream, rx: Receiver<IpcEvent>) {
     for ev in rx {
         if write_frame(&mut stream, &ev).is_err() {
-            return;
+            break;
         }
     }
+    let _ = stream.shutdown(Shutdown::Both);
 }
 
 pub(crate) fn unsafe_geteuid() -> u32 {
@@ -353,14 +536,16 @@ mod tests {
                             break;
                         }
                     }
-                    IpcMsg::Subscribe { topics, ack, sink } => {
+                    IpcMsg::Subscribe { ack, sub } => {
                         ack.send(Response::ok(0, "")).unwrap();
-                        sink.send(IpcEvent::ModeChanged {
-                            mode: Some(topics.join(",")),
-                        })
-                        .unwrap();
-                        sinks.push(sink);
+                        sub.sink
+                            .send(IpcEvent::ModeChanged {
+                                mode: Some(sub.topics.join(",")),
+                            })
+                            .unwrap();
+                        sinks.push(sub);
                     }
+                    IpcMsg::Unsubscribe(_) => {}
                 }
             }
         });
@@ -436,6 +621,259 @@ mod tests {
         let r: Response = read_frame(&mut c).unwrap().unwrap();
         assert!(!r.ok);
         assert!(r.error.contains("protocol mismatch"));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    const WAIT: Duration = Duration::from_secs(10);
+
+    fn server(
+        tag: &str,
+        limits: Limits,
+    ) -> (
+        IpcServer,
+        PathBuf,
+        Receiver<crate::MainMsg>,
+        Arc<AtomicUsize>,
+    ) {
+        let path = tmp_sock(tag);
+        let (tx, rx) = channel();
+        let live = Arc::new(AtomicUsize::new(0));
+        let s =
+            IpcServer::start_with(path.clone(), tx, Arc::new(|| {}), limits, live.clone()).unwrap();
+        (s, path, rx, live)
+    }
+
+    fn subscribe_to(path: &PathBuf, topic: &str) -> UnixStream {
+        let mut s = UnixStream::connect(path).unwrap();
+        let req = Request {
+            id: 1,
+            args: vec!["subscribe".into(), topic.into()],
+            protocol: PROTOCOL_VERSION,
+        };
+        write_frame(&mut s, &req).unwrap();
+        s
+    }
+
+    /// What the main thread does with a `subscribe`: ack it and keep it.
+    fn accept(rx: &Receiver<crate::MainMsg>, subs: &mut Vec<Subscriber>) -> u64 {
+        match rx.recv_timeout(WAIT) {
+            Ok(crate::MainMsg::Ipc(IpcMsg::Subscribe { ack, sub })) => {
+                ack.send(Response::ok(0, "")).unwrap();
+                let id = sub.id;
+                subs.push(sub);
+                id
+            }
+            _ => panic!("no subscribe reached the main thread"),
+        }
+    }
+
+    /// The next `Unsubscribe` within `limit`, if one comes.
+    fn unsubscribed(rx: &Receiver<crate::MainMsg>, limit: Duration) -> Option<u64> {
+        let until = std::time::Instant::now() + limit;
+        loop {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(crate::MainMsg::Ipc(IpcMsg::Unsubscribe(id))) => return Some(id),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+
+    fn wait_for(cond: impl Fn() -> bool) -> bool {
+        let until = std::time::Instant::now() + WAIT;
+        while std::time::Instant::now() < until {
+            if cond() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        cond()
+    }
+
+    /// Resident memory of this process (Linux's `statm`, 4 KiB pages).
+    #[cfg(target_os = "linux")]
+    fn rss_bytes() -> usize {
+        let statm = fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
+        pages * 4096
+    }
+
+    #[test]
+    fn a_subscriber_that_stops_reading_is_dropped_at_the_bound_and_closed_cleanly() {
+        let (_server, path, rx, live) = server("c", Limits::DEFAULT);
+        let mut s = subscribe_to(&path, "config");
+        let mut subs = Vec::new();
+        let id = accept(&rx, &mut subs);
+        let ack: Response = read_frame(&mut s).unwrap().unwrap();
+        assert!(ack.ok);
+        // The reader stops reading (a hung bar) and the daemon keeps
+        // sending: it is dropped once its queue is full, and the daemon
+        // never holds more than the queue for it.
+        let ev = IpcEvent::ConfigReloaded {
+            ok: true,
+            message: "x".repeat(200),
+        };
+        #[cfg(target_os = "linux")]
+        let rss0 = rss_bytes();
+        let mut offered = 0usize;
+        while !subs.is_empty() && offered < 1_000_000 {
+            broadcast(&mut subs, &ev);
+            offered += 1;
+        }
+        assert!(
+            subs.is_empty(),
+            "a reader that stopped reading is still kept after {offered} events"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let grew = rss_bytes().saturating_sub(rss0);
+            assert!(
+                grew < 32 << 20,
+                "memory grew {grew} bytes for a reader that stopped"
+            );
+        }
+        // Its end is clean: what was already on the wire, then end of
+        // file (a frame cut short counts as the end), which `tatami
+        // subscribe` exits on, to be started again.
+        s.set_read_timeout(Some(WAIT)).unwrap();
+        let mut got = 0usize;
+        loop {
+            match read_frame::<_, IpcEvent>(&mut s) {
+                Ok(Some(e)) => {
+                    assert_eq!(e, ev);
+                    got += 1;
+                }
+                Ok(None) => break,
+                Err(FrameError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                Err(e) => panic!("the stream did not end: {e}"),
+            }
+        }
+        // Everything offered either reached the socket or waited in the
+        // queue (plus the one refused, plus one cut short at the close).
+        assert!(
+            offered <= got + SUBSCRIBER_QUEUE + 2,
+            "offered {offered}, delivered {got}: more than the queue was held"
+        );
+        assert_eq!(unsubscribed(&rx, WAIT), Some(id));
+        assert!(
+            wait_for(|| live.load(Ordering::SeqCst) == 0),
+            "the connection's thread ended"
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_reader_that_keeps_up_loses_nothing() {
+        let (_server, path, rx, _live) = server("d", Limits::DEFAULT);
+        let mut s = subscribe_to(&path, "restore");
+        let mut subs = Vec::new();
+        accept(&rx, &mut subs);
+        let ack: Response = read_frame(&mut s).unwrap().unwrap();
+        assert!(ack.ok);
+        // Far more than one step sends (a handful), and within the queue.
+        let burst = 200;
+        let total = 20 * burst;
+        let seen = Arc::new(AtomicUsize::new(0));
+        let seen2 = seen.clone();
+        let reader = thread::spawn(move || {
+            let mut got = Vec::new();
+            while let Ok(Some(IpcEvent::Restore { pending, .. })) = read_frame(&mut s) {
+                got.push(pending);
+                seen2.fetch_add(1, Ordering::SeqCst);
+                if got.len() == total {
+                    break;
+                }
+            }
+            got
+        });
+        // Bursts, each read before the next: nothing may be lost or cut off.
+        for b in 0..20 {
+            for i in 0..burst {
+                broadcast(
+                    &mut subs,
+                    &IpcEvent::Restore {
+                        pending: b * burst + i,
+                        total,
+                    },
+                );
+            }
+            assert_eq!(subs.len(), 1, "a reader keeping up was dropped");
+            assert!(wait_for(|| seen.load(Ordering::SeqCst) == (b + 1) * burst));
+        }
+        assert_eq!(reader.join().unwrap(), (0..total).collect::<Vec<_>>());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_reader_that_hangs_up_is_reaped_without_waiting_for_an_event() {
+        let (_server, path, rx, live) = server("e", Limits::DEFAULT);
+        let mut s = subscribe_to(&path, "mode");
+        let mut subs = Vec::new();
+        let id = accept(&rx, &mut subs);
+        let ack: Response = read_frame(&mut s).unwrap().unwrap();
+        assert!(ack.ok);
+        assert_eq!(
+            unsubscribed(&rx, Duration::from_millis(200)),
+            None,
+            "a connected reader was let go"
+        );
+        drop(s);
+        assert_eq!(unsubscribed(&rx, WAIT), Some(id));
+        unsubscribe(&mut subs, id);
+        assert!(subs.is_empty());
+        assert!(wait_for(|| live.load(Ordering::SeqCst) == 0));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn an_idle_request_connection_is_closed_and_its_thread_ends() {
+        let limits = Limits {
+            idle: Duration::from_millis(200),
+            ..Limits::DEFAULT
+        };
+        let (_server, path, _rx, live) = server("f", limits);
+        let mut c = UnixStream::connect(&path).unwrap();
+        assert!(wait_for(|| live.load(Ordering::SeqCst) == 1));
+        c.set_read_timeout(Some(WAIT)).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(c.read(&mut b).unwrap(), 0, "closed by the daemon");
+        assert!(wait_for(|| live.load(Ordering::SeqCst) == 0));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn connections_past_the_cap_are_closed_at_once() {
+        let limits = Limits {
+            conns: 2,
+            ..Limits::DEFAULT
+        };
+        let (_server, path, rx, live) = server("g", limits);
+        let a = UnixStream::connect(&path).unwrap();
+        let _b = UnixStream::connect(&path).unwrap();
+        assert!(wait_for(|| live.load(Ordering::SeqCst) == 2));
+        let mut c = UnixStream::connect(&path).unwrap();
+        c.set_read_timeout(Some(WAIT)).unwrap();
+        let mut b = [0u8; 1];
+        assert_eq!(c.read(&mut b).unwrap(), 0, "the third was closed");
+        // One ends, and a new one is served again.
+        drop(a);
+        assert!(wait_for(|| live.load(Ordering::SeqCst) == 1));
+        let mut d = UnixStream::connect(&path).unwrap();
+        let req = Request {
+            id: 4,
+            args: vec!["ping".into()],
+            protocol: PROTOCOL_VERSION,
+        };
+        write_frame(&mut d, &req).unwrap();
+        match rx.recv_timeout(WAIT) {
+            Ok(crate::MainMsg::Ipc(IpcMsg::Request { reply, .. })) => {
+                reply.send(Response::ok(0, "pong")).unwrap();
+            }
+            _ => panic!("the request did not reach the main thread"),
+        }
+        let r: Response = read_frame(&mut d).unwrap().unwrap();
+        assert_eq!((r.id, r.stdout.as_str()), (4, "pong"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

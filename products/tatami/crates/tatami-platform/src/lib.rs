@@ -505,4 +505,48 @@ impl Platform for MacPlatform {
     fn screen_locked(&self) -> Option<bool> {
         apps::screen_locked()
     }
+
+    fn forget_window(&mut self, w: WindowHandle) {
+        self.shared.windows.borrow_mut().remove(&w);
+    }
+
+    /// The tables hold an AX element for every window and app ever
+    /// asked about, managed or not (a panel, a popover, the app owning
+    /// the menu bar). An entry goes when its window is no longer in the
+    /// window server's list, or its process is gone: Chromium and
+    /// Electron skip the destroy notification, and an app we never
+    /// observed sends no terminate we act on. A managed window is never
+    /// dropped here (the core forgets it, then `forget_window`); a list
+    /// with none of our entries in it is not answering about us and is
+    /// not believed. Anything dropped by mistake is tracked again by the
+    /// next event or scan that names it.
+    fn sweep_idle(&mut self, _now: std::time::Instant, managed: &[WindowHandle]) {
+        let live: std::collections::HashSet<u64> = apps::all_windows()
+            .into_iter()
+            .map(|w| u64::from(w.id))
+            .collect();
+        {
+            let mut ws = self.shared.windows.borrow_mut();
+            if !live.is_empty() && ws.keys().any(|h| live.contains(&h.0)) {
+                let before = ws.len();
+                ws.retain(|h, _| managed.contains(h) || live.contains(&h.0));
+                if ws.len() != before {
+                    tracing::debug!(
+                        dropped = before - ws.len(),
+                        kept = ws.len(),
+                        "window table: entries for windows no longer listed dropped"
+                    );
+                }
+            }
+        }
+        let mut apps = self.shared.apps.borrow_mut();
+        let before = apps.len();
+        apps.retain(|&pid, e| e.observer.is_some() || self.app_alive(pid));
+        if apps.len() != before {
+            tracing::debug!(
+                dropped = before - apps.len(),
+                "app table: entries for processes gone dropped"
+            );
+        }
+    }
 }

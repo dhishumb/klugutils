@@ -9,9 +9,9 @@
 
 use std::time::{Duration, Instant};
 
-use tatami_core::info;
 use tatami_core::sheet::{COLORS, Layout, Style, compose};
 use tatami_core::{MonitorInfo, OverlayContent};
+use tatami_core::{idle, info};
 use tatami_protocol::Rect;
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::xproto::{
@@ -43,9 +43,13 @@ struct Sheet {
     gc: Gcontext,
     depth: u8,
     ty: Type,
+    /// The pixels last sent, kept for an expose while the sheet is up:
+    /// up to a third of the monitor at four bytes a pixel.
     image: Vec<u8>,
     size: (u16, u16),
     hits: Hits,
+    /// Last drawn.
+    used: Instant,
 }
 
 #[derive(Default)]
@@ -238,7 +242,21 @@ impl Sheet {
             image: Vec::new(),
             size: (0, 0),
             hits: Hits::default(),
+            used: Instant::now(),
         }))
+    }
+
+    /// Not on screen and not drawn for a day: its pixels and the text
+    /// it has not used go (`tatami_core::idle`). The next show draws it
+    /// whole, as it always does.
+    fn sweep(&mut self, up: bool, now: Instant) {
+        if up {
+            return;
+        }
+        if idle::unused(self.used, now) && self.image.capacity() > 0 {
+            self.image = Vec::new();
+        }
+        self.ty.sweep(now);
     }
 
     fn render(
@@ -247,6 +265,9 @@ impl Sheet {
         content: &OverlayContent,
         monitor: &MonitorInfo,
     ) -> XResult<()> {
+        let now = Instant::now();
+        self.used = now;
+        self.ty.at(now);
         let vis = monitor.visible;
         let (cw, lh) = (self.ty.cell_w, self.ty.line_h);
         let cols_chars = ((vis.w * 0.9 - 2.0 * PAD as f64) / cw as f64).max(1.0) as usize;
@@ -452,6 +473,19 @@ impl Overlay {
             && let Some(s) = &self.pill.sheet
         {
             let _ = sh.conn.unmap_window(s.win);
+        }
+    }
+
+    /// The hourly sweep (`tatami_core::idle`). A sheet on screen is in
+    /// use, whatever its stamps say, and is left alone.
+    pub fn sweep(&mut self, now: Instant) {
+        let up = self.last.is_some();
+        if let Some(s) = self.sheet.as_mut() {
+            s.sweep(up, now);
+        }
+        let up = self.pill.up;
+        if let Some(s) = self.pill.sheet.as_mut() {
+            s.sweep(up, now);
         }
     }
 
