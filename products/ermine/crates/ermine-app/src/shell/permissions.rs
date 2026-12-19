@@ -51,9 +51,10 @@ wrap_permission_handler! {
             tracing::info!(origin, prompt_id, requested_permissions, "permission prompt");
             let Some(cb) = callback else { return 0 };
             match prompt_action(requested_permissions) {
-                // A device API Ermine has no UI for: no prompt, no setting.
+                // A device API or Local Network Access, which Ermine has no UI for: no
+                // prompt, no setting (Alloy's default would leave the request waiting).
                 PromptAction::Deny => {
-                    tracing::info!(origin, requested_permissions, "device permission denied");
+                    tracing::info!(origin, requested_permissions, "permission denied (no prompt for it)");
                     cb.cont(PermissionRequestResult::DENY);
                     return 1;
                 }

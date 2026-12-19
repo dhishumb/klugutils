@@ -123,6 +123,14 @@ What it checks, in order:
 - `devices.html`: WebUSB, WebHID, Web Serial and Web Bluetooth are absent or refused at
   once, MIDI sysex is denied without a prompt; `frames.html`: a web page cannot frame
   `ermine://bookmarks` or navigate to `qute://version`.
+- Paste into the command line (xdotool and xclip): `:open ` then Ctrl+V or Ctrl+Shift+V
+  pastes the clipboard, Shift+Insert the primary selection; a paste with line breaks
+  runs nothing until Return, and a URL broken over two lines comes back whole;
+  `<Ctrl-C>` stays `completion-item-yank`.
+- A loopback sign-in (`tools/testserver/loopback.py`, the shape of `claude /login`): a
+  second `ermine URL` hands the consent page over, a form post answered with a 302 and a
+  script's `location.href` each send the tab to `http://localhost:PORT/callback`; the
+  listener gets `code` and `state` byte for byte and the tab goes on to the success page.
 - The tab bar: `tabs.show never` gives the page 26 px, `tabs.position bottom`, a vertical
   tab bar refused.
 - Windows: `:open -w`, `:close` closes one window and Ermine keeps running.
@@ -145,7 +153,8 @@ VK_DRIVER_FILES=/nonexistent tests/smoke.sh  # the GL (llvmpipe) path
 RUST_LOG=ermine=debug tests/smoke.sh         # more log on failure (default ermine=info)
 ```
 
-It needs `Xvfb`, `python3`, `curl` and coreutils' `timeout`. The chrome presents through
+It needs `Xvfb`, `python3`, `curl` and coreutils' `timeout`; the key checks need
+`xdotool`, the paste checks `xclip`. The chrome presents through
 lavapipe when Mesa's software Vulkan is installed, else through llvmpipe on EGL's X11
 platform; run it both ways, since the two paths fail differently
 ([BUILDING.md](BUILDING.md#linux)). It refuses to start when the display is in use, so

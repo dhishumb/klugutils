@@ -17,7 +17,9 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   warns once it is more than 30 days old.
 - **Less to attack.** Device APIs Ermine has no UI for are off: WebUSB, WebHID, Web
   Serial and Web Bluetooth are not exposed to pages, and MIDI with sysex is denied without
-  a prompt. No remote-debugging port is opened. Web pages cannot frame or navigate to
+  a prompt. So is Chromium's Local Network Access: a public https page's `fetch` to this
+  computer or the local network fails at once; a navigation there (a link, or the
+  redirect that ends a command-line tool's sign-in) is not affected. No remote-debugging port is opened. Web pages cannot frame or navigate to
   `ermine://`/`qute://` pages, as Chrome treats `chrome://`.
 - **The JavaScript JIT, off where you choose.** `content.javascript.jit = false` runs
   JavaScript in V8's interpreter only (Chromium's per-site JIT setting, renderers start

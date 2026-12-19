@@ -1,6 +1,6 @@
 //! Site permissions (camera, microphone, screen sharing, notifications): which setting
 //! decides a request and what the prompt asks, as qutebrowser's `feature_permission` does;
-//! device APIs without UI (MIDI sysex) are denied without asking.
+//! device APIs without UI (MIDI sysex) and Local Network Access are denied without asking.
 //! The settings are `BoolAsk` with URL patterns, read for the requesting origin.
 
 use crate::config::{Config, Value};
@@ -71,10 +71,16 @@ impl Feature {
 /// `CEF_PERMISSION_TYPE_*` bits of `on_show_permission_prompt` that Ermine decides.
 pub const PROMPT_MIDI_SYSEX: u32 = 1 << 13;
 pub const PROMPT_NOTIFICATIONS: u32 = 1 << 15;
-/// Requests for device access Ermine has no UI for (MIDI with sysex: raw access to
-/// instruments, including their firmware). Denied without a prompt, as no setting asks
-/// for them; Alloy's default would leave the page's promise pending forever.
-pub const PROMPT_DENIED: u32 = PROMPT_MIDI_SYSEX;
+/// Chromium's Local Network Access: a public page's request to an address on the local
+/// network or on this computer (`LOCAL_NETWORK_ACCESS_DEPRECATED`, `LOCAL_NETWORK`,
+/// `LOOPBACK_NETWORK`). Top-level navigations do not ask (an OAuth redirect to
+/// `http://localhost` goes through); a page's `fetch` does.
+pub const PROMPT_LOCAL_NETWORK: u32 = 1 << 25 | 1 << 26 | 1 << 27;
+/// Requests Ermine has no UI for: MIDI with sysex (raw access to instruments, including
+/// their firmware) and Local Network Access. Denied without a prompt, as no setting asks
+/// for them; Alloy's default leaves the request waiting forever (measured for a fetch
+/// from an https page to `http://localhost`: still pending after 20 s).
+pub const PROMPT_DENIED: u32 = PROMPT_MIDI_SYSEX | PROMPT_LOCAL_NETWORK;
 
 /// What to do with an `on_show_permission_prompt` request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,6 +151,16 @@ mod tests {
             prompt_action(PROMPT_NOTIFICATIONS),
             PromptAction::Notifications
         );
+        // Local Network Access (CEF 156: deprecated, local network, loopback), alone or
+        // bundled: refused at once instead of left waiting.
+        for bit in [1 << 25, 1 << 26, 1 << 27] {
+            assert_eq!(prompt_action(bit), PromptAction::Deny, "{bit:#x}");
+            assert_eq!(
+                prompt_action(bit | PROMPT_NOTIFICATIONS),
+                PromptAction::Deny
+            );
+        }
+        assert_eq!(prompt_action(1 << 28), PromptAction::Default); // sensors
         assert_eq!(prompt_action(1 << 8), PromptAction::Default); // geolocation
         assert_eq!(prompt_action(0), PromptAction::Default);
     }

@@ -3086,9 +3086,11 @@ impl Shell {
         }
         if matches!(self.core.modeman.mode, KeyMode::Command | KeyMode::Prompt) {
             // The web view still has keyboard focus (Linux/X11): route to the command line.
+            // A key no binding took is the command line's: text, editing keys, and on
+            // Linux paste, copy and cut (`keymap::cef_to_egui`).
             let filtered = self.chrome_key(&core_ev);
             if !filtered {
-                self.push_egui_events(keymap::cef_to_egui(cef_ev));
+                self.push_egui_events(keymap::cef_to_egui(cef_ev, paste_selection));
             }
             return true;
         }
@@ -3205,7 +3207,8 @@ impl Shell {
     /// Key release delivered to the web view: swallow unless the press was forwarded.
     pub fn page_key_release(&mut self, cef_ev: &KeyEvent) -> bool {
         if matches!(self.core.modeman.mode, KeyMode::Command | KeyMode::Prompt) {
-            self.push_egui_events(keymap::cef_to_egui(cef_ev));
+            // A release is never an edit key: nothing is read.
+            self.push_egui_events(keymap::cef_to_egui(cef_ev, |_| None));
             return true;
         }
         match keymap::from_cef(cef_ev) {
@@ -5770,6 +5773,38 @@ fn clipboard_get() -> Result<String, String> {
 
 fn clipboard_set(text: &str) -> Result<(), String> {
     with_clipboard(|c| c.set_text(text.to_string()))
+}
+
+/// The text a paste key in the command line or a prompt inserts (`keymap::cef_to_egui`):
+/// the clipboard, or on X11 the primary selection. Only its length is logged: a password
+/// prompt takes pastes too.
+fn paste_selection(sel: keymap::Selection) -> Option<String> {
+    let got = match sel {
+        keymap::Selection::Clipboard => clipboard_get(),
+        #[cfg(target_os = "linux")]
+        keymap::Selection::Primary => with_clipboard(|c| {
+            use arboard::GetExtLinux;
+            c.get()
+                .clipboard(arboard::LinuxClipboardKind::Primary)
+                .text()
+        }),
+        #[cfg(not(target_os = "linux"))]
+        keymap::Selection::Primary => clipboard_get(),
+    };
+    match got {
+        Ok(text) => {
+            tracing::debug!(
+                ?sel,
+                chars = text.chars().count(),
+                "paste into the command line"
+            );
+            Some(text)
+        }
+        Err(e) => {
+            tracing::debug!(?sel, "paste into the command line: nothing to paste ({e})");
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

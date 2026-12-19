@@ -30,6 +30,8 @@ events_pid=
 # connection-refused page (and CEF's "Timeout of new browser info response" in the log).
 pages_pid=
 https_pid=
+clip_pid=
+loopback_pid=
 
 pass() { echo "PASS $*"; }
 fail() {
@@ -52,6 +54,8 @@ cleanup() {
     [[ -n $events_pid ]] && kill "$events_pid" 2>/dev/null
     [[ -n $pages_pid ]] && kill "$pages_pid" 2>/dev/null
     [[ -n $https_pid ]] && kill "$https_pid" 2>/dev/null
+    [[ -n $clip_pid ]] && kill "$clip_pid" 2>/dev/null
+    [[ -n $loopback_pid ]] && kill "$loopback_pid" 2>/dev/null
     [[ -n $ermine_pid ]] && kill "$ermine_pid" 2>/dev/null
     [[ -n $xvfb_pid ]] && kill "$xvfb_pid" 2>/dev/null
     if ((failures > 0)) && [[ -f $log ]]; then
@@ -1532,6 +1536,121 @@ else
 fi
 kill "$bj_modes_pid" 2>/dev/null
 
+# --- paste into the command line. On Linux the web view keeps the keyboard, so the
+# command line's keys come through the page, and up to 3.15.1 no key pasted there.
+# Ctrl+V and Ctrl+Shift+V paste the clipboard, Shift+Insert the primary selection; line
+# breaks in a paste go (a URL broken over two lines comes back whole) and never run the
+# line: it runs on Return. xclip owns the selections (`-quiet`: in the foreground, killed
+# here).
+paste_modes=$work/paste-modes.txt
+: >"$paste_modes"
+timeout 120 "$bundle/ermine-cli" events mode.entered mode.left >>"$paste_modes" 2>&1 &
+paste_modes_pid=$!
+serve_selection() { # serve_selection clipboard|primary TEXT
+    [[ -n $clip_pid ]] && kill "$clip_pid" 2>/dev/null
+    printf '%s' "$2" | xclip -quiet -selection "$1" >/dev/null 2>&1 &
+    clip_pid=$!
+    sleep 0.3
+}
+in_command_mode() { tail -n 1 "$paste_modes" | grep -q 'mode.entered {"mode":"command"}'; }
+# paste_check NAME SELECTION TEXT KEY PATH: `:open ` + KEY pastes TEXT; still on the start
+# page a second later, still in command mode; Return opens PATH.
+paste_check() {
+    serve_selection "$2" "$3"
+    open_page land/start
+    xdotool key --delay 80 colon
+    if ! retry 5 in_command_mode; then
+        fail "paste $1: no command mode: $(tail -n 2 "$paste_modes" | tr '\n' ' ')"
+        xdotool key Escape
+        return
+    fi
+    xdotool type --delay 40 "open "
+    xdotool key --delay 80 "$4"
+    sleep 1
+    if ! path_is /land/start || ! in_command_mode; then
+        fail "paste $1 ran something by itself: now on $(cli eval location.href), modes $(tail -n 2 "$paste_modes" | tr '\n' ' ')"
+        xdotool key Escape
+        return
+    fi
+    xdotool key Return
+    if retry 10 path_is "$5"; then
+        pass "paste $1 into :open, Return: $(cli eval location.pathname)"
+    else
+        fail "paste $1: Return left the tab on $(cli eval location.href); $(grep -a 'paste into the command line' "$log" | tail -n 1)"
+        xdotool key Escape
+    fi
+}
+if ! command -v xdotool >/dev/null; then
+    fail "paste: no xdotool to press keys with"
+elif ! command -v xclip >/dev/null; then
+    fail "paste: no xclip to own the clipboard and primary selection"
+else
+    paste_check "Ctrl+V (clipboard, two lines)" clipboard $'\n'"$pages/land/"$'\r\n'"pasted-clip"$'\n' ctrl+v /land/pasted-clip
+    paste_check "Ctrl+Shift+V (clipboard)" clipboard "$pages/land/pasted-shift" ctrl+shift+v /land/pasted-shift
+    paste_check "Shift+Insert (primary selection)" primary "$pages/land/pasted-primary"$'\n' shift+Insert /land/pasted-primary
+    # A key a binding takes stays the binding's: <Ctrl-C> is completion-item-yank.
+    out=$(cli :bind --mode command '<Ctrl-C>' 2>&1)
+    if [[ $out == *"completion-item-yank"* ]]; then
+        pass "paste: <Ctrl-C> in command mode is still $out"
+    else
+        fail "paste: <Ctrl-C> in command mode: $out"
+    fi
+    # The pasted text is never logged, only its length.
+    if grep -aq 'pasted-' <(grep -a 'paste into the command line' "$log"); then
+        fail "paste: the log has the pasted text"
+    else
+        pass "paste: the log names lengths only ($(grep -ac 'paste into the command line' "$log") lines)"
+    fi
+fi
+[[ -n $clip_pid ]] && kill "$clip_pid" 2>/dev/null
+clip_pid=
+kill "$paste_modes_pid" 2>/dev/null
+
+# --- a command-line tool's sign-in through a loopback redirect (RFC 8252: `claude /login`,
+# `gh auth login --web`): the tool opens the site's consent page with a second `ermine URL`
+# (what xdg-open runs), the consent sends the tab to http://localhost:PORT/callback, and
+# the tool's listener must get the code and state as the site sent them, then send the
+# tab on to the site's success page. tools/testserver/loopback.py plays both sides; the
+# site listens on this machine's own (non-loopback) address. Both a form post answered
+# with a 302 and a script's `location.href`.
+python3 -I "$root/tools/testserver/loopback.py" >"$work/loopback.log" 2>&1 &
+loopback_pid=$!
+callbacks() { grep -c '^CALLBACK /callback?' "$work/loopback.log"; }
+callbacks_above() { (($(callbacks) > $1)); }
+if retry 10 grep -q '^START ' "$work/loopback.log"; then
+    signin_url=$(sed -n 's/^START //p' "$work/loopback.log")
+    want='code=fixture-code-4f2a%2B%2F%3Dx&state=st8-Zq_9.~a'
+    tabs0=$(tab_count)
+    for how in form href; do
+        n=$(callbacks)
+        if [[ $how == form ]]; then
+            timeout 20 "$bundle/ermine" "$signin_url" >"$work/loopback-open.log" 2>&1
+        else
+            cli ":open $signin_url" >/dev/null
+        fi
+        if ! retry 15 eval_is 'document.title' authorize; then
+            fail "loopback sign-in ($how): no consent page: $(cli eval location.href) $(head -c 300 "$work/loopback-open.log")"
+            continue
+        fi
+        cli ":click-element id $how" >/dev/null
+        if retry 15 callbacks_above "$n" && retry 10 eval_is 'document.title' 'signed in'; then
+            got=$(grep '^CALLBACK /callback?' "$work/loopback.log" | tail -n 1 | sed 's/^CALLBACK \/callback?//')
+            if [[ $got == "$want" ]]; then
+                pass "loopback sign-in ($how): the listener got $got, the tab went on to $(cli eval location.host)"
+            else
+                fail "loopback sign-in ($how): the listener got '$got', expected '$want'"
+            fi
+        else
+            fail "loopback sign-in ($how): $(callbacks) callbacks, the tab is on $(cli eval 'document.title + " " + location.href'); $(grep -a 'navigation .*localhost\|permission' "$log" | tail -n 3)"
+        fi
+    done
+    while (($(tab_count) > tabs0)); do cli :tab-close >/dev/null || break; done
+else
+    fail "loopback sign-in: the fixture did not start: $(head -c 300 "$work/loopback.log")"
+fi
+kill "$loopback_pid" 2>/dev/null
+loopback_pid=
+
 # --- tab discarding (tabs.discard.after, :tab-discard): a discarded background tab gives
 # its renderer back and keeps its tab and pane ids; showing it loads the same URL again;
 # js.eval refuses it; a session opens its background tabs discarded. The tab is on localhost,
@@ -1830,10 +1949,10 @@ bad = [f"{k}: {d.get(k)}" for k in ("usb", "hid", "serial", "bluetooth")
 if not (d.get("midi_sysex") or "").startswith("NotAllowedError"):
     bad.append("midi_sysex: " + str(d.get("midi_sysex")))
 print(", ".join(bad))' "$out")
-    if [[ -z $bad ]] && grep -q 'device permission denied' "$log"; then
+    if [[ -z $bad ]] && grep -q 'permission denied (no prompt for it)' "$log"; then
         pass "device APIs refused without a prompt: $out"
     else
-        fail "device APIs: ${bad:-no 'device permission denied' in the log}; got $out"
+        fail "device APIs: ${bad:-no 'permission denied (no prompt for it)' in the log}; got $out"
     fi
 else
     fail "device APIs: requests did not settle within 10 s (a chooser or prompt waiting?): $(cli eval 'JSON.stringify(window.__devices)')"

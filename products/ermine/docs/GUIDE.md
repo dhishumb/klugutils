@@ -582,6 +582,16 @@ On Linux, Chromium handles `<Ctrl-c>`, `<Ctrl-v>`, `<Ctrl-x>`. On macOS:
 
 `yy`, `yt` and `ym` yank the URL, title or a Markdown link; `pp` opens the clipboard's URL.
 
+In the command line and in prompts (`:open `, a download location, a login), on Linux:
+`<Ctrl-v>` and `<Ctrl-Shift-v>` paste the clipboard, `<Shift-Insert>` the primary
+selection (the text you last selected, in a terminal say); `<Ctrl-c>` or `<Ctrl-Insert>`
+copy the selected part of the line and `<Ctrl-x>` or `<Shift-Delete>` cut it. A key a
+binding takes stays the binding's: in the command line `<Ctrl-c>` is
+`completion-item-yank` and `<Shift-Delete>` `completion-item-del`, in a prompt `<Ctrl-x>`
+is `prompt-open-download`. A pasted line break never runs the line, and a URL broken
+over two lines comes back whole; `<Return>` runs it. On macOS `<Meta-v>` pastes there,
+as before.
+
 Misspelt words in a text field are underlined in red, and a right click on one offers
 corrections and "Add to dictionary". `spellcheck.languages` picks the languages
 (`["en-US", "de-DE"]`); left empty, they are the regional ones of

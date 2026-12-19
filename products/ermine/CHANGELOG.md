@@ -9,6 +9,13 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.15.2] — 2026-12-19
+
+### Fixed
+
+- **Paste works in the command line and in prompts on Linux.** `o` then Ctrl+V put nothing into `:open `, and neither did Shift+Insert, so a URL a terminal printed for you to open could not be pasted. On Linux the page keeps the keyboard, so the command line's keys come through it, and Ermine handed Ctrl+V on as a plain key, which the line ignores; nothing turned it into a paste (macOS was fine: there ⌘V reaches the line directly). Now, in the command line and every prompt, Ctrl+V and Ctrl+Shift+V paste the clipboard, Shift+Insert pastes the primary selection (the text you last selected, in a terminal say), Ctrl+C or Ctrl+Insert copy the selected part of the line and Ctrl+X or Shift+Delete cut it. A key a binding takes stays the binding's: `<Ctrl-C>` is still `completion-item-yank` in the command line, `<Shift-Delete>` `completion-item-del`, `<Ctrl-X>` `prompt-open-download` in a prompt. Line breaks in a paste go, as in Chrome's address bar: a pasted line never runs by itself (Return runs it), and a URL broken over two lines comes back whole. Spaces stay, since a prompt may be taking a password, and the log gets the paste's length, never its text. `tests/smoke.sh` pastes into `:open ` with each key through xdotool and xclip.
+- **A page's request to this computer or the local network fails at once instead of waiting forever.** Chromium 156 asks before an https page's `fetch` may reach `localhost` or the local network (Local Network Access); Ermine had no answer for that question, and CEF's default leaves it unanswered, so the request stayed pending (measured: still pending after 20 s) and a page waiting on it never went on. Ermine now refuses it without a prompt, as it already did MIDI with sysex, so the page's own error handling runs. Navigations are not affected: following a link to `http://localhost:PORT`, or the redirect there that ends a command-line tool's sign-in (`claude /login`, `gh auth login --web`), was never asked about and still works; `tests/smoke.sh` now runs such a sign-in end to end (`tools/testserver/loopback.py`), with the URL handed over by a second `ermine URL` as `xdg-open` does.
+
 ## [3.15.1] — 2026-12-11
 
 ### Changed
