@@ -356,9 +356,11 @@ fn open_log() {
         return;
     };
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let r = std::process::Command::new(crate::command::OPENER)
-        .arg(&p)
-        .spawn();
+    let r = std::process::Command::new(
+        crate::command::guarded(std::path::Path::new(crate::command::OPENER), &[&p]).as_ref(),
+    )
+    .arg(&p)
+    .spawn();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let r: std::io::Result<std::process::Child> =
         Err(std::io::Error::other(launchagent::UNSUPPORTED));

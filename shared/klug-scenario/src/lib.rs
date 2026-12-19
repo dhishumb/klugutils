@@ -15,11 +15,16 @@
 //! - [`procs`] - processes by what their arguments name, process groups,
 //!   signals: on macOS through `ps`, on Linux through `/proc`.
 //! - [`keys`] - keys as a terminal sends them.
+//! - [`child`] - a scenario run in a child process of the test binary
+//!   with the folder's environment as its whole environment: a GUI driven
+//!   headless in-process (Pluck's panel), which reads its environment
+//!   from the process.
 //!
 //! Each product builds its own layer on top (Kludge's server and fakes,
-//! Issei's fixture projects, Ply's daemon) in its own tests; see the
-//! product's `docs/TESTING.md`.
+//! Issei's fixture projects, Ply's daemon, Pluck's headless panel) in its
+//! own tests; see the product's `docs/TESTING.md`.
 
+pub mod child;
 pub mod keys;
 pub mod procs;
 pub mod scratch;

@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [3.55.1] — 2026-12-18
+
+### Fixed
+
+- **A make target's Ply tab (`Shift+Enter`) pressed right after
+  Projects opened** went to the session `issei` as an unnamed tab (`1`),
+  not to the Ply window you were in as `make - <project>: <target>`.
+  Pluck had not yet read `ply --version` and placed the tab as for an
+  unknown Ply. It now reads the version first, as going to a running
+  tab and `Ctrl+k` already did. Run, Test and Sync tabs go the same way.
+
+### Tests
+
+- **End-to-end scenarios** (`docs/TESTING.md`). The real panel, headless,
+  driven by keys and read back as text, against the real Ply, Issei and
+  git in a scratch folder (23 scenarios): make in the panel's run view,
+  `Ctrl+k` stopping its whole process group and `Shift+Enter` giving it
+  a Ply tab; Run, Test and Debug tabs in the window focused last, never
+  touching other sessions, going back to your tab when they close;
+  Kludge's one Debug tab, its `--stop`, the fallback for an older
+  Kludge, and session `issei` with no window; Folders against real
+  repositories (stage, commit, push, branch, stash, a pull request
+  through a stand-in `gh` with the title as one argument, a hung git, a
+  remote that wants a login); and the basics (filter and Enter, `Esc`
+  one level at a time, every entry at two sizes, the help knowing every
+  key a footer shows, secrets masked and never in a child's arguments).
+  Five more run the `pluck` CLI as a process (and on Linux the daemon
+  with no display). Every bug the user reports now gets one that fails
+  before its fix.
+
 ## [3.55.0] — 2026-12-18
 
 ### Added

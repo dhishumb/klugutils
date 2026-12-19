@@ -569,7 +569,7 @@ fn open_plyterm(
 /// Start `bin args…` in its own process group with stdio closed, not
 /// waited for (`ply attach` runs its window until it is closed).
 fn spawn_detached(bin: &Path, args: &[&str]) -> std::io::Result<()> {
-    let mut cmd = std::process::Command::new(bin);
+    let mut cmd = std::process::Command::new(crate::command::guarded(bin, args).as_ref());
     cmd.args(args)
         .env("PLY_FOREGROUND", "1")
         .stdin(std::process::Stdio::null())

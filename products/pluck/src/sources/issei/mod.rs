@@ -4255,12 +4255,19 @@ impl IsseiSource {
             return;
         };
         let ply_v = self.ply_probe.version();
-        let tab_named = matches!(ply_v, Some(Some(v)) if v >= ply::TAB_TITLE);
         let env = vec![("PATH".to_string(), self.launch_path())];
-        let front = debug::front_ok(ply_v);
-        self.status.push(debug::starting(&title, &front));
-        let front = front.is_ok();
+        self.status
+            .push(debug::starting(&title, &debug::front_ok(ply_v)));
         self.spawn_with(ply, Target::Status, wake, move |r| {
+            // Unreleased (the scenarios): a key pressed before `ply
+            // --version` had answered (the probe asked when Projects
+            // opened) placed the tab as for an unknown Ply: session
+            // `issei` and an unnamed tab (`1`), not the window the user
+            // was in. The version is read here first, as `go_to` and the
+            // stop do.
+            let v = ply_v.unwrap_or_else(|| ply::ask_version(r, TOOL.log));
+            let tab_named = v.is_some_and(|v| v >= ply::TAB_TITLE);
+            let front = debug::front_ok(Some(v)).is_ok();
             match debug::land(r, TOOL.log, &title, &cwd, &argv, &env, tab_named, front) {
                 debug::Landed::Running(session, pane) => Payload::Focused {
                     got: ply::focus(r, TOOL.log, &session, pane, &title),

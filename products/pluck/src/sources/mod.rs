@@ -672,6 +672,35 @@ impl Registry {
         r
     }
 
+    /// The scenarios' registry (`src/scenarios`): every source `new`
+    /// makes, each made as `new` makes it, its tool found only in `bin`
+    /// (the scenario's scratch folder), never in an app bundle or the
+    /// system's folders: no Browser engine (`/Applications/Ermine.app`
+    /// is the user's), git the system's unless `bin` has one.
+    #[cfg(test)]
+    pub fn in_dir(bin: &std::path::Path) -> Registry {
+        let tool = |name: &str| {
+            let p = bin.join(name);
+            crate::command::is_executable(&p).then_some(p)
+        };
+        let engines = containers::Engines {
+            podman: tool("podman"),
+            docker: tool("docker"),
+        };
+        let mut r = Registry::with_tools(tool("tatami"), engines);
+        r.kludge = tool("kludge").map(KludgeSource::new);
+        r.http = tool("kludge").map(http::new);
+        r.issei = tool("issei").map(IsseiSource::new);
+        r.artifactory = tool("curl").map(ArtifactorySource::new);
+        r.browser = Some(BrowserSource::new(None));
+        r.repos = Some(ReposSource::new());
+        r.folders = tool("git").or_else(folders::detect).map(FoldersSource::new);
+        r.passwords = tool("yoink").map(PasswordsSource::new);
+        r.apps = apps::detect().then(AppsSource::new);
+        r.keys = Some(KeysSource::new());
+        r
+    }
+
     /// The registry with the `tatami` CLI at `bin` (None: no Tatami source)
     /// and no Containers source.
     #[cfg(test)]

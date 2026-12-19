@@ -225,52 +225,98 @@ impl Scratch {
         stdin: Option<&[u8]>,
         timeout: Duration,
     ) -> Output {
-        let mut cmd = self.std_command(bin, args, cwd);
-        cmd.stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-        let mut child = cmd
-            .spawn()
-            .unwrap_or_else(|e| panic!("[{}] run {}: {e}", self.name, bin.display()));
-        if let Some(bytes) = stdin {
-            let mut w = child.stdin.take().expect("stdin");
-            let _ = w.write_all(bytes);
-        }
-        // Read both pipes while waiting: a chatty child must not block on
-        // a full pipe.
-        let out = child.stdout.take().expect("stdout");
-        let err = child.stderr.take().expect("stderr");
-        let reader = |mut r: Box<dyn std::io::Read + Send>| {
-            std::thread::spawn(move || {
-                let mut b = Vec::new();
-                let _ = r.read_to_end(&mut b);
-                b
-            })
-        };
-        let (ro, re) = (reader(Box::new(out)), reader(Box::new(err)));
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(st)) => break st,
-                _ if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    break child.wait().expect("wait for the killed child");
-                }
-                // A poll of the child process.
-                _ => std::thread::sleep(Duration::from_millis(20)),
-            }
-        };
-        Output {
-            status,
-            stdout: ro.join().unwrap_or_default(),
-            stderr: re.join().unwrap_or_default(),
-        }
+        let cmd = self.std_command(bin, args, cwd);
+        capped(cmd, &self.name, bin, stdin, timeout)
     }
 
+    /// `<env_prefix>` of this folder's options (`<env_prefix>_JOBS`, ...).
+    pub fn env_prefix(&self) -> &'static str {
+        self.opts.env_prefix
+    }
+
+    /// This folder's environment with `key=value` added.
+    pub fn clone_env_with(&self, key: &str, value: &Path) -> Vec<(String, String)> {
+        let mut env = self.env.clone();
+        env.retain(|(k, _)| k != key);
+        env.push((key.into(), value.display().to_string()));
+        env
+    }
+
+    /// [`Self::run`] with `env` as the child's whole environment (no
+    /// stdin), in `<dir>/home`.
+    pub fn run_with_env(
+        &self,
+        bin: &Path,
+        args: &[&str],
+        env: &[(String, String)],
+        timeout: Duration,
+    ) -> Output {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .current_dir(self.dir.join("home"))
+            .env_clear();
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        capped(cmd, &self.name, bin, None, timeout)
+    }
+}
+
+/// Run `cmd` (its stdin `stdin`, else /dev/null), both pipes read while
+/// it runs; killed after `timeout`.
+fn capped(
+    mut cmd: Command,
+    name: &str,
+    bin: &Path,
+    stdin: Option<&[u8]>,
+    timeout: Duration,
+) -> Output {
+    cmd.stdin(if stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .unwrap_or_else(|e| panic!("[{name}] run {}: {e}", bin.display()));
+    if let Some(bytes) = stdin {
+        let mut w = child.stdin.take().expect("stdin");
+        let _ = w.write_all(bytes);
+    }
+    // Read both pipes while waiting: a chatty child must not block on
+    // a full pipe.
+    let out = child.stdout.take().expect("stdout");
+    let err = child.stderr.take().expect("stderr");
+    let reader = |mut r: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = r.read_to_end(&mut b);
+            b
+        })
+    };
+    let (ro, re) = (reader(Box::new(out)), reader(Box::new(err)));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            _ if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break child.wait().expect("wait for the killed child");
+            }
+            // A poll of the child process.
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    Output {
+        status,
+        stdout: ro.join().unwrap_or_default(),
+        stderr: re.join().unwrap_or_default(),
+    }
+}
+
+impl Scratch {
     /// `bin <args>` in a pty, in `cwd`.
     pub fn term(&self, bin: &Path, args: &[&str], cwd: &Path, opts: &TermOptions) -> Term {
         Term::spawn(&self.name, self.command(bin, args, cwd), opts)

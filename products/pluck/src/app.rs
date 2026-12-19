@@ -54,6 +54,8 @@ mod jsonui;
 mod preview;
 mod repos;
 mod rows;
+#[cfg(test)]
+pub(crate) mod scenario;
 mod textsearch;
 
 pub(crate) use rows::Rows;
@@ -1115,6 +1117,26 @@ pub struct PluckApp {
 
 impl PluckApp {
     pub fn new(ctx: &egui::Context, rx: Receiver<Event>) -> Self {
+        // Plyterm sessions an earlier run left behind (their window closed).
+        terminal::reap_in_background();
+        PluckApp::with_registry(
+            ctx,
+            rx,
+            Registry::new(),
+            platform::accessibility_trusted(false),
+        )
+    }
+
+    /// `new` on these sources (the scenarios: every tool in their scratch
+    /// folder, `Registry::in_dir`), with Accessibility as given: the
+    /// panel as the daemon makes it, less the reap of old Plyterm
+    /// sessions and the system's Accessibility question.
+    fn with_registry(
+        ctx: &egui::Context,
+        rx: Receiver<Event>,
+        registry: Registry,
+        accessibility_ok: bool,
+    ) -> Self {
         ctx.all_styles_mut(|s| {
             s.text_styles
                 .insert(TextStyle::Body, FontId::proportional(13.0));
@@ -1126,8 +1148,6 @@ impl PluckApp {
             s.spacing.button_padding = egui::vec2(8.0, 3.0);
         });
         install_symbol_font(ctx);
-        // Plyterm sessions an earlier run left behind (their window closed).
-        terminal::reap_in_background();
         let cfg = config::get();
         let (thumb_tx, thumb_rx) = mpsc::channel::<(u64, Option<egui::ColorImage>)>();
         let (thumb_req, thumb_work) = mpsc::channel::<(u64, Kind)>();
@@ -1150,7 +1170,7 @@ impl PluckApp {
         Self {
             rx,
             visible: false,
-            accessibility_ok: platform::accessibility_trusted(false),
+            accessibility_ok,
             shown_at: None,
             focused: false,
             seen_focus: false,
@@ -1169,7 +1189,7 @@ impl PluckApp {
             applied: None,
             view: clipboard_view(),
             registry: {
-                let mut r = Registry::new();
+                let mut r = registry;
                 if let Some(k) = r.kludge.as_mut() {
                     k.set_profile(&cfg.kludge_profile);
                 }

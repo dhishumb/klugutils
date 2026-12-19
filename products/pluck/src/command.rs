@@ -52,6 +52,55 @@ impl std::fmt::Display for Failure {
     }
 }
 
+/// The program a spawn runs. Test builds only, in a scenario's child
+/// (`PLUCK_SCENARIO_CHILD` names its scratch folder, `src/scenarios/`):
+/// a program that reaches the user's desktop by its absolute path, so
+/// no stand-in on PATH can stand for it (`open`, `osascript`,
+/// `xdg-open`), or another copy of this binary (`pluck settings` is the
+/// test binary there), is not run. It is recorded in the scratch
+/// folder's `calls/FORBIDDEN`, which fails the scenario, and
+/// `/usr/bin/false` runs instead. Everywhere else: `bin`.
+#[cfg(test)]
+pub fn guarded<'a, S: AsRef<std::ffi::OsStr>>(
+    bin: &'a Path,
+    args: &[S],
+) -> std::borrow::Cow<'a, Path> {
+    use std::borrow::Cow;
+    let Some(dir) = std::env::var_os("PLUCK_SCENARIO_CHILD") else {
+        return Cow::Borrowed(bin);
+    };
+    let desktop = ["/usr/bin/open", "/usr/bin/osascript", "/usr/bin/xdg-open"]
+        .iter()
+        .any(|p| bin == Path::new(p));
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let own = std::env::current_exe().is_ok_and(|me| canon(&me) == canon(bin));
+    if !desktop && !own {
+        return Cow::Borrowed(bin);
+    }
+    let mut line = bin.display().to_string();
+    for a in args {
+        line.push_str(&format!("[{}]", a.as_ref().to_string_lossy()));
+    }
+    let calls = Path::new(&dir).join("calls/FORBIDDEN");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(calls)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+    Cow::Borrowed(Path::new("/usr/bin/false"))
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub fn guarded<'a, S: AsRef<std::ffi::OsStr>>(
+    bin: &'a Path,
+    _args: &[S],
+) -> std::borrow::Cow<'a, Path> {
+    std::borrow::Cow::Borrowed(bin)
+}
+
 /// Run `bin args…` with stdin closed; its stdout, or why it failed.
 pub fn run(bin: &Path, args: &[&str], timeout: Duration) -> Result<String, Failure> {
     run_with(bin, args, timeout, None, usize::MAX)
@@ -105,7 +154,7 @@ fn spawn_env(
     env: &[(String, String)],
     keep_only: Option<&[&str]>,
 ) -> Result<std::process::Child, Failure> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(guarded(bin, args).as_ref());
     if let Some(keep) = keep_only {
         cmd.env_clear();
         for k in keep {
@@ -333,7 +382,7 @@ fn group_command(
     unset: &[&str],
     cwd: &Path,
 ) -> Command {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(guarded(bin, args).as_ref());
     for k in unset {
         cmd.env_remove(k);
     }
@@ -515,7 +564,7 @@ pub fn stream_group(
     on_pid: &mut dyn FnMut(u32),
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
-    let mut cmd = Command::new(bin);
+    let mut cmd = Command::new(guarded(bin, args).as_ref());
     cmd.args(args)
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .current_dir(cwd)

@@ -1,6 +1,6 @@
 [package]
 name = "pluck"
-version = "3.55.0"
+version = "3.55.1"
 edition = "2024"
 build = "build.rs"
 description = "Pluck: one key to reach everything: clipboard history, notes and secrets, Yoink's passwords, Kludge, Issei, Ply, Tatami, containers and Artifactory (macOS and Linux X11; Windows compiles)"
@@ -82,6 +82,17 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-native-keyring-store = "1.1.0"
+
+# Dev-only: the end-to-end scenarios' scratch folders, leftover-process
+# checks and child runs (`src/scenarios/`, `tests/scenarios/`,
+# docs/TESTING.md). Never in the binary; its packages are in Cargo.lock
+# for the tests only.
+[dev-dependencies]
+klug-scenario = { path = "../../shared/klug-scenario" }
+# The scenarios' stand-in Ply window: what a window says to a scratch
+# plyd (attach, "I have the keyboard"), so "the window focused last" is
+# real. Ply's own messages, never a copy of them.
+ply-protocol = { path = "../ply/crates/ply-protocol" }
 
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }

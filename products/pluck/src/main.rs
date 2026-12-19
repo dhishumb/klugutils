@@ -24,6 +24,8 @@ mod paths;
 mod platform;
 mod ply;
 mod recovery;
+#[cfg(test)]
+mod scenarios;
 mod secret_input;
 mod secret_service;
 mod secrets;

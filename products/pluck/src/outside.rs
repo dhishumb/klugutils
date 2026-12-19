@@ -300,7 +300,8 @@ pub fn open_text_edit(file: &Path) -> Result<Arc<std::sync::atomic::AtomicBool>,
         return Err("no editor to open it in (Ply or macOS's open)".into());
     }
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut child = std::process::Command::new("/usr/bin/open")
+    let opener = std::path::Path::new("/usr/bin/open");
+    let mut child = std::process::Command::new(crate::command::guarded(opener, &[file]).as_ref())
         .args(["-W", "-t"])
         .arg(file)
         .stdin(std::process::Stdio::null())

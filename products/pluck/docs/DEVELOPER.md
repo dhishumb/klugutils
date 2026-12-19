@@ -2965,6 +2965,10 @@ A typical mini-flow:
 
 ## Testing
 
+End-to-end scenarios (the panel headless against the real Ply, Issei
+and git; the CLI as a process) and the rule that every reported bug
+gets one: `docs/TESTING.md`.
+
 `cargo test` covers the pure pieces: the launcher's sources (a menu's
 filter and pick, `ps` parsing with spaces and `.app` bundles, CPU
 order, pid search, the refusal for our own pid, the clipboard's

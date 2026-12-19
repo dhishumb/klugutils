@@ -1071,7 +1071,7 @@ impl Starter for Spawn {
         if !args.iter().any(|a| a == text::HIDDEN_FLAG) {
             crate::fullscreen::before_launch(&program.display().to_string());
         }
-        let mut cmd = std::process::Command::new(program);
+        let mut cmd = std::process::Command::new(crate::command::guarded(program, args).as_ref());
         cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1674,6 +1674,13 @@ impl BrowserSource {
             b.place = b.resolve();
         }
         b
+    }
+
+    /// The scenarios: what opens a page or starts Ermine (a recorder:
+    /// nothing reaches the desktop).
+    #[cfg(test)]
+    pub fn set_starter(&mut self, start: Arc<dyn Starter>) {
+        self.start = start;
     }
 
     /// The Browser over `cli` and `start` (fakes in tests), `probe` saying

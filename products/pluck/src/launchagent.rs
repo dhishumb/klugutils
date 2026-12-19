@@ -716,7 +716,7 @@ pub fn control_restart() -> Result<String, String> {
 pub fn spawn_detached(args: &[&str]) -> Result<u32, String> {
     use std::process::{Command, Stdio};
     let exe = own_exe().map_err(|e| format!("current_exe: {e}"))?;
-    let mut cmd = Command::new(&exe);
+    let mut cmd = Command::new(crate::command::guarded(&exe, args).as_ref());
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
