@@ -16,8 +16,10 @@ use crate::cursor::{CursorShape, CursorStyle};
 use crate::grid::Grid;
 use crate::mode::TermMode;
 
-/// Default scrollback capacity (rows of history kept above the active screen).
-pub const DEFAULT_SCROLLBACK_ROWS: usize = 10_000;
+/// Rows of history every pane keeps above its screen, in plyd's terminal
+/// and in the window's copy alike. Ply decides this, not the config (the
+/// window's count was `[scrollback] lines` until that setting went).
+pub const SCROLLBACK_ROWS: usize = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CursorState {
@@ -1349,7 +1351,7 @@ impl Term {
                 kitty_kbd_alt: Vec::new(),
                 sync: None,
                 history: VecDeque::new(),
-                max_history: DEFAULT_SCROLLBACK_ROWS,
+                max_history: SCROLLBACK_ROWS,
                 scrollback_offset: 0,
                 cursor_style: CursorStyle::default(),
                 default_cursor_style: CursorStyle::default(),
@@ -1629,6 +1631,12 @@ impl Term {
     }
 
     /// Cap on history rows kept for the primary screen.
+    pub fn max_history(&self) -> usize {
+        self.state.max_history
+    }
+
+    /// Change the cap on history rows; [`SCROLLBACK_ROWS`] until this is
+    /// called. Ply's own panes never call it.
     pub fn set_max_history(&mut self, rows: usize) {
         self.state.max_history = rows.max(1);
         while self.state.history.len() > self.state.max_history {
@@ -2092,6 +2100,15 @@ impl Term {
         Some(self.state.grid.row_rev(row))
     }
 
+    /// `row_revision` of absolute row `abs`, wherever the viewport is: a
+    /// screen row's stamp. `None` for a history row (not stamped): treat
+    /// it as dirty. The peek reads another pane's rows this way without
+    /// moving that pane's view.
+    pub fn abs_row_revision(&self, abs: u64) -> Option<u64> {
+        let row = u16::try_from(abs.checked_sub(self.state.abs_base)?).ok()?;
+        (row < self.state.grid.rows()).then(|| self.state.grid.row_rev(row))
+    }
+
     pub fn cursor_visible(&self) -> bool {
         !self.state.mode.contains(TermMode::CURSOR_HIDDEN)
     }
@@ -2526,7 +2543,7 @@ impl Term {
 
     /// How many rows of history are available to scroll into.
     pub fn scrollback_len(&self) -> u16 {
-        // Saturate to u16::MAX; in practice DEFAULT_SCROLLBACK_ROWS fits.
+        // Saturate to u16::MAX; in practice SCROLLBACK_ROWS fits.
         self.state.history.len().min(u16::MAX as usize) as u16
     }
 

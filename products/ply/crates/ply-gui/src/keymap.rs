@@ -979,6 +979,49 @@ extends = "ply"
         assert!(go_row(&km, "n", "go to the last notice's pane"));
     }
 
+    /// ⌘g p opens the peek's picker and ⌘g P peeks at the pane with the
+    /// newest mark, in both presets (zellij inherits `go`, and none of
+    /// its own modes is called that); the shifted letter is its own key,
+    /// as the event for Shift+p spells it. The hint and the help name both.
+    #[test]
+    fn cmd_g_p_peeks_in_every_preset() {
+        let normal = Action::Mode("normal".into());
+        let shift_p = KeyChord {
+            key: KeyName::Char('p'),
+            ctrl: false,
+            alt: false,
+            shift: true,
+            cmd: false,
+        };
+        assert_eq!(c("P"), shift_p);
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            assert_eq!(
+                km.lookup(Some("go"), &c("p")),
+                Some(&[Action::Peek(None), normal.clone()][..]),
+                "{preset}"
+            );
+            assert_eq!(
+                km.lookup(Some("go"), &shift_p),
+                Some(&[Action::PeekNewest, normal.clone()][..]),
+                "{preset}"
+            );
+            let level = hint(&km, Some("go"));
+            assert!(
+                level.entries().any(|e| e.word == "peek"),
+                "{preset}: {:?}",
+                level
+                    .entries()
+                    .map(|e| (&e.keys, &e.word))
+                    .collect::<Vec<_>>()
+            );
+            assert!(level.entries().any(|e| e.word == "peek newest"), "{preset}");
+        }
+        let km = Keymap::preset("ply");
+        assert!(go_row(&km, "p", "peek at a pane (pick one)"));
+        assert!(go_row(&km, "P", "peek at the pane with the newest mark"));
+    }
+
     /// The help's `go` group has a row `key  label`.
     fn go_row(km: &Keymap, key: &str, label: &str) -> bool {
         crate::help::build(km)

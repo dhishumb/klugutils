@@ -4,7 +4,15 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [3.30.0] — 2026-12-19
+
+### Added
+
+- **Peek: look at another pane, and answer it, without leaving yours.** A Claude session in another tab finished or asked something, and seeing what it said meant going to its tab and coming back, losing your place twice. `⌘g p` (`peek` in the palette) now puts that pane over yours, live, about 70 % of the window: a list of the session's other panes first (marked ones first, newest mark first, then the most recently busy; type to narrow), or `⌘g P` (`peek newest`) for the pane with the newest mark at once, or `peek <tab name>`. The title strip says the tab, the program and the directory. The pane keeps its size: one bigger than the peek shows its bottom left, where the prompt is, and says `cropped`; the arrows and `hjkl` scroll and pan, PgUp and PgDn page through its history. Keys go to the peek, not the pane; `i` or Enter opens a one-line field, and Enter there types the line and a Return into that pane alone (`SendInputTo`, never the synchronized tab's other panes); a paste of several lines is refused, saying so. Tab moves to the next pane, `g` goes to the pane for real, Esc closes. While Ply has the keyboard, a peeked pane counts as looked at: its mark and its toast go (`ClientMsg::Peek`, protocol 33). Nothing of a peek is saved or kept after it closes, and it draws the pane through the same row path the pane's own tab does.
+
+### Changed
+
+- **Scrollback is no longer a setting: every pane keeps 10,000 rows.** `[scrollback] lines` set only the window's copy of each pane; plyd, which holds the pane and replays it to the window, always kept 10,000 whatever it said. Ply now keeps 10,000 rows per pane in both, and the setting is gone from the template and `config.example.toml`. A config that still has `[scrollback] lines` loads as before, without a word, and every other setting in it applies; the value itself no longer does anything, so a number above 10,000 (or below) is ignored. Your `config.toml` is not rewritten. A value the old parser refused (a negative number, a word) used to fail the whole file back to the defaults; it is now passed over like the rest.
 
 ## [3.29.4] — 2026-12-19
 

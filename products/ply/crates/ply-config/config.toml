@@ -74,9 +74,6 @@
 # integration = true           # zsh hooks for prompt marks and the cwd (a ZDOTDIR shim)
 # history = true               # keep the commands panes run (encrypted) for ⌘g r / ⌘g d; false records nothing
 
-[scrollback]
-# lines = 10000                # rows of history per pane (100..200000)
-
 [bell]
 # visual = true                # flash a border round the window
 # audible = false              # play the system alert sound

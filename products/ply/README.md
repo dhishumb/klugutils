@@ -344,6 +344,7 @@ searching.
 | `x`            | Ask the AI to fix the last failed command      |
 | `r` `d`        | Command history / recent directories pickers   |
 | `n`            | The last notice's pane (again: the one before) |
+| `p` `P`        | Peek: pick a pane / the newest marked one      |
 
 Standalone: `⌘:` palette, `⌘?` (or `⌘/`) help, `⌘.` key sheet, `⌘u`
 maximise, `⌘b` borders, `⌘i` AI, `⌘r` rename pane.
@@ -629,6 +630,16 @@ give you:
   pane, again for the one before. The corner badge counts the marks in
   every session; looking at the pane clears its mark. See the user
   guide.
+- **Peek.** `⌘g p` puts another pane of the session over yours, live,
+  without leaving yours: a Claude session in another tab that finished
+  or is asking. Pick it from the list (marked panes first), or `⌘g P`
+  for the newest marked one; `peek <tab name>` in the palette. `i`
+  types one line to it (Enter sends it with a Return, to that pane
+  only, even in a synchronized tab), Tab moves to the next pane, `g`
+  goes there for real, Esc closes. Nothing else you type reaches it,
+  and a pane bigger than the peek is cropped to its bottom left (the
+  title says `cropped`; the arrows pan, the pages scroll), never
+  resized. Peeking at a pane clears its mark.
 
 Turn it off with `[shell] integration = false`, or source
 `~/.ply/shell/ply.zsh` yourself from another shell setup. `[shell]

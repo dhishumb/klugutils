@@ -30,6 +30,7 @@ mod notify_macos;
 mod open_windows;
 mod osc52;
 mod palette;
+mod peek;
 mod quad;
 mod render;
 mod restart;

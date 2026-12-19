@@ -21,7 +21,6 @@ pub struct Config {
     pub window: Window,
     pub mouse: Mouse,
     pub shell: Shell,
-    pub scrollback: Scrollback,
     pub bell: Bell,
     pub keys: Keys,
     pub clipboard: Clipboard,
@@ -313,18 +312,6 @@ pub fn parse_keymap_file(text: &str) -> Result<KeymapFile, ConfigError> {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Scrollback {
-    /// Rows of history kept per pane (in the GUI parser).
-    pub lines: usize,
-}
-
-impl Default for Scrollback {
-    fn default() -> Self {
-        Self { lines: 10_000 }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
 pub struct Bell {
     /// Flash a border round the window's edges on BEL.
     pub visual: bool,
@@ -577,7 +564,6 @@ impl Default for Config {
             clipboard: Clipboard::default(),
             layout: Layout::default(),
             shell: Shell::default(),
-            scrollback: Scrollback::default(),
             bell: Bell::default(),
             notify: Notify::default(),
             keys: Keys {
@@ -591,6 +577,10 @@ impl Default for Config {
     }
 }
 
+/// A section or key not named here is passed over without a word:
+/// `[ai]` is ply-ai's, and `[scrollback] lines`, a setting until Ply
+/// took the row count for itself (`ply_term::SCROLLBACK_ROWS`), stays in
+/// configs written before that and must not fail them.
 #[derive(Debug, Deserialize, Default)]
 struct RawConfig {
     #[serde(default)]
@@ -605,8 +595,6 @@ struct RawConfig {
     mouse: RawMouse,
     #[serde(default)]
     shell: RawShell,
-    #[serde(default)]
-    scrollback: RawScrollback,
     #[serde(default)]
     bell: RawBell,
     #[serde(default)]
@@ -700,11 +688,6 @@ fn parse_keys(v: &toml::Value) -> Keys {
         }
     }
     keys
-}
-
-#[derive(Debug, Deserialize, Default)]
-struct RawScrollback {
-    lines: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -910,9 +893,6 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     }
     if let Some(n) = raw.layout.masters {
         cfg.layout.masters = n.max(1);
-    }
-    if let Some(n) = raw.scrollback.lines {
-        cfg.scrollback.lines = n.clamp(100, 200_000);
     }
     if let Some(v) = raw.bell.visual {
         cfg.bell.visual = v;
@@ -1583,7 +1563,9 @@ preset = "zellij"
 
     #[test]
     fn option_space_is_a_setting_not_a_chord() {
-        let dir = tempfile_dir().join("option-space");
+        // Its own folder: `tempfile_dir()` is shared, and the test that
+        // removes it took this one's file with it.
+        let dir = std::env::temp_dir().join(format!("ply-cfg-optspace-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
         std::fs::write(&path, "[keys]\noption_space = \"escape\"\n").unwrap();

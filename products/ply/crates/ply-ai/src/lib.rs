@@ -67,11 +67,13 @@ multiplexer, written in Rust. What it has:
   any Ghostty theme name or file, bg_opacity), [window] (blur, \
   padding (sides), padding_y (top / bottom, 0 by default), \
   decorations (off by default), cols/rows, maximized), [cursor], \
-  [scrollback], [bell], \
+  [bell], \
   [mouse], [shell], [clipboard], [keys], [ai] (providers: ollama, \
   aalpaca, anthropic, openai, copilot; profiles). Every option, \
   commented at its default, is in config.example.toml beside it \
-  (`ply config-template --example` prints it).
+  (`ply config-template --example` prints it). Scrollback is not a \
+  setting: Ply keeps 10,000 rows per pane; an old `[scrollback] \
+  lines` is ignored.
 * Kitty graphics and OSC 8 hyperlinks work; ply advertises as \
   TERM_PROGRAM=ghostty so image previews enable themselves.
 * Inside this pane: `/models` lists / switches models, `/reset` \

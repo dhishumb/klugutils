@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Config, RawBell, RawClipboard, RawConfig, RawCursor, RawFont, RawLayout, RawMouse, RawNotify,
-    RawScrollback, RawShell, RawTheme, RawWindow, parse,
+    RawShell, RawTheme, RawWindow, parse,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,6 +70,44 @@ fn every_default_line_uncommented_is_the_defaults() {
     assert_eq!(parse_counting("[cursor]\nshape = \"blocky\"\n").1, 1);
 }
 
+/// `[scrollback] lines` is no longer a setting (Ply keeps
+/// `ply_term::SCROLLBACK_ROWS` per pane), and a config that still has it
+/// loads as if it didn't: no error, no warning, every other line applied.
+/// A value the old parser refused (negative, a word) failed the whole
+/// file before; it is passed over like any other now.
+#[test]
+fn a_config_with_scrollback_lines_still_loads_quietly() {
+    for lines in ["500", "200000", "-1", "\"lots\""] {
+        let text = format!(
+            "[font]\nsize = 15\n\n[scrollback]\nlines = {lines}\n\n[bell]\naudible = true\n"
+        );
+        let (cfg, warnings) = parse_counting(&text);
+        assert_eq!(warnings, 0, "lines = {lines} warned");
+        assert_eq!(cfg.font.size, 15.0, "lines = {lines}: [font] lost");
+        assert!(cfg.bell.audible, "lines = {lines}: [bell] lost");
+        let mut want = Config::default();
+        want.font.size = 15.0;
+        want.font.line_height = cfg.font.line_height;
+        want.bell.audible = true;
+        assert_eq!(cfg, want, "lines = {lines}");
+    }
+    // Through `load`, from a file, as the window and plyd read it.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, "[scrollback]\nlines = 50000\n[window]\ncols = 120\n").unwrap();
+    assert_eq!(crate::load(&path).window.cols, 120);
+}
+
+#[test]
+fn the_template_has_no_scrollback_section() {
+    assert!(
+        !CONFIG_TEMPLATE.contains("[scrollback]"),
+        "[scrollback] is not a setting any more"
+    );
+    assert!(!CONFIG_EXAMPLE.contains("[scrollback]"));
+    assert!(!starter().contains("[scrollback]"));
+}
+
 /// The words `[keys]` reads as options rather than chords: the string
 /// patterns of `parse_keys`'s match arms, read from the source so an arm
 /// added there is an option the template must name.
@@ -119,7 +157,6 @@ fn every_key_the_parser_takes_is_in_the_template() {
         ("window", serde_fields::<RawWindow>()),
         ("mouse", serde_fields::<RawMouse>()),
         ("shell", serde_fields::<RawShell>()),
-        ("scrollback", serde_fields::<RawScrollback>()),
         ("bell", serde_fields::<RawBell>()),
         ("notify", serde_fields::<RawNotify>()),
         ("keys", &keys_words),

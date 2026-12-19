@@ -239,6 +239,15 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            // The window's peek shows this pane now (or closed): while
+            // the window has the focus, the pane has been looked at.
+            ClientMsg::Peek { pane } => {
+                notices.set_peek(conn_id, pane);
+                if let Some(s) = &session {
+                    s.lock().await.clear_seen(&notices);
+                }
+            }
+
             ClientMsg::ResizeWindow { cols, rows } => {
                 if let Some(s) = &session {
                     let storage = mux.lock().await.storage();

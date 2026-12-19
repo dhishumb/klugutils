@@ -508,9 +508,8 @@ pub fn topic_of(a: &Action) -> &'static str {
         // with ⌘? and ⌘. in the row's tail it would be `help`'s only key.
         Files | Ripgrep | Sessions | Search | History | Dirs | CopyMode | PromptPrev
         | PromptNext | CopyLastOutput | ClearHistory | ScrollUp | ScrollDown | ScrollPageUp
-        | ScrollPageDown | ScrollHalfUp | ScrollHalfDown | ScrollBottom | Palette | LastNotice => {
-            "find"
-        }
+        | ScrollPageDown | ScrollHalfUp | ScrollHalfDown | ScrollBottom | Palette | LastNotice
+        | Peek(_) | PeekNewest => "find",
         AiRight | AiDown | FixLast => "ai",
         ToggleDecorations | ToggleMaximize | ToggleFullscreen | Theme(_) | Themes | Fonts
         | Font(_) | FontSize(_) | Notify(_) | Quit => "window",
@@ -620,6 +619,8 @@ pub fn word(a: &Action) -> String {
         Notify(true) => "notices on".into(),
         Notify(false) => "notices off".into(),
         LastNotice => "last notice".into(),
+        Peek(_) => "peek".into(),
+        PeekNewest => "peek newest".into(),
         Nop => "nothing".into(),
         Restart => "restart".into(),
         RestartNow => "restart now".into(),

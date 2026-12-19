@@ -166,7 +166,7 @@ fn a_bold_italic_cluster_only_upright_faces_have_is_drawn_bold() {
 }
 
 #[cfg(target_os = "macos")]
-fn heap_in_use() -> usize {
+pub(super) fn heap_in_use() -> usize {
     #[repr(C)]
     #[derive(Default)]
     struct MallocStats {
@@ -265,15 +265,36 @@ fn trap_rows_cost_the_workers_megabytes_not_hundreds() {
 fn a_font_pick_unused_for_a_day_is_forgotten_and_a_used_one_stays() {
     let _ = font_db(FAMILY);
     let attrs = Attrs::new().family(Family::Name(FAMILY));
-    let t0 = Instant::now();
     // Clusters no other test asks for, so a parallel test can't touch them.
     let (old, used) = ("Ѭ", "Ѯ");
-    fallback::picks_at(&[(old, attrs), (used, attrs)], t0);
-    assert!(fallback::cached(old, attrs) && fallback::cached(used, attrs));
-    fallback::picks_at(&[(used, attrs)], t0 + Duration::from_secs(23 * 3600));
-    fallback::sweep(t0 + Duration::from_secs(25 * 3600));
-    assert!(!fallback::cached(old, attrs), "unused for 25 h");
-    assert!(fallback::cached(used, attrs), "used 2 h before the sweep");
+    // The picks are one table for the process. A parallel test can empty
+    // it under this one: by building a font database, which throws the
+    // table away, or by sweeping it with a clock days ahead of this
+    // one's. Either loses a pick this test expects kept, once; a sweep
+    // that forgets what it should keep loses it on every attempt.
+    let attempt = || {
+        let t0 = Instant::now();
+        fallback::picks_at(&[(old, attrs), (used, attrs)], t0);
+        let both = fallback::cached(old, attrs) && fallback::cached(used, attrs);
+        fallback::picks_at(&[(used, attrs)], t0 + Duration::from_secs(23 * 3600));
+        fallback::sweep(t0 + Duration::from_secs(25 * 3600));
+        (
+            both,
+            fallback::cached(old, attrs),
+            fallback::cached(used, attrs),
+        )
+    };
+    let mut seen = attempt();
+    for _ in 0..20 {
+        if seen.0 && seen.2 {
+            break;
+        }
+        seen = attempt();
+    }
+    let (both, old_kept, used_kept) = seen;
+    assert!(both, "both picks are remembered");
+    assert!(!old_kept, "unused for 25 h");
+    assert!(used_kept, "used 2 h before the sweep");
 }
 
 #[test]
