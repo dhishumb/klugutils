@@ -750,3 +750,20 @@ fn default_export_path(name: &str) -> String {
         .map(|d| d.join(name).to_string_lossy().into_owned())
         .unwrap_or_else(|| name.to_string())
 }
+
+impl ListenerPicker {
+    /// A picker over a fixed list, with no background thread: for tests,
+    /// screenshots and demos.
+    pub fn with_listeners(listeners: Vec<Listener>) -> Self {
+        let (_tx, rx) = mpsc::channel();
+        ListenerPicker {
+            listeners,
+            error: None,
+            rx,
+            selected: BTreeSet::new(),
+            filter: String::new(),
+            command: String::new(),
+            updated: Some(Instant::now()),
+        }
+    }
+}

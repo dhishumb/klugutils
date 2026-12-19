@@ -25,3 +25,9 @@ eframe.workspace = true
 egui.workspace = true
 libc = "0.2.191"
 serde_json.workspace = true
+
+[dev-dependencies]
+# The screenshot tour (tests/ui_tour.rs): drives the real app headlessly
+# and renders it with wgpu (Metal on macOS).
+egui_kittest = { version = "0.36", features = ["eframe", "wgpu", "snapshot"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

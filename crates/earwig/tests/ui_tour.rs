@@ -1,0 +1,844 @@
+//! Screenshot tour: the real app shell (`app.rs`) and its widgets
+//! (`earwig-ui`), driven headlessly with egui_kittest and rendered with
+//! wgpu to PNG files a reviewer can open. Clicks and typing go through the
+//! same input path as a real window, and the assertions check that they
+//! work (sorting, filtering, selection, pause/clear, tabs, flame zoom,
+//! opening and exporting a session).
+//!
+//! ```sh
+//! cargo test -p earwig --test ui_tour -- --nocapture
+//! ```
+//!
+//! Writes `target/ui-tour/*.png` (and `assertions.txt`). Nothing is
+//! compared against stored images. The data is fixed (see `support`), no
+//! process is attached or started and nothing touches the network.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+
+use earwig::app::tour::Shell;
+use earwig_core::{Session, SessionExport};
+use earwig_ui::{ListenerPicker, ProfileTab, SessionView, Tab};
+use egui::accesskit::Role;
+use egui::{Key, Modifiers, PointerButton, Pos2, Rect, Theme, Vec2};
+use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable};
+use egui_kittest::{Harness, Node};
+
+type H = Harness<'static, Shell>;
+
+fn out_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-tour");
+    std::fs::create_dir_all(dir.join("data")).unwrap();
+    dir.canonicalize().unwrap()
+}
+
+/// Remove the pictures of an earlier run.
+fn clean(dir: &Path) {
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        if e.path().extension().is_some_and(|x| x == "png") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+}
+
+/// One theme at one window size.
+struct Pass {
+    theme: Theme,
+    size: Vec2,
+    tag: String,
+    dir: PathBuf,
+    /// Screenshot only the scenes in `SMALL` (the small-window pass).
+    small: bool,
+    files: Vec<String>,
+    checks: Vec<String>,
+    /// Layout problems seen while driving the UI (not failures).
+    findings: Vec<String>,
+}
+
+/// Scenes also shot at the small window size, to expose overflow.
+const SMALL: &[&str] = &[
+    "02-shell-listeners",
+    "06-traffic-full",
+    "07-traffic-http-selected",
+    "09-connections-sorted-filtered-selected",
+    "11-logs-search-selected",
+    "14-profile-functions",
+    "17-profile-flame",
+    "19-profile-heap",
+    "20-profile-heap-leaks-allocsites",
+    "21-traffic-reduced",
+    "24-exited-logs",
+    "26-empty-traffic",
+];
+
+impl Pass {
+    fn new(theme: Theme, w: f32, h: f32, small: bool) -> Pass {
+        let t = match theme {
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+        };
+        Pass {
+            theme,
+            size: Vec2::new(w, h),
+            tag: format!("{t}-{w}x{h}"),
+            dir: out_dir(),
+            small,
+            files: Vec::new(),
+            checks: Vec::new(),
+            findings: Vec::new(),
+        }
+    }
+
+    fn harness(&self, shell: Shell) -> H {
+        let mut h = Harness::builder()
+            .with_size(self.size)
+            .with_theme(self.theme)
+            .with_max_steps(16)
+            .wgpu()
+            .build_eframe(move |_| shell);
+        h.run_ok();
+        h
+    }
+
+    /// Render the current frame (pointer removed, so no hover effects or
+    /// tooltips) to `<name>-<theme>-<size>.png`.
+    fn shot(&mut self, h: &mut H, name: &str) {
+        if self.small && !SMALL.contains(&name) {
+            return;
+        }
+        h.remove_cursor();
+        settle(h);
+        self.save(h, name);
+    }
+
+    /// Render with the pointer where it is (for tooltips).
+    fn shot_hover(&mut self, h: &mut H, name: &str) {
+        if self.small && !SMALL.contains(&name) {
+            return;
+        }
+        self.save(h, name);
+    }
+
+    fn save(&mut self, h: &mut H, name: &str) {
+        let img = h.render().expect("render with wgpu");
+        let file = format!("{name}-{}.png", self.tag);
+        img.save(self.dir.join(&file)).unwrap();
+        self.files.push(file);
+    }
+
+    fn finding(&mut self, what: String) {
+        let line = format!("FINDING [{}] {what}", self.tag);
+        println!("{line}");
+        self.findings.push(line);
+    }
+
+    /// Note table columns whose header is cut off by the window's right
+    /// edge (there is no horizontal scrolling, so they cannot be seen,
+    /// sorted or filtered).
+    fn offscreen_columns(&mut self, h: &H, table: &str, headers: &[&str]) {
+        let cut: Vec<String> = headers
+            .iter()
+            .filter_map(|c| {
+                let r = h.query_all_by_label(c).next()?.rect();
+                (r.right() > self.size.x)
+                    .then(|| format!("{c} (x {:.0}..{:.0})", r.left(), r.right()))
+            })
+            .collect();
+        if !cut.is_empty() {
+            self.finding(format!(
+                "{table}: columns past the right edge ({:.0} px): {}",
+                self.size.x,
+                cut.join(", ")
+            ));
+        }
+    }
+
+    /// Whether the widget labelled `label` is fully inside the window, so
+    /// a click can reach it. Required at the full size; a finding at the
+    /// small size.
+    #[track_caller]
+    fn reachable(&mut self, h: &H, label: &str) -> bool {
+        let r = h.get_by_label(label).rect();
+        let ok = r.right() <= self.size.x && r.bottom() <= self.size.y;
+        if !ok {
+            let msg = format!("{label:?} is outside the window ({r:?}): cannot be clicked");
+            assert!(self.small, "[{}] {msg}", self.tag);
+            self.finding(msg);
+        }
+        ok
+    }
+
+    #[track_caller]
+    fn check(&mut self, what: &str, ok: bool) {
+        assert!(ok, "[{}] FAILED: {what}", self.tag);
+        let line = format!("ok   [{}] {what}", self.tag);
+        println!("{line}");
+        self.checks.push(line);
+    }
+}
+
+fn settle(h: &mut H) {
+    h.run_ok();
+    h.run_steps(2);
+}
+
+// ------------------------------------------------------------ queries
+
+/// A node's text: AccessKit keeps a `Label`'s text in its value.
+fn text(n: &AccessKitNode<'_>) -> Option<String> {
+    if n.role() == Role::Label {
+        n.value()
+    } else {
+        n.label()
+    }
+}
+
+fn label_of(n: &Node<'_>) -> String {
+    text(&n.accesskit_node()).unwrap_or_default()
+}
+
+fn has_label(h: &H, label: &str) -> bool {
+    h.query_all_by_label(label).next().is_some()
+}
+
+/// Any node whose label or value contains `part` (combo boxes keep the
+/// selected text in their value).
+fn has_text(h: &H, part: &str) -> bool {
+    let part = part.to_string();
+    h.query_all_by(move |n| {
+        n.label().is_some_and(|l| l.contains(&part)) || n.value().is_some_and(|v| v.contains(&part))
+    })
+    .next()
+    .is_some()
+}
+
+fn has_label_containing(h: &H, part: &str) -> bool {
+    h.query_all_by_label_contains(part).next().is_some()
+}
+
+/// The single node whose label starts with `prefix`.
+fn starting<'a>(h: &'a H, prefix: &'a str) -> Node<'a> {
+    let all: Vec<Node<'a>> = h
+        .query_all_by(move |n| text(n).is_some_and(|l| l.starts_with(prefix)))
+        .collect();
+    assert_eq!(all.len(), 1, "one node labelled {prefix:?}...: {all:?}");
+    all[0]
+}
+
+fn click(h: &mut H, label: &str) {
+    h.get_by_label(label).click();
+    settle(h);
+}
+
+fn click_starting(h: &mut H, prefix: &str) {
+    starting(h, prefix).click();
+    settle(h);
+}
+
+/// Click the widget labelled `label` that is on the same row as the one
+/// labelled `anchor` (for labels used twice, like the two "Clear"s).
+fn click_beside(h: &mut H, label: &str, anchor: &str) {
+    let a = h.get_by_label(anchor).rect();
+    let r = h
+        .query_all_by_label(label)
+        .filter(|n| (n.rect().center().y - a.center().y).abs() < 8.0)
+        .min_by(|x, y| {
+            (x.rect().center().x - a.center().x)
+                .abs()
+                .total_cmp(&(y.rect().center().x - a.center().x).abs())
+        })
+        .unwrap_or_else(|| panic!("no {label:?} beside {anchor:?}"))
+        .rect();
+    pointer_click(h, r.center());
+}
+
+fn is_enabled(h: &H, label: &str) -> bool {
+    !h.get_by_label(label).accesskit_node().is_disabled()
+}
+
+/// "N of M <noun>" from a table's toolbar.
+fn status(h: &H, noun: &str) -> (usize, usize) {
+    let suffix = format!(" {noun}");
+    let n = h
+        .query_all_by(move |n| {
+            text(n).is_some_and(|l| {
+                let head = l.split(" · ").next().unwrap_or("");
+                head.ends_with(&suffix) && head.contains(" of ")
+            })
+        })
+        .next()
+        .unwrap_or_else(|| {
+            let labels: Vec<String> = h
+                .query_all_by(|n| text(n).is_some())
+                .map(|n| format!("{:?} {:?}", n.accesskit_node().role(), label_of(&n)))
+                .collect();
+            panic!("no status line for {noun} in {labels:#?}")
+        });
+    let l = label_of(&n);
+    let mut words = l.split_whitespace();
+    let shown = words.next().unwrap().parse().unwrap();
+    words.next();
+    let total = words.next().unwrap().parse().unwrap();
+    (shown, total)
+}
+
+fn inputs(h: &H) -> Vec<Node<'_>> {
+    h.query_all_by_role(Role::TextInput).collect()
+}
+
+/// The text box right under the widget labelled `label` (a column's
+/// filter under its header, the listener filter under "Listening").
+fn input_below<'a>(h: &'a H, label: &str) -> Node<'a> {
+    let r = h.get_by_label(label).rect();
+    inputs(h)
+        .into_iter()
+        .filter(|i| {
+            let ir = i.rect();
+            ir.top() >= r.bottom() - 2.0 && ir.left() <= r.center().x && ir.right() >= r.left()
+        })
+        .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+        .unwrap_or_else(|| panic!("no text box under {label:?}"))
+}
+
+/// The text box on the same row as `label`, nearest to its right.
+fn input_right_of<'a>(h: &'a H, label: &str) -> Node<'a> {
+    let r = h.get_by_label(label).rect();
+    inputs(h)
+        .into_iter()
+        .filter(|i| (i.rect().center().y - r.center().y).abs() < 8.0 && i.rect().left() > r.left())
+        .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .unwrap_or_else(|| panic!("no text box right of {label:?}"))
+}
+
+/// The text box on the same row as `label`, nearest to its left.
+fn input_left_of<'a>(h: &'a H, label: &str) -> Node<'a> {
+    let r = h.get_by_label(label).rect();
+    inputs(h)
+        .into_iter()
+        .filter(|i| (i.rect().center().y - r.center().y).abs() < 8.0 && i.rect().right() < r.left())
+        .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .unwrap_or_else(|| panic!("no text box left of {label:?}"))
+}
+
+/// Click a text box, select what is in it and type `text` over it.
+fn type_into(h: &mut H, pick: impl Fn(&H) -> Rect, text: &str) {
+    let r = pick(h);
+    pointer_click(h, r.center());
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    settle(h);
+    h.event(egui::Event::Text(text.to_string()));
+    settle(h);
+}
+
+fn pointer_click(h: &mut H, pos: Pos2) {
+    h.event(egui::Event::PointerMoved(pos));
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::default(),
+        });
+    }
+    settle(h);
+}
+
+/// Click a table row by a cell whose text matches: the middle one of the
+/// matching cells on screen (the top row can sit half under the header),
+/// near the cell's left edge (long cells reach past the window).
+fn click_row(h: &mut H, matches: impl Fn(&str) -> bool + 'static) {
+    let mut cells: Vec<Rect> = h
+        .query_all_by(move |n| n.role() == Role::Label && text(n).is_some_and(|t| matches(&t)))
+        .map(|n| n.rect())
+        .collect();
+    assert!(!cells.is_empty(), "no matching row on screen");
+    cells.sort_by(|a, b| a.top().total_cmp(&b.top()));
+    let r = cells[cells.len() / 2];
+    pointer_click(h, r.left_center() + Vec2::new(10.0, 0.0));
+}
+
+/// Cell texts of the column under the header `header`, top to bottom.
+fn column(h: &H, header: &str) -> Vec<String> {
+    let hr = h.get_by_label(header).rect();
+    let mut cells: Vec<(f32, String)> = h
+        .query_all_by(move |n| n.role() == Role::Label)
+        .filter(|n| {
+            let r = n.rect();
+            (r.left() - hr.left()).abs() < 6.0 && r.top() > hr.bottom() + 20.0
+        })
+        .map(|n| (n.rect().top(), label_of(&n)))
+        .collect();
+    cells.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cells.into_iter().map(|c| c.1).collect()
+}
+
+fn numbers(cells: &[String]) -> Vec<u64> {
+    cells.iter().filter_map(|c| c.parse().ok()).collect()
+}
+
+// --------------------------------------------------------------- data
+
+fn view(e: SessionExport) -> SessionView {
+    SessionView::new(Session::open_export(e))
+}
+
+fn sessions() -> Vec<SessionView> {
+    vec![
+        view(support::api_session()),
+        view(support::node_session()),
+        view(support::exited_session()),
+        view(support::empty_session()),
+    ]
+}
+
+// ------------------------------------------------------------- scenes
+
+/// The shell with nothing open: no listeners, then listeners, filtering,
+/// selection, the open-export box (error, then a real file).
+fn shell_scenes(p: &mut Pass) {
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(vec![]),
+        support::reduced_caps(),
+        vec![],
+        0,
+    ));
+    p.check(
+        "empty shell: no-listeners placeholder shown",
+        has_label(&h, "No listening processes found yet."),
+    );
+    p.check(
+        "empty shell: Open-selected disabled with nothing selected",
+        !is_enabled(&h, "Open 0 selected"),
+    );
+    p.shot(&mut h, "01-shell-empty");
+    h.get_by_label_contains("reduced mode: no packet capture")
+        .hover();
+    h.run_steps(30);
+    p.check(
+        "hovering the capabilities line shows the feature list",
+        has_label_containing(&h, "✘ packet capture"),
+    );
+    p.shot_hover(&mut h, "01b-shell-empty-caps-tooltip");
+
+    let listeners = support::listeners();
+    let n = listeners.len();
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(listeners),
+        support::reduced_caps(),
+        vec![],
+        0,
+    ));
+    let rows = |h: &H| {
+        h.query_all_by_role(Role::CheckBox)
+            .filter(|c| label_of(c).starts_with(':'))
+            .count()
+    };
+    p.check(
+        &format!("listener list shows all {n} listeners"),
+        rows(&h) == n,
+    );
+    click(&mut h, ":8080  orders-api  (pid 81189)");
+    p.check(
+        "ticking a listener enables 'Open 1 selected'",
+        is_enabled(&h, "Open 1 selected"),
+    );
+    p.shot(&mut h, "02-shell-listeners");
+    type_into(&mut h, |h| input_below(h, "Listening").rect(), "node");
+    let shown = rows(&h);
+    p.check(
+        &format!("typing 'node' in the listener filter leaves {shown} of {n} rows"),
+        shown > 0 && shown < n,
+    );
+    click(&mut h, ":3000  node  (pid 5151)");
+    p.check(
+        "selection survives filtering: 'Open 2 selected'",
+        is_enabled(&h, "Open 2 selected"),
+    );
+    p.shot(&mut h, "03-shell-listeners-filtered");
+    click_beside(&mut h, "Clear", "Open 2 selected");
+    p.check(
+        "Clear empties the selection",
+        has_label(&h, "Open 0 selected"),
+    );
+
+    // Open an exported session: a bad path, then a real export file.
+    let missing = p.dir.join("data/no-such-file.json");
+    type_into(
+        &mut h,
+        |h| input_left_of(h, "Open").rect(),
+        missing.to_str().unwrap(),
+    );
+    click(&mut h, "Open");
+    p.check(
+        "opening a missing file shows an error, no tab",
+        h.state()
+            .error()
+            .is_some_and(|e| e.contains("no-such-file.json"))
+            && h.state().sessions().is_empty(),
+    );
+    p.shot(&mut h, "04-shell-open-error");
+    let file = p.dir.join("data/earwig-orders-api-81189.json");
+    support::api_session().save(&file).unwrap();
+    type_into(
+        &mut h,
+        |h| input_left_of(h, "Open").rect(),
+        file.to_str().unwrap(),
+    );
+    click(&mut h, "Open");
+    p.check(
+        "opening an export adds a tab on its Profile tab",
+        h.state().error().is_none()
+            && h.state().sessions().len() == 1
+            && h.state().sessions()[0].tab == Tab::Profile,
+    );
+    p.shot(&mut h, "05-shell-opened-export");
+}
+
+/// Four sessions: full-mode API, reduced-mode node, an exited command and
+/// one with no data yet.
+fn session_scenes(p: &mut Pass) {
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(support::listeners()),
+        support::reduced_caps(),
+        sessions(),
+        0,
+    ));
+    click(&mut h, ":8080  orders-api  (pid 81189)");
+
+    // --- Traffic (full mode)
+    p.check(
+        "full-mode session opens on Traffic",
+        h.state().sessions()[0].tab == Tab::Traffic,
+    );
+    let (shown, total) = status(&h, "flows");
+    p.check(
+        &format!("traffic table shows {shown} of {total} flows"),
+        total == support::api_session().flows.len() && shown == total,
+    );
+    p.shot(&mut h, "06-traffic-full");
+    click_row(&mut h, |t| t == "GET /api/orders/1042");
+    p.check(
+        "clicking an HTTP row opens the details pane with request and response",
+        has_label_containing(&h, "── request ──") && has_label_containing(&h, "── response"),
+    );
+    p.shot(&mut h, "07-traffic-http-selected");
+    p.offscreen_columns(
+        &h,
+        "Traffic",
+        &[
+            "Time",
+            "Kind",
+            "Host",
+            "Request",
+            "Status",
+            "Service",
+            "Bytes in",
+            "Bytes out",
+            "Duration",
+        ],
+    );
+    if p.reachable(&h, "Status") {
+        click(&mut h, "Status");
+        p.check(
+            "clicking 'Status' sorts: header shows ▲",
+            has_label(&h, "Status ▲"),
+        );
+        // The view jumps to the top of the new order (the table was following
+        // the newest rows at the bottom).
+        let up = numbers(&column(&h, "Status ▲"));
+        p.check(
+            &format!("status ascending from the top ({} numeric cells)", up.len()),
+            up.len() > 5 && up.windows(2).all(|w| w[0] <= w[1]) && up[0] < 300,
+        );
+        click(&mut h, "Status ▲");
+        let down = numbers(&column(&h, "Status ▼"));
+        p.check(
+            &format!(
+                "second click: status descending ({} numeric cells)",
+                down.len()
+            ),
+            down.len() > 5 && down.windows(2).all(|w| w[0] >= w[1]) && down[0] >= 500,
+        );
+        click(&mut h, "Arrival order");
+        p.check(
+            "'Arrival order' removes the sort",
+            has_label(&h, "Status") && !has_label(&h, "Arrival order"),
+        );
+    }
+
+    // --- Connections
+    click_starting(&mut h, "Connections (");
+    p.check(
+        "clicking the Connections tab switches to it",
+        h.state().sessions()[0].tab == Tab::Connections,
+    );
+    p.shot(&mut h, "08-connections");
+    p.offscreen_columns(
+        &h,
+        "Connections",
+        &[
+            "Time",
+            "Host",
+            "Port",
+            "Proto",
+            "Service",
+            "State",
+            "Bytes in",
+            "Bytes out",
+            "Duration",
+        ],
+    );
+    if p.reachable(&h, "Port") {
+        click(&mut h, "Port");
+        let up = numbers(&column(&h, "Port ▲"));
+        p.check(
+            &format!("'Port' click sorts ascending ({} rows read)", up.len()),
+            up.len() > 5 && up.windows(2).all(|w| w[0] <= w[1]),
+        );
+        click(&mut h, "Port ▲");
+        let down = numbers(&column(&h, "Port ▼"));
+        p.check(
+            "second 'Port' click sorts descending",
+            down.len() > 5
+                && down.windows(2).all(|w| w[0] >= w[1])
+                && down[0] > *up.first().unwrap(),
+        );
+    }
+    let (before, total) = status(&h, "connections");
+    type_into(&mut h, |h| input_below(h, "Host").rect(), "amazonaws");
+    let (after, _) = status(&h, "connections");
+    p.check(
+        &format!("Host filter 'amazonaws': {before} -> {after} of {total} connections"),
+        after > 0 && after < before,
+    );
+    let hosts = column(&h, "Host");
+    p.check(
+        "every visible host matches the filter",
+        !hosts.is_empty() && hosts.iter().all(|c| c.contains("amazonaws")),
+    );
+    click_row(&mut h, |t| t.contains("amazonaws.com ("));
+    p.check(
+        "clicking a connection shows its details",
+        has_label_containing(&h, "first seen"),
+    );
+    p.shot(&mut h, "09-connections-sorted-filtered-selected");
+
+    // --- Logs
+    click_starting(&mut h, "Logs (");
+    p.check(
+        "Logs tab: all 320 lines",
+        status(&h, "log lines") == (320, 320),
+    );
+    p.shot(&mut h, "10-logs");
+    type_into(&mut h, |h| input_right_of(h, "Search").rect(), "export");
+    let (found, _) = status(&h, "log lines");
+    p.check(
+        &format!("search 'export' narrows logs to {found}"),
+        found > 0 && found < 320,
+    );
+    click_row(&mut h, |t| t.starts_with("export failed"));
+    p.check(
+        "selecting the multi-line error opens its details",
+        has_label_containing(&h, "ERROR [orders_api::reports] via orders-api.log (Json)"),
+    );
+    p.shot(&mut h, "11-logs-search-selected");
+    click(&mut h, "Pause");
+    p.check(
+        "Pause turns into Resume and the status says paused",
+        has_label(&h, "Resume") && has_label_containing(&h, "paused, 0 waiting"),
+    );
+    p.shot(&mut h, "12-logs-paused");
+    click(&mut h, "Resume");
+    click_beside(&mut h, "Clear", "Pause");
+    p.check(
+        "Clear empties the log table",
+        status(&h, "log lines") == (0, 0),
+    );
+    p.shot(&mut h, "13-logs-cleared");
+
+    // --- Profile
+    click_starting(&mut h, "Profile (");
+    p.check(
+        "Profile tab shows the latest of 2 windows",
+        has_text(&h, "window 2 of 2"),
+    );
+    p.check(
+        "recorded session: profiling controls say not running",
+        has_label(&h, "process not running: showing what was recorded"),
+    );
+    p.shot(&mut h, "14-profile-functions");
+    click(&mut h, "Modules");
+    p.check(
+        "Modules sub-tab",
+        h.state().sessions()[0].profile().tab == ProfileTab::Modules,
+    );
+    p.shot(&mut h, "15-profile-modules");
+    click(&mut h, "Call tree");
+    p.shot(&mut h, "16-profile-calltree");
+    click(&mut h, "Flame graph");
+    p.check(
+        "flame graph starts unzoomed (Zoom out disabled)",
+        !is_enabled(&h, "Zoom out"),
+    );
+    p.shot(&mut h, "17-profile-flame");
+    let caption = |h: &H| label_of(&h.get_by_label_contains("click a box to zoom"));
+    let before = caption(&h);
+    let zr = h.get_by_label("Zoom out").rect();
+    pointer_click(
+        &mut h,
+        Pos2::new(zr.left() + 120.0, zr.bottom() + 3.0 + 18.0 * 2.5),
+    );
+    let after = caption(&h);
+    p.check(
+        &format!(
+            "clicking a flame box zooms: '{}' -> '{}'",
+            before.split("  ·").next().unwrap_or(""),
+            after.split("  ·").next().unwrap_or("")
+        ),
+        after != before && is_enabled(&h, "Zoom out"),
+    );
+    p.shot(&mut h, "18-profile-flame-zoomed");
+    click(&mut h, "Reset zoom");
+    p.check("Reset zoom restores the root", caption(&h) == before);
+    click(&mut h, "Heap");
+    p.check("Heap sub-tab: 20 snapshots", has_label(&h, "20 snapshots"));
+    p.shot(&mut h, "19-profile-heap");
+    h.get_by_label_contains("Allocation sites at")
+        .scroll_to_me();
+    settle(&mut h);
+    p.shot(&mut h, "20-profile-heap-leaks-allocsites");
+
+    // --- Reduced-mode node session
+    click_starting(&mut h, "node (5151) ·");
+    p.check(
+        "clicking a session tab activates it",
+        h.state().active() == 1,
+    );
+    p.check(
+        "reduced-mode session opens on Connections",
+        h.state().sessions()[1].tab == Tab::Connections,
+    );
+    click(&mut h, "Traffic");
+    p.check(
+        "reduced-mode Traffic shows the capture banner",
+        has_label(
+            &h,
+            "Reduced mode: byte counts from socket polling only, no packet contents.",
+        ),
+    );
+    p.check(
+        "reduced-mode Traffic lists the polled connections",
+        status(&h, "flows").1 == support::node_session().connections.len(),
+    );
+    p.shot(&mut h, "21-traffic-reduced");
+    click_starting(&mut h, "Profile (");
+    p.shot(&mut h, "22-node-profile-functions");
+    click(&mut h, "Flame graph");
+    p.shot(&mut h, "23-node-profile-flame");
+
+    // --- Exited session
+    click(&mut h, "worker (90411) · ended");
+    p.check(
+        "exited session says how it ended",
+        has_label(&h, "exited with code 101"),
+    );
+    click_starting(&mut h, "Logs (");
+    p.shot(&mut h, "24-exited-logs");
+    click_starting(&mut h, "Profile");
+    p.shot(&mut h, "25-exited-profile");
+
+    // --- A session with no data yet
+    click_starting(&mut h, "postgres (6262) ·");
+    click(&mut h, "Traffic");
+    p.shot(&mut h, "26-empty-traffic");
+    click_starting(&mut h, "Connections (");
+    p.check(
+        "empty session: 0 of 0 connections",
+        status(&h, "connections") == (0, 0),
+    );
+    p.shot(&mut h, "27-empty-connections");
+    click_starting(&mut h, "Logs (");
+    p.shot(&mut h, "28-empty-logs");
+    click(&mut h, "Profile");
+    p.shot(&mut h, "29-empty-profile");
+    click(&mut h, "Heap");
+    p.shot(&mut h, "30-empty-profile-heap");
+
+    // --- Close the empty session's tab.
+    let tab = starting(&h, "postgres (6262) ·").rect();
+    let x = h
+        .query_all_by_role_and_label(Role::Button, "x")
+        .filter(|b| {
+            b.rect().left() > tab.right() && (b.rect().center().y - tab.center().y).abs() < 8.0
+        })
+        .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .unwrap()
+        .rect();
+    pointer_click(&mut h, x.center());
+    p.check(
+        "the tab's x closes it",
+        h.state().sessions().len() == 3 && !has_label_containing(&h, "postgres (6262)"),
+    );
+
+    // --- Export from a session header to a file.
+    click_starting(&mut h, "orders-api (81189) ·");
+    let out = p.dir.join(format!("data/exported-{}.json", p.tag));
+    let _ = std::fs::remove_file(&out);
+    type_into(
+        &mut h,
+        |h| {
+            h.query_by(|n| {
+                n.role() == Role::TextInput
+                    && n.value()
+                        .is_some_and(|v| v.ends_with("earwig-orders-api-81189.json"))
+            })
+            .expect("the export path box")
+            .rect()
+        },
+        out.to_str().unwrap(),
+    );
+    click(&mut h, "Export");
+    let saved = Session::load(&out).map(|s| s.connections(&Default::default()).len());
+    p.check(
+        &format!("Export writes a loadable file ({saved:?} connections)"),
+        has_label_containing(&h, "saved ")
+            && saved.is_ok_and(|n| n == support::api_session().connections.len()),
+    );
+    p.shot(&mut h, "31-session-exported");
+}
+
+#[test]
+fn ui_tour() {
+    // Times in the tables are local time: show them in UTC so the pictures
+    // are the same on every machine. Set before any thread reads it.
+    // SAFETY: the tour is the only test in this binary; nothing else is
+    // running yet.
+    unsafe { std::env::set_var("TZ", "UTC") };
+    clean(&out_dir());
+    let mut all_files = Vec::new();
+    let mut all_checks = Vec::new();
+    let mut all_findings = Vec::new();
+    for (theme, w, h, small) in [
+        (Theme::Dark, 1400.0, 900.0, false),
+        (Theme::Light, 1400.0, 900.0, false),
+        (Theme::Dark, 900.0, 600.0, true),
+    ] {
+        let mut p = Pass::new(theme, w, h, small);
+        shell_scenes(&mut p);
+        session_scenes(&mut p);
+        all_files.append(&mut p.files);
+        all_checks.append(&mut p.checks);
+        all_findings.append(&mut p.findings);
+    }
+    let dir = out_dir();
+    all_checks.extend(all_findings.iter().cloned());
+    std::fs::write(dir.join("assertions.txt"), all_checks.join("\n") + "\n").unwrap();
+    println!(
+        "\n{} screenshots, {} passed checks, {} layout findings in {}",
+        all_files.len(),
+        all_checks.len() - all_findings.len(),
+        all_findings.len(),
+        dir.display()
+    );
+}

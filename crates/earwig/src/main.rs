@@ -5,7 +5,7 @@
 //! scriptable surface (every one takes `--json`), and `earwig stream` is
 //! what other programs (Pluck) read.
 
-mod app;
+use earwig::app;
 mod cli;
 
 use clap::{Parser, Subcommand, ValueEnum};

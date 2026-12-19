@@ -320,6 +320,9 @@ cargo check -p earwig-core                  # SDK without libpcap
 cargo check -p earwig-core --features pcap
 ```
 
+Screenshot tour: `cargo test -p earwig --test ui_tour -- --nocapture` drives the real window headlessly
+(fixed data, clicks and typing checked) and writes PNGs of every screen to `target/ui-tour/`.
+
 Tests use no network and no privileges. Capture is tested by writing pcap
 files and replaying them through libpcap. Profiling parsers are tested
 against real output of `sample`, `heap`, `vmmap`, `leaks`,
