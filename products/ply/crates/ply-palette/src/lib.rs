@@ -258,6 +258,9 @@ pub enum Action {
     /// `probe keys` — the next keys are shown (modifiers, the bytes they
     /// would send, the encoding) instead of being sent. Esc ends it.
     ProbeKeys,
+    /// `attach <host>[:<session>]` — open a window on another computer's
+    /// plyd, over ssh (`ply attach --host`).
+    Attach(String),
 }
 
 /// What `font size …` asked for.
@@ -374,6 +377,7 @@ impl Action {
             RestartAnyway => "restart without the key check".into(),
             InspectPane => "inspect pane state (to clipboard)".into(),
             ProbeKeys => "probe keys (show, don't send)".into(),
+            Attach(t) => format!("attach {t}"),
         }
     }
 }
@@ -417,6 +421,8 @@ pub enum ParseError {
     BadFontSize,
     #[error("usage: notify on | notify off")]
     BadNotify,
+    #[error("usage: attach <host>[:<session>]")]
+    BadAttach,
 }
 
 /// The step after `masters`: `+`, `-`, `+2`, `-1`, `more`, `fewer`. Read
@@ -650,6 +656,9 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         // from the picker.
         ["peek", "newest"] | ["peek", "marked"] => PeekNewest,
         ["peek", _, ..] => Peek(Some(tail(input, 1))),
+        // A host or a session keeps its case.
+        ["attach"] => return Err(ParseError::BadAttach),
+        ["attach", _, ..] => Attach(tail(input, 1)),
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),
@@ -697,6 +706,7 @@ tab <n>               go to tab n; also new tab, close tab, next tab, prev tab, 
 rename tab|session <name>   rename it; a bare `rename pane` / `rename tab` edits in place
 sessions              the sessions sidebar, searching (Cmd+o)
 new session <name>    create / switch to a session
+attach <host>[:<session>]   open a window on another computer's plyd, over ssh (`ply attach --host`)
 copy mode             enter copy mode (vi motions; v / V / Ctrl+v select, y yank)
 copy | paste          the selection to / from the clipboard
 search | find         incremental scrollback search
@@ -809,6 +819,18 @@ mod tests {
         // Clearing history is its own words: not a way into "clear all
         // sessions", and that one doesn't clear history.
         assert_eq!(parse("clear sessions").unwrap(), Action::ClearAllSessions);
+    }
+
+    /// `attach <host>[:<session>]` keeps the host and session as typed.
+    #[test]
+    fn attach_takes_a_host_and_session_as_typed() {
+        assert_eq!(
+            parse("attach Work-Mac:Main").unwrap(),
+            Action::Attach("Work-Mac:Main".into())
+        );
+        assert_eq!(parse("attach mini").unwrap(), Action::Attach("mini".into()));
+        assert_eq!(parse("attach"), Err(ParseError::BadAttach));
+        assert!(COMMAND_REFERENCE.contains("\nattach <host>"));
     }
 
     #[test]

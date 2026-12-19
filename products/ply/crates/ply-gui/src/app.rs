@@ -191,8 +191,13 @@ pub enum UserEvent {
     /// The daemon hung up and the client is reconnecting (a daemon
     /// upgrade, most often).
     Reconnecting,
-    /// The client gave up reconnecting to the daemon.
+    /// The client gave up reconnecting to the daemon. In a remote window
+    /// also why it never got through (another release, no plyd there,
+    /// ssh's own error).
     Disconnected(String),
+    /// A remote window's reconnect attempt failed, and why; it tries
+    /// again.
+    RemoteRetry(String),
     /// The daemon answered a reconnect as release `version` (after a
     /// hot-swap, most often). `lost`: it wouldn't serve this window, and
     /// why. Either way the window may follow it (`follow`).
@@ -792,10 +797,22 @@ pub struct App {
     /// This process re-executed itself to follow the daemon: on the first
     /// attach, focus the pane the old image had focused (if it said).
     follow_restore: Option<Option<PaneId>>,
+    /// A remote window: the host it shows, as the window names it.
+    remote: Option<String>,
+    /// A remote window's way to have its client try again now.
+    remote_poke: Option<Arc<tokio::sync::Notify>>,
 }
 
 struct State {
     window: Arc<Window>,
+    /// A remote window (`ply attach --host`): the host it shows. It never
+    /// touches this machine's plyd, session records or, for a pane, disk.
+    remote: Option<String>,
+    /// A remote window that lost its link and is getting it back: the
+    /// notice saying so goes when it is attached again.
+    remote_down: bool,
+    /// Tells a remote window's client to try again now.
+    remote_poke: Option<Arc<tokio::sync::Notify>>,
     renderer: Renderer,
     panes: HashMap<PaneId, Term>,
     tree: Option<PaneTree>,
@@ -1137,14 +1154,18 @@ impl App {
         commands: UnboundedSender<ClientMsg>,
         config: Arc<ply_config::Config>,
         proxy: winit::event_loop::EventLoopProxy<UserEvent>,
+        remote: Option<(String, Arc<tokio::sync::Notify>)>,
     ) -> Self {
         let inherited = crate::follow::inherited();
+        let (remote, remote_poke) = remote.unzip();
         Self {
             state: None,
             commands,
             config,
             proxy,
             follow_restore: inherited.is_follow().then(|| inherited.pane.map(PaneId)),
+            remote,
+            remote_poke,
         }
     }
 
@@ -1155,6 +1176,12 @@ impl App {
         let Some(state) = self.state.as_mut() else {
             return;
         };
+        // Another machine's daemon: no build of it here to follow onto.
+        // The client never says this for a remote window; be sure.
+        if state.remote.is_some() {
+            tracing::warn!(%version, "remote window: not following a daemon build");
+            return;
+        }
         let why_not = match crate::follow::plan(version) {
             crate::follow::Plan::Stay => None,
             crate::follow::Plan::Behind(why) => Some(why),
@@ -1258,7 +1285,7 @@ impl ApplicationHandler<UserEvent> for App {
         // window to visible after inner_size has been stable for a few
         // frames.
         let mut attrs = Window::default_attributes()
-            .with_title("ply")
+            .with_title(crate::remote::window_title(self.remote.as_deref()))
             .with_transparent(want_transparent)
             .with_decorations(self.config.window.decorations)
             .with_maximized(self.config.window.maximized)
@@ -1418,6 +1445,9 @@ impl ApplicationHandler<UserEvent> for App {
 
         self.state = Some(State {
             window,
+            remote: self.remote.clone(),
+            remote_down: false,
+            remote_poke: self.remote_poke.clone(),
             renderer,
             panes: HashMap::new(),
             tree: None,
@@ -1584,17 +1614,27 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             UserEvent::Server(ServerMsg::Attached { session, layout }) => {
                 // Persist so the next launch attaches here by default
-                // instead of always falling back to "default".
-                save_last_session(&session);
+                // instead of always falling back to "default". Not a
+                // remote window's: those name another machine's sessions,
+                // and a local `ply` would make one of the same name here.
+                if state.remote.is_none() {
+                    save_last_session(&session);
+                }
                 // And that this window is on it, for the windows macOS
                 // relaunches after a restart. A reconnect to the same
-                // session changes nothing.
-                if state.current_session.as_deref() != Some(session.as_str()) {
+                // session changes nothing. Local windows only, as above.
+                if state.remote.is_none()
+                    && state.current_session.as_deref() != Some(session.as_str())
+                {
                     crate::open_windows::claim(
                         &crate::open_windows::record_path(),
                         std::process::id(),
                         &session,
                     );
+                }
+                // Back on the remote host: the reconnecting notice goes.
+                if std::mem::take(&mut state.remote_down) {
+                    state.notice = None;
                 }
                 // A clipboard answer was for the session it was given in;
                 // a reconnect to the same one (hot-swap) keeps it. What
@@ -1964,11 +2004,15 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Server(ServerMsg::SessionRenamed { old, new }) => {
                 if state.current_session.as_deref() == Some(old.as_str()) {
                     state.current_session = Some(new.clone());
-                    crate::open_windows::claim(
-                        &crate::open_windows::record_path(),
-                        std::process::id(),
-                        &new,
-                    );
+                    // A remote window's session is not in this machine's
+                    // record.
+                    if state.remote.is_none() {
+                        crate::open_windows::claim(
+                            &crate::open_windows::record_path(),
+                            std::process::id(),
+                            &new,
+                        );
+                    }
                 }
                 // Patch the cached session list in place so the tab
                 // bar doesn't flicker waiting for a fresh ListSessions
@@ -2085,7 +2129,7 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "macos")]
             UserEvent::Notice(ev) => {
                 if let Some(pane) = state.notifier.event(ev, Instant::now()) {
-                    go_to_pane(pane);
+                    go_to_pane(pane, state.remote.as_ref().map(|_| &state.commands));
                 }
             }
             UserEvent::Server(ServerMsg::Raise) => {
@@ -2183,23 +2227,42 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(_) | UserEvent::DaemonBuild { .. } => {}
             UserEvent::Reconnecting => {
-                // Usually a daemon upgrade: the same plyd answers again
-                // in a moment, every shell still running.
-                state.notice = Some((
-                    "plyd restarting — reconnecting…".into(),
-                    Some(Instant::now() + NOTICE_TTL),
-                ));
+                state.notice = Some(match &state.remote {
+                    // The link dropped (a laptop asleep, a network
+                    // change): the remote shells keep running, and the
+                    // notice stays until the window is back on them.
+                    Some(host) => {
+                        state.remote_down = true;
+                        (crate::remote::reconnecting(host, None), None)
+                    }
+                    // Usually a daemon upgrade: the same plyd answers
+                    // again in a moment, every shell still running.
+                    None => (
+                        "plyd restarting — reconnecting…".into(),
+                        Some(Instant::now() + NOTICE_TTL),
+                    ),
+                });
                 state.window.request_redraw();
             }
+            UserEvent::RemoteRetry(why) => {
+                if let Some(host) = &state.remote {
+                    state.remote_down = true;
+                    state.notice = Some((crate::remote::reconnecting(host, Some(&why)), None));
+                    state.window.request_redraw();
+                }
+            }
             UserEvent::Disconnected(reason) => {
-                // The client gave up reconnecting. Keep the window (its
-                // last screen may still be worth reading) and say so.
+                // The client gave up reconnecting, or a remote window
+                // never got through. Keep the window (its last screen may
+                // still be worth reading) and say so.
                 tracing::error!(%reason, "daemon disconnected");
                 let _ = event_loop;
-                state.notice = Some((
-                    format!("lost plyd ({reason}) — quit and reopen plyterm"),
-                    None,
-                ));
+                state.remote_down = false;
+                let text = match &state.remote {
+                    Some(host) => crate::remote::lost(host, &reason),
+                    None => format!("lost plyd ({reason}) — quit and reopen plyterm"),
+                };
+                state.notice = Some((text, None));
                 state.window.request_redraw();
             }
             UserEvent::FilesScanned {
@@ -2344,6 +2407,7 @@ impl ApplicationHandler<UserEvent> for App {
                         Instant::now(),
                     );
                     state.blink_anchor = Instant::now();
+                    state.poke_remote();
                     // Whatever happened while another client had the
                     // keyboard, a resize included, we draw at the
                     // window's size from here.
@@ -2400,6 +2464,9 @@ impl ApplicationHandler<UserEvent> for App {
                     event_loop.exit();
                     return;
                 }
+                // A remote window whose link is down: someone is here,
+                // try now (the client holds it to once a second).
+                state.poke_remote();
                 state.handle_key(event);
             }
 
@@ -2486,7 +2553,7 @@ impl ApplicationHandler<UserEvent> for App {
                         match hit {
                             crate::render::ToastHit::Pane(pane) => {
                                 state.toasts.dismiss(pane);
-                                go_to_pane(pane);
+                                go_to_pane(pane, state.remote.as_ref().map(|_| &state.commands));
                             }
                             crate::render::ToastHit::Dismiss => {
                                 state.toasts.dismiss_all();
@@ -2652,7 +2719,13 @@ impl ApplicationHandler<UserEvent> for App {
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         let restarting = self.state.as_ref().is_some_and(|s| s.restarting);
         let ended = self.state.as_ref().is_some_and(|s| s.session_ended);
-        if crate::open_windows::forget_on_exit(restarting, ended, crate::macos::session_is_ending())
+        // A remote window was never in this machine's record.
+        if self.remote.is_none()
+            && crate::open_windows::forget_on_exit(
+                restarting,
+                ended,
+                crate::macos::session_is_ending(),
+            )
         {
             crate::open_windows::release(&crate::open_windows::record_path(), std::process::id());
         }
@@ -2823,8 +2896,18 @@ impl ApplicationHandler<UserEvent> for App {
 /// Bring `pane` to the front, wherever it is, as `ply focus-pane` does
 /// (plyd switches its window to the pane's tab and raises the windows on
 /// its session): a banner or a toast clicked, `last notice`. On a
-/// connection of its own, off this thread.
-fn go_to_pane(pane: PaneId) {
+/// connection of its own, off this thread — but a remote window's pane is
+/// another machine's, so its request goes on the window's own connection
+/// (`remote`), never to this machine's plyd.
+fn go_to_pane(pane: PaneId, remote: Option<&UnboundedSender<ClientMsg>>) {
+    if let Some(commands) = remote {
+        let _ = commands.send(ClientMsg::FocusPaneById {
+            pane,
+            session: None,
+            name: None,
+        });
+        return;
+    }
     std::thread::spawn(move || {
         let msg = ClientMsg::FocusPaneById {
             pane,
@@ -3124,7 +3207,10 @@ impl State {
     }
 
     fn draw_frame(&mut self) {
-        if self.tree.is_none() {
+        // Nothing to draw before the first attach — except a remote
+        // window that never got one: its notice says why (another
+        // release, no plyd there, ssh's error), on an empty window.
+        if self.tree.is_none() && !(self.remote.is_some() && self.notice.is_some()) {
             return;
         }
         if let Mode::Finder(fs) = &mut self.mode {
@@ -3427,10 +3513,13 @@ impl State {
                 tone: t.tone,
             })
             .collect();
+        // A remote window's host leads the strip: `work:main`.
+        let session_label =
+            crate::remote::session_label(self.remote.as_deref(), self.current_session.as_deref());
         let window_render = WindowRender {
             toasts: &toasts,
             marks: &all_marks,
-            session: self.current_session.as_deref(),
+            session: session_label.as_deref(),
             tabs: &tabs,
             sync: self.sync_on,
             master: self.master_on,
@@ -3688,9 +3777,33 @@ impl State {
     /// context (e.g. `:rename` without a focused pane or known session).
     /// Run one action. Returns an error string for the palette to show.
     fn run_action(&mut self, action: Action) -> Option<String> {
+        // A remote window: no restarting or upgrading another machine's
+        // daemon from here, and nothing that reads this machine's disk
+        // for a pane whose files are on the other one.
+        if let Some(why) = self
+            .remote
+            .as_deref()
+            .and_then(|host| crate::remote::refusal(&action, host))
+        {
+            return Some(why);
+        }
         let pane = self.focused_pane;
         let need_pane = |p: Option<PaneId>| p.ok_or_else(|| "no focused pane".to_string());
         match action {
+            Action::Attach(target) => {
+                let (name, session) = crate::remote::attach_target(&target);
+                let cfg = ply_config::load(&self.config_path);
+                let host = match crate::remote::resolve(&name, &cfg.remote) {
+                    Ok(h) => h,
+                    Err(e) => return Some(format!("attach: {e}")),
+                };
+                let mut args = vec!["attach".to_string(), "--host".into(), name];
+                args.extend(session);
+                return Some(match crate::launch_window(&args) {
+                    Ok(()) => format!("opening a window on {}…", host.label),
+                    Err(e) => format!("attach: {e:#}"),
+                });
+            }
             Action::SplitRight | Action::SplitDown => {
                 let from = match need_pane(pane) {
                     Ok(p) => p,
@@ -4143,7 +4256,7 @@ impl State {
                     if self.toasts.dismiss(pane) {
                         self.window.request_redraw();
                     }
-                    go_to_pane(pane);
+                    go_to_pane(pane, self.remote.as_ref().map(|_| &self.commands));
                 }
                 None => return Some("no notices yet".into()),
             },
@@ -4529,6 +4642,10 @@ impl State {
     /// prompt (OSC 133) and the program exists, so we never feed a command
     /// line into whatever TUI happens to be running there.
     fn type_command(&mut self, pane: PaneId, program: &str, cmd: String) {
+        // The program would be looked for on this machine's PATH.
+        if self.refuse_local_disk(program) {
+            return;
+        }
         if !ply_finder::which_on_path(program) {
             tracing::warn!(program, "not on PATH; not typing command");
             return;
@@ -4548,6 +4665,10 @@ impl State {
     /// Split `from` with a pane showing a diff (delta / bat / less),
     /// side by side when there's room. The pane closes with the pager.
     fn open_diff_pane(&mut self, from: PaneId, args: &[String]) {
+        // Its arguments are checked against this machine's disk.
+        if self.refuse_local_disk("diff") {
+            return;
+        }
         let cwd = self
             .panes
             .get(&from)
@@ -4573,6 +4694,31 @@ impl State {
             cmd: Some(cmd),
             env: vec![],
         });
+    }
+
+    /// A remote window whose link is down: ask the client to try now
+    /// rather than at its next scheduled try.
+    fn poke_remote(&self) {
+        if self.remote_down
+            && let Some(p) = &self.remote_poke
+        {
+            p.notify_one();
+        }
+    }
+
+    /// In a remote window, say that `what` would read this machine's disk
+    /// (or PATH) for a pane whose files are on the other one, and return
+    /// true: the caller does nothing.
+    fn refuse_local_disk(&mut self, what: &str) -> bool {
+        if self.remote.is_none() {
+            return false;
+        }
+        self.notice = Some((
+            format!("{what}: {}", crate::remote::NOT_HERE),
+            Some(Instant::now() + NOTICE_TTL),
+        ));
+        self.window.request_redraw();
+        true
     }
 
     /// Where the sidecar reads a pane's terminal context from.
@@ -4800,6 +4946,11 @@ impl State {
     /// the helper waits for it, then stops the daemon and opens the app
     /// again.
     fn restart_now(&mut self) -> Option<String> {
+        // The helper stops this machine's plyd: never from a remote
+        // window (`run_action` refuses first; this is the last word).
+        if let Some(host) = &self.remote {
+            return crate::remote::refusal(&Action::RestartNow, host);
+        }
         if let Err(e) = crate::restart::spawn_helper() {
             return Some(format!("restart failed: {e}"));
         }
@@ -4873,8 +5024,12 @@ impl State {
     }
 
     /// Working directory to use for pickers: what the focused shell
-    /// reported via OSC 7, else the GUI process's own cwd.
+    /// reported via OSC 7, else the GUI process's own cwd. Both are this
+    /// machine's: a remote window never gets here (its pickers are
+    /// refused first, `refuse_local_disk`), and its new panes and tabs
+    /// take their directory from the remote plyd, which knows each pane's.
     fn pane_cwd(&self) -> std::path::PathBuf {
+        debug_assert!(self.remote.is_none(), "a local path for a remote pane");
         self.focused_pane
             .and_then(|p| self.panes.get(&p))
             .and_then(|t| t.cwd().map(std::path::PathBuf::from))
@@ -4936,6 +5091,11 @@ impl State {
         let line_no = parts.next().and_then(|l| l.parse::<u64>().ok());
         if path.is_empty() {
             return false;
+        }
+        // The path is the remote pane's; whether it exists would be asked
+        // of this machine's disk. Links above still open here.
+        if self.remote.is_some() {
+            return self.refuse_local_disk("open path");
         }
         let cwd = t.cwd().map(std::path::PathBuf::from);
         let resolved = if path.starts_with('/') {
@@ -5029,6 +5189,9 @@ impl State {
 
     /// ⌘p: open the file picker, reusing a walk from the last minute.
     fn open_file_picker(&mut self) {
+        if self.refuse_local_disk("open file") {
+            return;
+        }
         let cwd = self.pane_cwd();
         if let Some((ccwd, at, items)) = &self.walk_cache
             && *ccwd == cwd
@@ -6830,6 +6993,11 @@ impl State {
         seed: Option<String>,
         ask: Option<String>,
     ) {
+        // The binary is found here and its context files are written
+        // here; a remote daemon would run neither.
+        if self.refuse_local_disk("ai") {
+            return;
+        }
         let bin = ai_binary_path();
         let mut env: Vec<(String, String)> = Vec::new();
         if let Some(s) = seed {

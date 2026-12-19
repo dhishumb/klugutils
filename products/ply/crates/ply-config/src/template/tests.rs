@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     Config, RawBell, RawClipboard, RawConfig, RawCursor, RawFont, RawLayout, RawMouse, RawNotify,
-    RawShell, RawTheme, RawWindow, parse,
+    RawRemote, RawShell, RawTheme, RawWindow, parse,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -162,6 +162,7 @@ fn every_key_the_parser_takes_is_in_the_template() {
         ("keys", &keys_words),
         ("clipboard", serde_fields::<RawClipboard>()),
         ("layout", serde_fields::<RawLayout>()),
+        ("remote", serde_fields::<RawRemote>()),
     ];
     for (section, fields) in &sections {
         assert!(!fields.is_empty(), "[{section}]: no fields found");

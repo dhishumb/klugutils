@@ -26,6 +26,28 @@ pub struct Config {
     pub clipboard: Clipboard,
     pub layout: Layout,
     pub notify: Notify,
+    pub remote: Remote,
+}
+
+/// `[remote]`: other computers whose plyd a window can show (`ply attach
+/// --host <name>`), through `ssh <dest> ply __bridge`. Read by the window
+/// only; plyd never looks at it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Remote {
+    /// Short names for hosts, in name order.
+    pub hosts: std::collections::BTreeMap<String, RemoteHost>,
+}
+
+/// One `[remote] hosts` entry: `name = "dest"`, or `name = { dest =
+/// "…", ply = "…" }` when `ply` isn't on that machine's PATH for a
+/// command run over ssh (a non-interactive shell's, which on macOS often
+/// lacks `~/.local/bin`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteHost {
+    /// What `ssh` is given: `host`, `user@host`, a `~/.ssh/config` alias.
+    pub dest: String,
+    /// The `ply` the remote side runs; `None` is `ply` on its PATH.
+    pub ply: Option<String>,
 }
 
 /// `[notify]`: telling you when a command finishes, or a program wants
@@ -566,6 +588,7 @@ impl Default for Config {
             shell: Shell::default(),
             bell: Bell::default(),
             notify: Notify::default(),
+            remote: Remote::default(),
             keys: Keys {
                 preset: "ply".into(),
                 direct: Vec::new(),
@@ -605,6 +628,52 @@ struct RawConfig {
     clipboard: RawClipboard,
     #[serde(default)]
     layout: RawLayout,
+    #[serde(default)]
+    remote: RawRemote,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RawRemote {
+    /// Read by hand (`parse_remote_hosts`): one bad entry is passed over
+    /// with a warning, not the whole file refused.
+    hosts: Option<toml::Table>,
+}
+
+/// `[remote] hosts`: each entry a destination string or a `{ dest, ply }`
+/// table. Anything else is warned about and left out.
+fn parse_remote_hosts(t: &toml::Table) -> std::collections::BTreeMap<String, RemoteHost> {
+    let mut out = std::collections::BTreeMap::new();
+    for (name, v) in t {
+        let host = match v {
+            toml::Value::String(dest) => Some(RemoteHost {
+                dest: dest.clone(),
+                ply: None,
+            }),
+            toml::Value::Table(t) => {
+                t.get("dest")
+                    .and_then(|d| d.as_str())
+                    .map(|dest| RemoteHost {
+                        dest: dest.to_string(),
+                        ply: t
+                            .get("ply")
+                            .and_then(|p| p.as_str())
+                            .filter(|p| !p.trim().is_empty())
+                            .map(str::to_string),
+                    })
+            }
+            _ => None,
+        };
+        match host {
+            Some(h) if !h.dest.trim().is_empty() => {
+                out.insert(name.clone(), h);
+            }
+            _ => tracing::warn!(
+                host = %name,
+                "remote.hosts: an entry is \"dest\" or {{ dest = \"…\", ply = \"…\" }}; skipped"
+            ),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1024,6 +1093,9 @@ pub fn parse(text: &str) -> Result<Config, ConfigError> {
     }
     if let Some(e) = raw.mouse.enabled {
         cfg.mouse.enabled = e;
+    }
+    if let Some(t) = raw.remote.hosts.as_ref() {
+        cfg.remote.hosts = parse_remote_hosts(t);
     }
     Ok(cfg)
 }
@@ -1657,6 +1729,41 @@ preset = "zellij"
             "the rest of [shell] keeps its default"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `[remote] hosts`: a destination string or a `{ dest, ply }` table
+    /// per name. A bad entry is left out with the rest of the file kept.
+    #[test]
+    fn parses_remote_hosts() {
+        let cfg = parse(
+            "[font]\nsize = 15\n[remote]\nhosts = { mini = \"me@mac-mini\", \
+             work = { dest = \"work-mac\", ply = \"~/.local/bin/ply\" }, \
+             bad = 3, nodest = { ply = \"/x\" }, blank = { dest = \"work\", ply = \" \" } }\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.font.size, 15.0);
+        let hosts: Vec<(&str, &str, Option<&str>)> = cfg
+            .remote
+            .hosts
+            .iter()
+            .map(|(k, h)| (k.as_str(), h.dest.as_str(), h.ply.as_deref()))
+            .collect();
+        assert_eq!(
+            hosts,
+            [
+                ("blank", "work", None),
+                ("mini", "me@mac-mini", None),
+                ("work", "work-mac", Some("~/.local/bin/ply")),
+            ]
+        );
+        assert!(parse("").unwrap().remote.hosts.is_empty());
+        assert!(
+            parse("[remote]\nhosts = {}\n")
+                .unwrap()
+                .remote
+                .hosts
+                .is_empty()
+        );
     }
 
     #[test]
