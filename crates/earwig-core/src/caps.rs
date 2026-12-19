@@ -48,6 +48,14 @@ pub enum Feature {
     NodeProfiling,
     /// Python functions (py-spy).
     PythonProfiling,
+    /// HTTPS contents through earwig's opt-in local decrypting proxy
+    /// (`earwig run --proxy`).
+    HttpsProxy,
+    /// HTTP/2 streams: cleartext h2c from packet capture, or decrypted
+    /// HTTPS from the proxy.
+    Http2Decode,
+    /// gRPC calls (service, method, status, messages) on HTTP/2.
+    GrpcDecode,
     /// A feature this version of earwig-core does not know.
     #[serde(other)]
     Unknown,
@@ -71,6 +79,9 @@ impl Feature {
             Feature::AllocationSites => "allocation sites",
             Feature::NodeProfiling => "Node (JS) profiling",
             Feature::PythonProfiling => "Python profiling",
+            Feature::HttpsProxy => "HTTPS decryption proxy",
+            Feature::Http2Decode => "HTTP/2 decode",
+            Feature::GrpcDecode => "gRPC decode",
             Feature::Unknown => "unknown",
         }
     }
@@ -300,6 +311,55 @@ fn profile_features(t: &ProfileTools) -> Vec<FeatureStatus> {
     ]
 }
 
+/// HTTPS proxy, HTTP/2 and gRPC: from capture (cleartext) and/or the
+/// proxy (decrypted).
+fn decode_features(capture: bool, proxy: bool) -> Vec<FeatureStatus> {
+    const PROXY_FIX: &str =
+        "build earwig-core with `--features proxy` (the default for the earwig app)";
+    let sources = match (capture, proxy) {
+        (true, true) => {
+            "cleartext (h2c) from packet capture, and HTTPS launched with `earwig run --proxy`"
+        }
+        (true, false) => "cleartext (h2c) from packet capture only; this build has no HTTPS proxy",
+        (false, true) => {
+            "HTTPS launched with `earwig run --proxy` only; cleartext h2c needs packet capture"
+        }
+        (false, false) => {
+            "needs packet capture (cleartext h2c) or the HTTPS proxy, and this build or machine has neither"
+        }
+    };
+    let any = capture || proxy;
+    let fix = (!any).then(|| format!("{PROXY_FIX}, or enable packet capture (`earwig install`)"));
+    vec![
+        FeatureStatus {
+            feature: Feature::HttpsProxy,
+            available: proxy,
+            detail: if proxy {
+                "opt-in local proxy on 127.0.0.1: `earwig run --proxy -- <cmd>` gives only that program proxy and CA variables (system trust is never changed); attached processes cannot be redirected; pinned hosts are reported and can be passed through".into()
+            } else {
+                "this build has no HTTPS proxy (cargo feature `proxy` is off); HTTPS contents stay encrypted".into()
+            },
+            fix: (!proxy).then(|| PROXY_FIX.to_string()),
+        },
+        FeatureStatus {
+            feature: Feature::Http2Decode,
+            available: any,
+            detail: format!(
+                "HTTP/2 streams (HPACK headers, trailers, body preview, resets), one row per stream: {sources}"
+            ),
+            fix: fix.clone(),
+        },
+        FeatureStatus {
+            feature: Feature::GrpcDecode,
+            available: any,
+            detail: format!(
+                "gRPC service/method, status, message counts and sizes, best-effort schema-less protobuf view: {sources}"
+            ),
+            fix,
+        },
+    ]
+}
+
 /// The capability report for the given tools and capture check.
 pub fn build(
     nettop: bool,
@@ -383,6 +443,7 @@ pub fn build(
             fix: fix.clone(),
         });
     }
+    features.extend(decode_features(why.is_none(), cfg!(feature = "proxy")));
     features.extend(profile_features(profile));
 
     let mode = if why.is_none() {
@@ -446,6 +507,43 @@ mod tests {
             .iter()
             .find(|s| s.feature == Feature::PacketCapture)
             .unwrap()
+    }
+
+    #[test]
+    fn decode_features_say_where_they_come_from() {
+        let f = |c, p| super::decode_features(c, p);
+        let get = |v: &[FeatureStatus], k| v.iter().find(|s| s.feature == k).unwrap().clone();
+        let both = f(true, true);
+        assert!(both.iter().all(|s| s.available && s.fix.is_none()));
+        let proxy_only = f(false, true);
+        assert!(
+            get(&proxy_only, Feature::Http2Decode)
+                .detail
+                .contains("only")
+        );
+        let none = f(false, false);
+        assert!(none.iter().all(|s| !s.available && s.fix.is_some()));
+        assert!(
+            get(&f(true, false), Feature::HttpsProxy)
+                .fix
+                .unwrap()
+                .contains("--features proxy")
+        );
+        assert!(
+            get(&both, Feature::HttpsProxy)
+                .detail
+                .contains("never changed")
+        );
+        // Labels and JSON names.
+        assert_eq!(Feature::GrpcDecode.label(), "gRPC decode");
+        assert_eq!(
+            serde_json::to_string(&Feature::HttpsProxy).unwrap(),
+            "\"https_proxy\""
+        );
+        assert_eq!(
+            serde_json::to_string(&Feature::Http2Decode).unwrap(),
+            "\"http2_decode\""
+        );
     }
 
     #[test]

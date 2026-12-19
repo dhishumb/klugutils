@@ -20,6 +20,8 @@ pub enum Error {
     Unavailable(String),
     /// A file is not a valid earwig export (or is from a newer schema).
     Format(String),
+    /// The HTTPS proxy could not start (or this build has none).
+    Proxy(String),
 }
 
 impl fmt::Display for Error {
@@ -32,6 +34,7 @@ impl fmt::Display for Error {
             Error::Io(e) => write!(f, "{e}"),
             Error::Unavailable(m) => write!(f, "{m}"),
             Error::Format(m) => write!(f, "{m}"),
+            Error::Proxy(m) => write!(f, "HTTPS proxy: {m}"),
         }
     }
 }

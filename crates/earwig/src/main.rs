@@ -57,6 +57,56 @@ struct StreamOpts {
     /// Socket poll interval in milliseconds.
     #[arg(long, default_value_t = 500, value_name = "MS")]
     poll_ms: u64,
+    /// Show credentials (Authorization, cookies, API keys, secret query
+    /// parameters) in decoded traffic and exports instead of
+    /// `[redacted, N chars]`.
+    #[arg(long)]
+    reveal_secrets: bool,
+    #[command(flatten)]
+    proxy: ProxyArgs,
+}
+
+/// The opt-in HTTPS-decrypting proxy.
+#[derive(clap::Args, Clone, Default)]
+struct ProxyArgs {
+    /// `run` only: start earwig's local HTTPS proxy and give the command
+    /// (only it) proxy and CA variables, so its HTTPS requests and
+    /// responses are decoded. No system trust is changed. A running
+    /// process (`stream`, `export`) cannot be redirected.
+    #[arg(long)]
+    proxy: bool,
+    /// Proxy port on 127.0.0.1 (default: a free one).
+    #[arg(long, value_name = "PORT", requires = "proxy")]
+    proxy_port: Option<u16>,
+    /// Tunnel this host without decrypting (e.g. one that pins its
+    /// certificate). `.example.com` also matches subdomains. Repeatable.
+    #[arg(long, value_name = "HOST", requires = "proxy")]
+    proxy_passthrough: Vec<String>,
+    /// Where earwig's local CA lives (default: $EARWIG_CA_DIR, else
+    /// ~/Library/Application Support/earwig/ca).
+    #[arg(long, value_name = "DIR")]
+    ca_dir: Option<std::path::PathBuf>,
+}
+
+#[derive(Subcommand)]
+enum ProxyAction {
+    /// earwig's local CA: where it is, how to trust it yourself, removal.
+    Ca {
+        /// Print the CA certificate's path.
+        #[arg(long, group = "what")]
+        path: bool,
+        /// Print (do not run) the commands to trust the CA for your user
+        /// account, and to undo that.
+        #[arg(long, group = "what")]
+        trust_instructions: bool,
+        /// Delete the CA's files (certificate, private key, bundle).
+        #[arg(long, group = "what")]
+        remove: bool,
+        /// The CA directory (default: $EARWIG_CA_DIR, else
+        /// ~/Library/Application Support/earwig/ca).
+        #[arg(long, value_name = "DIR")]
+        ca_dir: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -224,6 +274,29 @@ enum Cmd {
     },
     /// Open the window with an exported session.
     Open { file: String },
+    /// Run only earwig's HTTPS-decrypting proxy, on 127.0.0.1, for
+    /// programs you start yourself with the variables it prints; then
+    /// stream what goes through it. `earwig proxy ca ...` manages the
+    /// local CA.
+    Proxy {
+        #[command(subcommand)]
+        action: Option<ProxyAction>,
+        /// Port on 127.0.0.1 (default: a free one).
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
+        /// Tunnel this host without decrypting. Repeatable.
+        #[arg(long, value_name = "HOST")]
+        passthrough: Vec<String>,
+        /// Stop after this many seconds (default: until interrupted).
+        #[arg(long = "for", value_name = "SECS")]
+        duration: Option<f64>,
+        /// Show credentials instead of redacting them.
+        #[arg(long)]
+        reveal_secrets: bool,
+        /// Where earwig's local CA lives.
+        #[arg(long, value_name = "DIR")]
+        ca_dir: Option<std::path::PathBuf>,
+    },
 }
 
 fn main() {
@@ -280,6 +353,45 @@ fn main() {
             profile,
             output,
         }) => cli::export(pid, &opts, &profile, output, cli.json),
+        Some(Cmd::Proxy {
+            action:
+                Some(ProxyAction::Ca {
+                    path,
+                    trust_instructions,
+                    remove,
+                    ca_dir,
+                }),
+            ..
+        }) => cli::proxy_ca(
+            ca_dir,
+            if remove {
+                cli::CaAction::Remove
+            } else if trust_instructions {
+                cli::CaAction::TrustInstructions
+            } else {
+                let _ = path;
+                cli::CaAction::Path
+            },
+            cli.json,
+        ),
+        Some(Cmd::Proxy {
+            action: None,
+            port,
+            passthrough,
+            duration,
+            reveal_secrets,
+            ca_dir,
+        }) => cli::proxy(
+            &ProxyArgs {
+                proxy: true,
+                proxy_port: port,
+                proxy_passthrough: passthrough,
+                ca_dir,
+            },
+            duration,
+            reveal_secrets,
+            cli.json,
+        ),
     };
     std::process::exit(code);
 }

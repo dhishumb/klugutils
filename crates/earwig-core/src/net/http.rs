@@ -123,6 +123,10 @@ pub struct HttpHalf {
     expect: VecDeque<&'static str>,
     /// The current response answers a HEAD request.
     no_body: bool,
+    /// Bytes that followed a protocol switch in the same read (the start
+    /// of the new protocol), at most [`MAX_HEAD`].
+    leftover: Vec<u8>,
+    switched: bool,
 }
 
 impl HttpHalf {
@@ -144,7 +148,15 @@ impl HttpHalf {
             truncated: false,
             expect: VecDeque::new(),
             no_body: false,
+            leftover: Vec::new(),
+            switched: false,
         }
+    }
+
+    /// After [`HttpEvent::Switched`]: the bytes of the new protocol that
+    /// arrived with the switch (e.g. HTTP/2 frames after `101`).
+    pub fn take_leftover(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.leftover)
     }
 
     /// Responses: a request with this method was sent, so the matching
@@ -281,6 +293,10 @@ impl HttpHalf {
                 State::Head | State::Chunked(_) => {
                     let used = self.parse_line_state(rest, ts, out);
                     if self.state == State::Off {
+                        if self.switched {
+                            let after = &rest[used.min(rest.len())..];
+                            self.leftover = after[..after.len().min(MAX_HEAD)].to_vec();
+                        }
                         return;
                     }
                     if used == 0 {
@@ -369,6 +385,7 @@ impl HttpHalf {
                         body_preview: None,
                         body_truncated: false,
                         complete: false,
+                        ..HttpMessage::default()
                     },
                 )),
                 Ok(httparse::Status::Partial) => None,
@@ -396,6 +413,7 @@ impl HttpHalf {
                         body_preview: None,
                         body_truncated: false,
                         complete: false,
+                        ..HttpMessage::default()
                     },
                 )),
                 Ok(httparse::Status::Partial) => None,
@@ -442,6 +460,7 @@ impl HttpHalf {
         if switched {
             self.end(ts, out);
             self.state = State::Off;
+            self.switched = true;
             out.push(HttpEvent::Switched);
             return used;
         }
@@ -611,6 +630,8 @@ mod tests {
         );
         assert!(ev.contains(&HttpEvent::Switched));
         assert!(h.is_off());
+        assert_eq!(h.take_leftover(), b"\x81\x05hello");
+        assert!(h.take_leftover().is_empty());
     }
 
     #[test]

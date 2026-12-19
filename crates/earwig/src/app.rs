@@ -95,7 +95,16 @@ impl EarwigApp {
                 // Through the shell so quoting, pipes and env assignments
                 // work; a simple command is exec'd in place by sh.
                 let argv = ["/bin/sh".to_string(), "-c".to_string(), cmd.clone()];
-                match Session::launch_with(&argv, SessionOptions::default()) {
+                let opts = SessionOptions {
+                    // Opt-in: only this program gets the proxy and CA
+                    // variables; nothing system-wide changes.
+                    proxy: self
+                        .picker
+                        .decrypt_https()
+                        .then(earwig_core::proxy::ProxyOptions::default),
+                    ..SessionOptions::default()
+                };
+                match Session::launch_with(&argv, opts) {
                     Ok(s) => {
                         self.sessions.push(SessionView::new(s));
                         self.active = self.sessions.len() - 1;

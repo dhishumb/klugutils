@@ -168,6 +168,7 @@ impl Service {
 /// Where a connection's hostname came from, weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum HostSource {
     /// Reverse DNS of the remote address (often a CDN or EC2 name).
     ReverseDns,
@@ -177,6 +178,9 @@ pub enum HostSource {
     HttpHost,
     /// The TLS ClientHello server name.
     Sni,
+    /// The target of a `CONNECT` (or absolute URL) the app sent to
+    /// earwig's HTTPS proxy.
+    Proxy,
 }
 
 impl HostSource {
@@ -186,6 +190,7 @@ impl HostSource {
             HostSource::Dns => "DNS answer",
             HostSource::HttpHost => "HTTP Host header",
             HostSource::Sni => "TLS SNI",
+            HostSource::Proxy => "earwig proxy",
         }
     }
 }
@@ -406,8 +411,12 @@ impl LogRecord {
     }
 }
 
-/// An HTTP/1.x request or response decoded from captured traffic.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// An HTTP request or response (HTTP/1.x or one HTTP/2 stream's side),
+/// decoded from captured or proxied traffic.
+///
+/// Credential-bearing headers (`Authorization`, `Cookie`, ...) are
+/// redacted unless the session reveals secrets; see [`crate::redact`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HttpMessage {
     pub is_request: bool,
     #[serde(default)]
@@ -440,6 +449,19 @@ pub struct HttpMessage {
     /// The whole message (head and body) has been seen.
     #[serde(default)]
     pub complete: bool,
+    /// HTTP/2 trailers (headers after the body; gRPC's status). HTTP/1.1
+    /// chunked trailers are not decoded and stay empty.
+    #[serde(default)]
+    pub trailers: Vec<(String, String)>,
+    /// Header fields that could not be decoded (HTTP/2 joined mid-stream:
+    /// they refer to HPACK table entries earwig never saw). They are left
+    /// out of `headers` rather than guessed.
+    #[serde(default)]
+    pub undecoded_headers: u32,
+    /// Some header values (or body fields) were replaced by
+    /// `[redacted ...]` placeholders.
+    #[serde(default)]
+    pub redacted: bool,
 }
 
 impl HttpMessage {
@@ -455,6 +477,7 @@ impl HttpMessage {
 /// What a [`Flow`] row is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FlowKind {
     /// A TCP connection whose payload is not decoded.
     #[default]
@@ -468,6 +491,14 @@ pub enum FlowKind {
     /// Byte counts from socket polling, without packet capture (reduced
     /// mode; made by [`Flow::from_connection`], never emitted).
     Socket,
+    /// One HTTP/2 stream: a request and its response (`stream_id` set).
+    Http2,
+    /// One gRPC call (an HTTP/2 stream with `content-type:
+    /// application/grpc*`); `grpc` holds the call.
+    Grpc,
+    /// A kind this version of earwig-core does not know.
+    #[serde(other)]
+    Unknown,
 }
 
 impl FlowKind {
@@ -478,7 +509,15 @@ impl FlowKind {
             FlowKind::Http => "HTTP",
             FlowKind::Tls => "TLS",
             FlowKind::Socket => "socket",
+            FlowKind::Http2 => "HTTP/2",
+            FlowKind::Grpc => "gRPC",
+            FlowKind::Unknown => "?",
         }
+    }
+
+    /// An HTTP exchange of any version (HTTP/1.x, HTTP/2, gRPC).
+    pub fn is_http(self) -> bool {
+        matches!(self, FlowKind::Http | FlowKind::Http2 | FlowKind::Grpc)
     }
 }
 
@@ -543,6 +582,162 @@ pub struct Flow {
     /// Why decoding stopped, when it did (bytes lost, not HTTP, ...).
     #[serde(default)]
     pub note: Option<String>,
+    /// The HTTP/2 stream within the connection ([`FlowKind::Http2`] and
+    /// [`FlowKind::Grpc`]).
+    #[serde(default)]
+    pub stream_id: Option<u32>,
+    /// The gRPC call ([`FlowKind::Grpc`]).
+    #[serde(default)]
+    pub grpc: Option<GrpcCall>,
+    /// Seen through earwig's HTTPS proxy rather than captured packets.
+    /// `local` is then the app's end of its connection to the proxy and
+    /// `remote` the server the proxy connected to.
+    #[serde(default)]
+    pub proxied: bool,
+    /// HTTPS contents decrypted by earwig's proxy (the app trusted its
+    /// local CA). A proxied TLS flow without it was tunnelled as is.
+    #[serde(default)]
+    pub decrypted: bool,
+}
+
+impl Default for Flow {
+    fn default() -> Self {
+        let any = SocketAddr::from(([0, 0, 0, 0], 0));
+        Flow {
+            id: 0,
+            connection_id: None,
+            ts_ms: 0,
+            protocol: Protocol::Tcp,
+            local: any,
+            remote: any,
+            direction: Direction::Outbound,
+            bytes: 0,
+            packets: 0,
+            sni: None,
+            http: None,
+            preview: None,
+            kind: FlowKind::Tcp,
+            pid: None,
+            host: None,
+            service: None,
+            bytes_in: 0,
+            bytes_out: 0,
+            end_ms: None,
+            response: None,
+            alpn: Vec::new(),
+            note: None,
+            stream_id: None,
+            grpc: None,
+            proxied: false,
+            decrypted: false,
+        }
+    }
+}
+
+/// Wire type of a protobuf field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WireType {
+    Varint,
+    I64,
+    /// Length-delimited: a string, bytes, a nested message or a packed
+    /// repeated field.
+    Len,
+    I32,
+    #[serde(other)]
+    Unknown,
+}
+
+impl WireType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WireType::Varint => "varint",
+            WireType::I64 => "i64",
+            WireType::Len => "len",
+            WireType::I32 => "i32",
+            WireType::Unknown => "?",
+        }
+    }
+}
+
+/// One field of a protobuf message decoded without its schema: the field
+/// number and wire type are certain, the reading of the value is a guess
+/// (see [`crate::net::protobuf`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtoField {
+    pub number: u64,
+    pub wire: WireType,
+    /// The value as text: a number (`150`), a quoted string, `bytes[n]
+    /// 0a1b…`, or `message` when `fields` holds its contents.
+    pub value: String,
+    /// The value parsed as a nested message.
+    #[serde(default)]
+    pub fields: Vec<ProtoField>,
+}
+
+/// One length-prefixed gRPC message.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrpcMessage {
+    /// Position within its direction, from 0.
+    pub index: u64,
+    /// When its last byte was seen.
+    pub ts_ms: Millis,
+    /// Length from the message prefix (compressed size when compressed).
+    pub length: u64,
+    /// The compressed flag of the prefix.
+    #[serde(default)]
+    pub compressed: bool,
+    /// Schema-less protobuf decode (field numbers and wire types; string,
+    /// number and nested-message readings are guesses). Empty when not
+    /// decoded; `note` says why.
+    #[serde(default)]
+    pub fields: Vec<ProtoField>,
+    /// Why there is no decode, or what is partial about it.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The first bytes in hex, when the message did not decode.
+    #[serde(default)]
+    pub hex: Option<String>,
+}
+
+/// A gRPC call: one HTTP/2 stream with `content-type: application/grpc*`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GrpcCall {
+    /// `pkg.Service` from `:path`.
+    pub service: String,
+    pub method: String,
+    /// `grpc-status` from the trailers (or a trailers-only response).
+    #[serde(default)]
+    pub status: Option<u32>,
+    /// `grpc-message`, percent-decoded.
+    #[serde(default)]
+    pub message: Option<String>,
+    /// `grpc-encoding` of the messages (`gzip`, ...).
+    #[serde(default)]
+    pub encoding: Option<String>,
+    #[serde(default)]
+    pub request_count: u64,
+    #[serde(default)]
+    pub response_count: u64,
+    /// Message bytes (lengths from the prefixes), each way.
+    #[serde(default)]
+    pub request_bytes: u64,
+    #[serde(default)]
+    pub response_bytes: u64,
+    /// The first messages each way (at most
+    /// [`crate::net::grpc::MAX_MESSAGES`]), decoded without a schema.
+    #[serde(default)]
+    pub requests: Vec<GrpcMessage>,
+    #[serde(default)]
+    pub responses: Vec<GrpcMessage>,
+}
+
+impl GrpcCall {
+    /// `OK`, `NOT_FOUND`, ... for `status`.
+    pub fn status_name(&self) -> Option<&'static str> {
+        self.status.map(crate::net::grpc::status_name)
+    }
 }
 
 impl Flow {
@@ -586,6 +781,7 @@ impl Flow {
             response: None,
             alpn: Vec::new(),
             note: None,
+            ..Flow::default()
         }
     }
 }

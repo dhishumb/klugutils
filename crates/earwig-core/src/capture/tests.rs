@@ -5,6 +5,7 @@
 use super::*;
 use crate::net::packet::TcpFlags;
 use crate::net::packet::build::{self, ACK, FIN, RST, SYN, SYN_ACK};
+use std::sync::atomic::AtomicU64;
 
 const REQUEST: &[u8] = include_bytes!("../../tests/fixtures/http_request.bin");
 const RESPONSE: &[u8] = include_bytes!("../../tests/fixtures/http_response.bin");
@@ -457,7 +458,7 @@ fn tables_stay_bounded_and_garbage_never_panics() {
     }
     p.finish(10);
     let _ = p.drain();
-    assert!(p.exchanges.len() <= MAX_CONNS * 2);
+    assert!(p.tcp.is_empty());
 }
 
 #[test]
@@ -483,4 +484,322 @@ fn http_host_header_names_outbound_connections() {
     let f = &final_flows(&out)[0];
     assert_eq!(f.host.as_deref(), Some("api.example.com"));
     assert_eq!(f.direction, Direction::Outbound);
+}
+
+// ---- HTTP/2, gRPC, redaction ------------------------------------------
+
+use crate::net::grpc::build as grpc_build;
+use crate::net::h2::build as h2b;
+use crate::net::protobuf::encode as pb;
+
+fn grpc_client(c: &mut Conv) -> Vec<Vec<u8>> {
+    // HelloRequest { name: "earwig" } split across two DATA frames.
+    let mut msg = Vec::new();
+    pb::bytes(&mut msg, 1, b"earwig");
+    let framed = grpc_build::message(&msg, false);
+    let (a, b) = framed.split_at(3);
+    let mut first = h2b::PREFACE.to_vec();
+    first.extend(h2b::settings());
+    first.extend(h2b::headers(
+        1,
+        &[
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/helloworld.Greeter/SayHello"),
+            (":authority", "greeter.internal:50051"),
+            ("content-type", "application/grpc"),
+            ("te", "trailers"),
+            ("authorization", "Bearer s3cr3t-token"),
+        ],
+        false,
+    ));
+    first.extend(h2b::data(1, a, false));
+    vec![c.send(true, &first), c.send(true, &h2b::data(1, b, true))]
+}
+
+fn grpc_server(c: &mut Conv) -> Vec<Vec<u8>> {
+    let mut reply = Vec::new();
+    pb::bytes(&mut reply, 1, b"Hello earwig");
+    let mut bytes = h2b::settings();
+    bytes.extend(h2b::settings_ack());
+    bytes.extend(h2b::headers(
+        1,
+        &[(":status", "200"), ("content-type", "application/grpc")],
+        false,
+    ));
+    bytes.extend(h2b::data(1, &grpc_build::message(&reply, false), false));
+    bytes.extend(h2b::headers(
+        1,
+        &[
+            ("grpc-status", "5"),
+            ("grpc-message", "no%20such%20greeting"),
+        ],
+        true,
+    ));
+    vec![c.send(false, &bytes)]
+}
+
+#[test]
+fn h2c_grpc_call_is_one_flow_with_messages_status_and_redacted_auth() {
+    let mut p = Pipeline::new(None);
+    let mut attr = Fake {
+        pid: 9,
+        sockets: vec![(sa("10.0.0.2:50100"), sa("10.0.0.7:50051"))],
+        ..Default::default()
+    };
+    let mut c = Conv::new("10.0.0.2:50100", "10.0.0.7:50051");
+    let mut frames = c.handshake();
+    frames.extend(grpc_client(&mut c));
+    frames.extend(grpc_server(&mut c));
+    frames.extend(c.close());
+    let out = run(&mut p, &mut attr, &frames, LinkType::Null);
+    let fl = final_flows(&out);
+    assert_eq!(fl.len(), 1, "{fl:#?}");
+    let f = &fl[0];
+    assert_eq!(f.kind, FlowKind::Grpc);
+    assert_eq!(f.stream_id, Some(1));
+    assert_eq!(f.connection_id, Some(1));
+    assert_eq!(f.host.as_deref(), Some("greeter.internal"));
+    let req = f.http.as_ref().unwrap();
+    assert_eq!(req.version, "HTTP/2");
+    assert_eq!(req.method.as_deref(), Some("POST"));
+    assert_eq!(
+        req.header("authorization"),
+        Some("Bearer [redacted, 12 chars]")
+    );
+    assert!(req.redacted);
+    let g = f.grpc.as_ref().unwrap();
+    assert_eq!(
+        (g.service.as_str(), g.method.as_str()),
+        ("helloworld.Greeter", "SayHello")
+    );
+    assert_eq!((g.request_count, g.response_count), (1, 1));
+    assert_eq!(g.requests[0].fields[0].value, "\"earwig\"");
+    assert_eq!(g.responses[0].fields[0].value, "\"Hello earwig\"");
+    assert_eq!(g.status, Some(5));
+    assert_eq!(g.message.as_deref(), Some("no such greeting"));
+    assert_eq!(f.response.as_ref().unwrap().trailers[0].0, "grpc-status");
+    assert!(f.end_ms.is_some());
+    assert!(f.bytes_out > 0 && f.bytes_in > 0);
+    assert!(out.contains(&Output::ConnHost {
+        connection_id: 1,
+        name: "greeter.internal".into(),
+        source: HostSource::HttpHost
+    }));
+}
+
+#[test]
+fn h2c_prior_knowledge_multiplexed_and_upgrade_from_http1() {
+    // Prior knowledge: two streams interleaved, one flow each.
+    let mut p = Pipeline::new(None);
+    let mut attr = Fake {
+        pid: 1,
+        listen: vec![8080],
+        ..Default::default()
+    };
+    let mut c = Conv::new("127.0.0.1:61100", "127.0.0.1:8080");
+    let mut frames = c.handshake();
+    let mut cl = h2b::PREFACE.to_vec();
+    cl.extend(h2b::headers(
+        1,
+        &[(":method", "GET"), (":path", "/one"), (":authority", "x")],
+        true,
+    ));
+    cl.extend(h2b::headers(
+        3,
+        &[(":method", "GET"), (":path", "/two"), (":authority", "x")],
+        true,
+    ));
+    frames.push(c.send(true, &cl));
+    let mut sv = h2b::headers(3, &[(":status", "200")], false);
+    sv.extend(h2b::headers(1, &[(":status", "404")], true));
+    sv.extend(h2b::data(3, b"second body", true));
+    frames.push(c.send(false, &sv));
+    let out = run(&mut p, &mut attr, &frames, LinkType::Null);
+    let fl = final_flows(&out);
+    type Row = (Option<u32>, String, Option<u16>, Option<String>);
+    let mut got: Vec<Row> = fl
+        .iter()
+        .map(|f| {
+            (
+                f.stream_id,
+                f.http.as_ref().unwrap().path.clone().unwrap(),
+                f.response.as_ref().and_then(|r| r.status),
+                f.response.as_ref().and_then(|r| r.body_preview.clone()),
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            (Some(1), "/one".into(), Some(404), None),
+            (
+                Some(3),
+                "/two".into(),
+                Some(200),
+                Some("second body".into())
+            ),
+        ]
+    );
+    assert!(
+        fl.iter()
+            .all(|f| f.kind == FlowKind::Http2 && f.direction == Direction::Inbound)
+    );
+
+    // Upgrade: h2c — the HTTP/1.1 request's response arrives on stream 1.
+    let mut p = Pipeline::new(None);
+    let mut c = Conv::new("127.0.0.1:61101", "127.0.0.1:8080");
+    let mut frames = c.handshake();
+    frames.push(c.send(
+        true,
+        b"GET /up HTTP/1.1\r\nHost: x\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\nHTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n",
+    ));
+    let mut sv =
+        b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n".to_vec();
+    sv.extend(h2b::settings());
+    sv.extend(h2b::headers(1, &[(":status", "200")], false));
+    frames.push(c.send(false, &sv));
+    let mut cl = h2b::PREFACE.to_vec();
+    cl.extend(h2b::settings());
+    cl.extend(h2b::headers(
+        3,
+        &[(":method", "GET"), (":path", "/next"), (":authority", "x")],
+        true,
+    ));
+    frames.push(c.send(true, &cl));
+    let mut sv = h2b::data(1, b"upgraded!", true);
+    sv.extend(h2b::headers(3, &[(":status", "204")], true));
+    frames.push(c.send(false, &sv));
+    let out = run(&mut p, &mut attr, &frames, LinkType::Null);
+    let fl = final_flows(&out);
+    assert_eq!(fl.len(), 2, "{fl:#?}");
+    let up = fl.iter().find(|f| f.stream_id == Some(1)).unwrap();
+    assert_eq!(up.kind, FlowKind::Http2);
+    assert_eq!(up.http.as_ref().unwrap().version, "HTTP/1.1");
+    let r = up.response.as_ref().unwrap();
+    assert_eq!((r.status, r.version.as_str()), (Some(200), "HTTP/2"));
+    assert_eq!(r.body_preview.as_deref(), Some("upgraded!"));
+    assert!(up.note.as_deref().unwrap().contains("h2c"));
+    let next = fl.iter().find(|f| f.stream_id == Some(3)).unwrap();
+    assert_eq!(next.response.as_ref().unwrap().status, Some(204));
+}
+
+#[test]
+fn h2_joined_mid_stream_degrades_and_resets_are_noted() {
+    let mut p = Pipeline::new(None);
+    let mut attr = Fake {
+        pid: 1,
+        sockets: vec![(sa("10.0.0.2:50200"), sa("10.0.0.8:443"))],
+        ..Default::default()
+    };
+    let mut c = Conv::new("10.0.0.2:50200", "10.0.0.8:443");
+    // No handshake: capture starts in the middle of the connection.
+    let mut blk = Vec::new();
+    crate::net::hpack::encode::indexed(&mut blk, 3); // :method POST
+    crate::net::hpack::encode::indexed(&mut blk, 70); // unknown dynamic entry
+    crate::net::hpack::encode::literal_indexed(&mut blk, ":path", "/late", false);
+    let mut cl = h2b::frame(1, 0x4, 41, &blk);
+    cl.extend(h2b::rst(41, 8));
+    let frames = vec![c.send(true, &cl)];
+    let out = run(&mut p, &mut attr, &frames, LinkType::Null);
+    let fl = final_flows(&out);
+    assert_eq!(fl.len(), 1, "{fl:#?}");
+    let f = &fl[0];
+    assert_eq!(f.kind, FlowKind::Http2);
+    let req = f.http.as_ref().unwrap();
+    assert_eq!(req.path.as_deref(), Some("/late"));
+    assert_eq!(req.undecoded_headers, 1);
+    assert!(
+        f.note.as_deref().unwrap().contains("not decodable"),
+        "{:?}",
+        f.note
+    );
+    assert!(f.end_ms.is_some());
+}
+
+#[test]
+fn http1_credentials_are_redacted_unless_revealed() {
+    for reveal in [false, true] {
+        let mut p = Pipeline::with(
+            None,
+            Arc::new(AtomicU64::new(1)),
+            PipelineOptions {
+                reveal,
+                skip_remote: None,
+            },
+        );
+        let mut attr = Fake {
+            pid: 1,
+            sockets: vec![(sa("10.0.0.2:50300"), sa("10.0.0.9:80"))],
+            ..Default::default()
+        };
+        let mut c = Conv::new("10.0.0.2:50300", "10.0.0.9:80");
+        let mut frames = c.handshake();
+        frames.push(c.send(
+            true,
+            b"GET /x?access_token=abc HTTP/1.1\r\nHost: api\r\nAuthorization: Basic dXNlcjpwYXNz\r\nCookie: sid=123\r\n\r\n",
+        ));
+        frames.push(c.send(
+            false,
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=456; Path=/\r\nContent-Length: 22\r\n\r\n{\"password\":\"hunter2\"}",
+        ));
+        let out = run(&mut p, &mut attr, &frames, LinkType::Null);
+        let f = &final_flows(&out)[0];
+        let req = f.http.as_ref().unwrap();
+        let resp = f.response.as_ref().unwrap();
+        if reveal {
+            assert_eq!(req.header("authorization"), Some("Basic dXNlcjpwYXNz"));
+            assert_eq!(req.path.as_deref(), Some("/x?access_token=abc"));
+            assert!(resp.body_preview.as_deref().unwrap().contains("hunter2"));
+            assert!(!req.redacted && !resp.redacted);
+        } else {
+            assert_eq!(
+                req.header("authorization"),
+                Some("Basic [redacted, 12 chars]")
+            );
+            assert_eq!(req.header("cookie"), Some("sid=[redacted, 3 chars]"));
+            assert_eq!(
+                req.path.as_deref(),
+                Some("/x?access_token=[redacted, 3 chars]")
+            );
+            assert_eq!(
+                resp.header("set-cookie"),
+                Some("sid=[redacted, 3 chars]; Path=/")
+            );
+            assert!(!resp.body_preview.as_deref().unwrap().contains("hunter2"));
+            assert!(req.redacted && resp.redacted);
+        }
+    }
+}
+
+#[test]
+fn connections_to_the_proxy_are_counted_not_decoded() {
+    let proxy = sa("127.0.0.1:18080");
+    let mut p = Pipeline::with(
+        None,
+        Arc::new(AtomicU64::new(1)),
+        PipelineOptions {
+            reveal: false,
+            skip_remote: Some(proxy),
+        },
+    );
+    let mut attr = Fake {
+        pid: 1,
+        sockets: vec![(sa("127.0.0.1:50400"), proxy)],
+        ..Default::default()
+    };
+    let mut c = Conv::new("127.0.0.1:50400", "127.0.0.1:18080");
+    let mut frames = c.handshake();
+    frames.push(c.send(
+        true,
+        b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n",
+    ));
+    frames.extend(c.close());
+    let out = run(&mut p, &mut attr, &frames, LinkType::Null);
+    assert!(flows(&out).is_empty(), "{out:#?}");
+    assert!(
+        out.iter()
+            .any(|o| matches!(o, Output::ConnUpdate { bytes_out, .. } if *bytes_out > 0))
+    );
 }

@@ -9,7 +9,8 @@ tables.
 Status: phase 3. Connections, logs, profiling, heap analysis, export, the
 CLI and the SDK work without any privileges ("reduced mode"). After a
 one-time `earwig install`, packet capture adds the Traffic tab ("full
-mode").
+mode"). HTTPS contents of a program you start through earwig's opt-in
+local proxy (`earwig run --proxy`) are decrypted in either mode.
 
 ## Use
 
@@ -19,6 +20,9 @@ earwig list [--json]             # processes listening on local TCP ports
 earwig caps [--json]             # full or reduced mode, what is missing, how to fix it
 earwig stream <pid> [--for SECS] # events as newline-delimited JSON
 earwig run [--json] -- <cmd...>  # start <cmd> under earwig; stdout/stderr become log lines
+earwig run --proxy -- <cmd...>   # ... and decrypt its HTTPS through a local proxy (see below)
+earwig proxy [--port N]          # only the proxy, for programs you start with the variables it prints
+earwig proxy ca --path | --trust-instructions | --remove   # earwig's local CA
 earwig profile <pid> [--for SECS] [--heap] [--leaks] [--alloc-sites] [--json]
                                  # where the time goes (sampled), heap growth, leaks
 earwig export <pid> [--for SECS] [-o FILE]  # record, then write one JSON file
@@ -31,7 +35,9 @@ earwig uninstall [--dry-run]     # undo install
 
 `stream`, `run` and `export` options: `--no-connections`, `--no-capture`,
 `--no-logs`, `--unified-log auto|always|never`, `--no-children`,
-`--poll-ms N`; profiling (off by default): `--profile` (continuous
+`--poll-ms N`, `--reveal-secrets` (show credentials instead of redacting
+them); `--proxy` (with `--proxy-port N`, `--proxy-passthrough HOST`,
+`--ca-dir DIR`; only `run` can use it); profiling (off by default): `--profile` (continuous
 windows of `--profile-secs N`, default 5), `--runtime auto|native|node`,
 `--heap` (every `--heap-every SECS`, default 10), and `--export FILE` to
 write the session when done. `run` only: `--malloc-stacks` (allocation
@@ -49,7 +55,8 @@ prints one object `{schema, pid, profile, heap, heap_growth, leaks,
 alloc_sites, notices}`.
 
 In the window: tick processes on the left and press Open (or double-click
-one), or type a command to run. Each session has Traffic, Connections, Logs
+one), or type a command to run (tick "Decrypt HTTPS (launch through
+proxy)" to see its HTTPS contents). Each session has Traffic, Connections, Logs
 and Profile tabs. Click a header to sort (again to reverse), type in the box
 under a header to filter that column (`text`, `!text`, `>N`, `<=N`, `=N`),
 search across all columns, pause, clear, click a row for details. Export
@@ -109,9 +116,10 @@ With packet capture (full mode), on `lo0` and the default interface:
 
 - **Traffic**: one row per plaintext HTTP/1.x exchange (method, path,
   status, headers, sizes, timing, a bounded body preview; chunked bodies,
-  pipelining and keep-alive handled), one per TLS connection (server name
-  from the ClientHello, ALPN), one per other TCP or UDP flow (bytes each
-  way, duration, first bytes). TCP streams are reassembled with bounded
+  pipelining and keep-alive handled), one per cleartext HTTP/2 stream and
+  gRPC call (below), one per TLS connection (server name from the
+  ClientHello, ALPN), one per other TCP or UDP flow (bytes each way,
+  duration, first bytes). TCP streams are reassembled with bounded
   buffers; lost or out-of-order segments are skipped and noted, never
   fatal.
 - **Short connections**: packets are attributed to the process through its
@@ -122,7 +130,93 @@ With packet capture (full mode), on `lo0` and the default interface:
   through mDNSResponder, not the app), TLS SNI and HTTP `Host` name
   connections; the name's source is shown, and the service is re-labelled.
 
-HTTPS contents stay encrypted; earwig shows only the server name and sizes.
+Without the proxy, HTTPS contents stay encrypted (a lock in the Kind
+column); earwig shows only the server name and sizes.
+
+### HTTP/2 and gRPC
+
+HTTP/2 is decoded from cleartext h2c (prior knowledge, or `Upgrade: h2c`
+from HTTP/1.1) in packet capture, and from HTTPS through the proxy. Each
+stream is one Traffic row (`kind` `http2`, `stream_id`, linked to its
+connection): HPACK headers (static and dynamic table, Huffman),
+CONTINUATION, padding and priority, trailers, a bounded body preview,
+RST_STREAM and GOAWAY as notes. When capture joins a connection
+mid-stream, the HPACK state is unknown: fields that need it are counted as
+"not decodable" (`undecoded_headers`) rather than guessed, until a
+dynamic-table reset resynchronises. Every table and buffer is bounded and
+malformed input is never fatal.
+
+A stream with `content-type: application/grpc*` is a gRPC call (`kind`
+`grpc`): service and method from `:path`, `grpc-status` and
+`grpc-message` from the trailers, message counts, sizes and times, the
+compressed flag (gzip messages are inflated when small), and a
+**schema-less** protobuf view of the first messages: field numbers, wire
+types and values as the wire shows them. Without the `.proto` there are no
+field names and some readings are guesses (a length-delimited field may be
+a string, bytes or a nested message).
+
+### HTTPS decryption (opt-in proxy)
+
+`earwig run --proxy -- <cmd>` (or "Decrypt HTTPS" in the window's run box)
+starts a forward proxy on `127.0.0.1` and starts `<cmd>` with
+per-process variables only:
+
+- `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` (and lowercase) point at the
+  proxy; `NO_PROXY` keeps `localhost` direct;
+- `SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `AWS_CA_BUNDLE`,
+  `GIT_SSL_CAINFO`, `PIP_CERT`, `CARGO_HTTP_CAINFO`,
+  `GRPC_DEFAULT_SSL_ROOTS_FILE_PATH`, `DENO_CERT` point at a bundle of the
+  system roots plus earwig's CA; `NODE_EXTRA_CA_CERTS` at the CA;
+  `NODE_USE_ENV_PROXY=1` makes Node 24+ use the proxy.
+
+For each `CONNECT` the proxy reads the ClientHello, opens its own TLS
+connection to the real server (verified against the system roots; never
+bypassed: a failure is a 502 to the app plus a notice), offers the app the
+ALPN the server chose (`h2` or `http/1.1`), presents a certificate for the
+host signed by earwig's CA, relays both ways, and decodes the plaintext as
+HTTP/1.x, HTTP/2 or gRPC. Those flows are marked `decrypted` (an open lock
+in the window, `[decrypted]` in the CLI) and carry the host and service
+(e.g. `AWS STS`). Plain `http://` requests through the proxy are decoded
+too (`proxied`). WebSocket and other upgrades are relayed as they are.
+
+Checked by hand on macOS with a temporary CA: curl (HTTP/1.1 and HTTP/2),
+Node 24 `fetch` and `https.get`, Python `urllib` and `requests`, and the
+AWS CLI (`sts get-caller-identity`) all used the proxy through these
+variables alone. Programs that ignore the variables, or pin certificates,
+are not decrypted: when a program refuses earwig's certificate, a notice
+names the host; `--proxy-passthrough HOST` (repeatable; `.example.com`
+covers subdomains) tunnels it untouched. A process that is already running
+cannot be redirected, so attaching never decrypts (earwig says so).
+`earwig proxy` runs the proxy alone and prints the variables to set.
+
+**Security.** The proxy is a deliberate man-in-the-middle of your own
+program, so:
+
+- **Trust is your choice.** earwig never adds its CA to a keychain or trust
+  store and never runs `security` or `sudo` for it; only the launched
+  program trusts the CA, through its environment. `earwig proxy ca
+  --trust-instructions` prints (does not run) the commands to trust it for
+  your account and to undo that; while trusted, anyone who can read the
+  key can impersonate any site to your account.
+- **The CA** ("earwig local CA (host)", CA:TRUE, pathlen 0, 2 years) is
+  created on first use in `~/Library/Application Support/earwig/ca`
+  (`$EARWIG_CA_DIR` or `--ca-dir` to move it). The directory is mode 0700,
+  the private key 0600. The key is never printed, logged, sent in events or
+  written to exports; leaf certificates live in memory only.
+  `earwig proxy ca --remove` deletes it (a new one is made on next use).
+- **Local only.** The proxy listens on 127.0.0.1 and refuses to connect to
+  itself. Other local users can reach a loopback port too; stop the proxy
+  when you are done (it stops with the session).
+- **Redaction by default.** `Authorization`, `Proxy-Authorization`,
+  `Cookie`, `Set-Cookie`, `X-Amz-Security-Token`, `X-Api-Key` and similar
+  headers, secret-looking query parameters and JSON/form fields are shown
+  as their scheme and length (`AWS4-HMAC-SHA256 [redacted, 208 chars]`) in
+  events, the window and exports. `--reveal-secrets`
+  (`SessionOptions::reveal_secrets`) shows them. This applies to cleartext
+  HTTP from packet capture as well.
+- Upstream TLS uses rustls with the *ring* provider (no post-quantum key
+  exchange; rustls deprecates that provider for this reason, and the
+  alternative needs a C/cmake build).
 
 ### Profile
 
@@ -184,14 +278,18 @@ Three crates:
 
 - `earwig-core`: the SDK. No UI, no async runtime, no global state; each
   session owns its threads. Cargo feature `pcap` (off by default) adds
-  packet capture through libpcap, so consumers can build without it. The
-  protocol parsers (`net::{packet, reasm, http, dns, tls}`), the install
-  plan (`install`) and the AWS ranges (`aws_ranges`) are public and do not
-  need the feature.
+  packet capture through libpcap, and `proxy` (off by default) the HTTPS
+  proxy (rustls, rcgen), so consumers can build without either. The
+  protocol parsers (`net::{packet, reasm, http, h2, hpack, grpc, protobuf,
+  dns, tls}`), redaction (`redact`), the proxy's options and helpers
+  (`proxy::{ProxyOptions, env_vars, ca_dir, trust_instructions,
+  remove_ca}`), the install plan (`install`) and the AWS ranges
+  (`aws_ranges`) are public and do not need the features.
 - `earwig-ui`: egui 0.36 widgets drawing core types (`TableView`,
   `ListenerPicker`, `SessionView`, `ProfileView`, `FlameGraph`,
   `flows_table`, `functions_table`, `capture_banner`).
-- `earwig`: this app (eframe window + CLI); feature `pcap` on by default.
+- `earwig`: this app (eframe window + CLI); features `pcap` and `proxy` on
+  by default.
 
 ```rust
 use earwig_core::{list_listeners, Session, Event, Query, LogColumn, SortDir};
@@ -224,6 +322,7 @@ Two ways, same data and the same versioned types.
 [dependencies]
 earwig-core = { path = "../earwig/crates/earwig-core" }               # no libpcap
 # earwig-core = { path = "...", features = ["pcap"] }                 # + packet capture
+# earwig-core = { path = "...", features = ["proxy"] }                # + HTTPS proxy
 # earwig-ui = { path = "../earwig/crates/earwig-ui" }                 # egui 0.36 widgets
 ```
 
@@ -242,6 +341,14 @@ s.check_leaks()?;
 // ... events bring Event::ProfileSample / HeapSnapshot / Leaks / AllocSites ...
 let top = s.functions(&Query::default().sorted(FuncColumn::SelfTime, SortDir::Desc));
 let growth = s.heap_growth();                      // deltas and bytes/sec trend
+
+// HTTPS of a launched program (feature `proxy`): only it gets the variables.
+let s2 = Session::launch_with(&["node", "app.js"], SessionOptions {
+    proxy: Some(proxy::ProxyOptions::default()),
+    ..Default::default()
+})?;
+s2.proxy_status();                                 // Option<ProxyStatus>: address, CA path, counts, refused hosts
+// Session::proxy(opts, reveal) runs the proxy alone (no process).
 
 s.export_to("session.json")?;                      // SessionExport: one versioned JSON file
 let again = Session::load("session.json")?;        // queries and subscribe() work offline
@@ -281,11 +388,16 @@ Event types:
 - `started`;
 - `connection`, upserted by `data.id`; the final one has `state: "closed"`,
   and `host_source` says where `host` came from;
-- `flow` (full mode), upserted by `data.id`. `kind` is `http`, `tls`,
-  `tcp`, `udp` or `socket`. `connection_id` links the flow to its
+- `flow` (full mode, or through the proxy), upserted by `data.id`. `kind`
+  is `http`, `http2`, `grpc`, `tls`, `tcp`, `udp` or `socket` (unknown
+  kinds read as `unknown`). `connection_id` links the flow to its
   connection. An HTTP flow has `http` (the request) and later `response`,
-  each with `headers`, `body_len`, `body_preview` and `complete`. A TLS
-  flow has `sni` and `alpn`. `note` explains a gap or a cut-off;
+  each with `headers`, `trailers`, `body_len`, `body_preview`, `complete`,
+  `undecoded_headers` and `redacted`. HTTP/2 flows have `stream_id`; gRPC
+  flows `grpc` (`service`, `method`, `status`, `message`, counts, sizes
+  and `requests`/`responses` messages with schema-less `fields`). A TLS
+  flow has `sni` and `alpn`. `proxied` and `decrypted` say the flow went
+  through earwig's proxy. `note` explains a gap or a cut-off;
 - `log`;
 - `notice`;
 - `exited`;
@@ -298,7 +410,10 @@ Event types:
   `by_type`, `size_classes`, `zones`, `regions`, `js_heap`;
 - `leaks`: `leak_count`, `leaked_bytes`, `groups` (with `stack` when the
   process has MallocStackLogging);
-- `alloc_sites`: live memory by allocating function, with stacks.
+- `alloc_sites`: live memory by allocating function, with stacks;
+- `proxy`: the HTTPS proxy's status (`running`, `address`, `ca_cert`,
+  `ca_bundle`, `passthrough`, counts, `rejected_hosts`), sent when it
+  starts, changes and stops; the latest is replayed to new subscribers.
 
 An export file (`earwig export`, the window's Export) is one object:
 `{"format":"earwig-session","schema":1,"exported_ms",info,connections,
@@ -316,11 +431,16 @@ cargo build --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
-cargo check -p earwig-core                  # SDK without libpcap
+cargo check -p earwig-core                  # SDK without libpcap or TLS
 cargo check -p earwig-core --features pcap
+cargo check -p earwig-core --features proxy
+cargo check -p earwig-core --features pcap,proxy
+RUSTDOCFLAGS="-D warnings" cargo doc -p earwig-core -p earwig-ui --no-deps
 ```
 
-Tests use no network and no privileges. Capture is tested by writing pcap
+Tests use no network and no privileges. The proxy is tested end to end
+in-process against local TLS servers with their own test CA; every CA a
+test creates lives in a temporary directory that is removed. Capture is tested by writing pcap
 files and replaying them through libpcap. Profiling parsers are tested
 against real output of `sample`, `heap`, `vmmap`, `leaks`,
 `malloc_history` and a V8 CPU profile captured on macOS

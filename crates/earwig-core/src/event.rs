@@ -53,6 +53,42 @@ pub struct Notice {
     pub message: String,
 }
 
+/// State of the session's HTTPS-decrypting proxy (see
+/// [`crate::proxy`]): sent when it starts, when its counters change and
+/// when it stops. Only for sessions started with a proxy.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ProxyStatus {
+    pub running: bool,
+    /// Listening address, always on 127.0.0.1 (`127.0.0.1:PORT`).
+    pub address: Option<String>,
+    /// The local CA's certificate (public). The private key is never
+    /// part of any event or export.
+    pub ca_cert: Option<String>,
+    /// System roots plus the CA, for `SSL_CERT_FILE` and similar.
+    pub ca_bundle: Option<String>,
+    pub ca_name: Option<String>,
+    /// The CA was created when this proxy started.
+    pub ca_created: bool,
+    /// Hosts tunnelled without decryption.
+    pub passthrough: Vec<String>,
+    /// Client connections accepted.
+    pub connections: u64,
+    /// TLS connections decrypted.
+    pub decrypted: u64,
+    /// Connections tunnelled without decryption (passthrough).
+    pub tunnelled: u64,
+    /// Upstream connections or TLS handshakes that failed (never
+    /// bypassed).
+    pub upstream_failures: u64,
+    /// Hosts whose client refused earwig's certificate (pinning, or a
+    /// client that ignores the CA variables).
+    pub rejected_hosts: Vec<String>,
+    /// Why the proxy is not running, when it failed.
+    pub error: Option<String>,
+}
+
 /// The watched process ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExitInfo {
@@ -93,10 +129,12 @@ pub enum Event {
     /// Allocation call sites of live memory; replaces the previous one.
     /// Needs MallocStackLogging (`earwig run --malloc-stacks`).
     AllocSites(Box<AllocSites>),
+    /// The HTTPS proxy's state; replaces the previous one.
+    Proxy(ProxyStatus),
 }
 
 /// Every `type` tag this version knows.
-const KNOWN_TYPES: [&str; 11] = [
+const KNOWN_TYPES: [&str; 12] = [
     "started",
     "connection",
     "log",
@@ -108,6 +146,7 @@ const KNOWN_TYPES: [&str; 11] = [
     "unknown",
     "leaks",
     "alloc_sites",
+    "proxy",
 ];
 
 /// Deserialize an event, mapping a `type` this version does not know to
@@ -139,6 +178,7 @@ impl Event {
             Event::Unknown => "unknown",
             Event::Leaks(_) => "leaks",
             Event::AllocSites(_) => "alloc_sites",
+            Event::Proxy(_) => "proxy",
         }
     }
 }

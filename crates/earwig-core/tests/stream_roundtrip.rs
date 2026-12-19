@@ -222,6 +222,9 @@ fn envelopes() -> Vec<Envelope> {
         body_preview: Some("{\"name\":\"x\"}".into()),
         body_truncated: false,
         complete: true,
+        trailers: vec![],
+        undecoded_headers: 0,
+        redacted: false,
     };
     let response = HttpMessage {
         is_request: false,
@@ -237,6 +240,9 @@ fn envelopes() -> Vec<Envelope> {
         body_preview: Some("ok\u{b7}\n".into()),
         body_truncated: true,
         complete: true,
+        trailers: vec![("x-checksum".into(), "abc".into())],
+        undecoded_headers: 1,
+        redacted: true,
     };
     let http_flow = Flow {
         id: 1,
@@ -261,6 +267,10 @@ fn envelopes() -> Vec<Envelope> {
         response: Some(response),
         alpn: vec![],
         note: None,
+        stream_id: None,
+        grpc: None,
+        proxied: false,
+        decrypted: false,
     };
     let tls_flow = Flow {
         id: 2,
@@ -285,7 +295,76 @@ fn envelopes() -> Vec<Envelope> {
         response: None,
         alpn: vec!["h2".into(), "http/1.1".into()],
         note: Some("example note".into()),
+        stream_id: None,
+        grpc: None,
+        proxied: true,
+        decrypted: false,
     };
+    let grpc_flow = Flow {
+        id: 3,
+        connection_id: Some(9),
+        kind: FlowKind::Grpc,
+        stream_id: Some(5),
+        proxied: true,
+        decrypted: true,
+        host: Some("api.example.com".into()),
+        grpc: Some(GrpcCall {
+            service: "demo.v1.Echo".into(),
+            method: "Say".into(),
+            status: Some(5),
+            message: Some("not found: \u{e9}".into()),
+            encoding: Some("gzip".into()),
+            request_count: 1,
+            response_count: 2,
+            request_bytes: 12,
+            response_bytes: 40,
+            requests: vec![GrpcMessage {
+                index: 0,
+                ts_ms: 1_714_557_600_300,
+                length: 7,
+                compressed: true,
+                fields: vec![ProtoField {
+                    number: 1,
+                    wire: WireType::Len,
+                    value: "\"hi\"".into(),
+                    fields: vec![ProtoField {
+                        number: 2,
+                        wire: WireType::Varint,
+                        value: "150".into(),
+                        fields: vec![],
+                    }],
+                }],
+                note: Some("gzip, 20 bytes inflated".into()),
+                hex: Some("0a 02 68 69".into()),
+            }],
+            responses: vec![GrpcMessage::default()],
+        }),
+        http: Some(HttpMessage {
+            is_request: true,
+            method: Some("POST".into()),
+            path: Some("/demo.v1.Echo/Say".into()),
+            version: "HTTP/2".into(),
+            headers: vec![("authorization".into(), "Bearer [redacted, 20 chars]".into())],
+            redacted: true,
+            ..HttpMessage::default()
+        }),
+        response: Some(HttpMessage {
+            status: Some(200),
+            version: "HTTP/2".into(),
+            trailers: vec![("grpc-status".into(), "5".into())],
+            ..HttpMessage::default()
+        }),
+        ..Flow::default()
+    };
+    let mut proxy = ProxyStatus::default();
+    proxy.running = true;
+    proxy.address = Some("127.0.0.1:18080".into());
+    proxy.ca_cert = Some("/tmp/ca/earwig-ca.pem".into());
+    proxy.ca_name = Some("earwig local CA (box)".into());
+    proxy.passthrough = vec!["pinned.example.com".into()];
+    proxy.connections = 4;
+    proxy.decrypted = 3;
+    proxy.rejected_hosts = vec!["app.example.com".into()];
     let profile = populated_profile();
     let heap = populated_heap();
     let events = vec![
@@ -300,6 +379,8 @@ fn envelopes() -> Vec<Envelope> {
         Event::Log(log),
         Event::Flow(Box::new(http_flow)),
         Event::Flow(Box::new(tls_flow)),
+        Event::Flow(Box::new(grpc_flow)),
+        Event::Proxy(proxy),
         Event::ProfileSample(Box::new(profile)),
         Event::HeapSnapshot(Box::new(heap)),
         Event::Leaks(Box::new(populated_leaks())),
@@ -379,7 +460,35 @@ fn flows_from_an_older_producer_still_parse() {
     };
     assert_eq!(f.kind, FlowKind::Tcp);
     assert_eq!((f.bytes_in, f.end_ms, f.response), (0, None, None));
-    assert!(!f.http.unwrap().complete);
+    assert_eq!(
+        (f.stream_id, f.grpc, f.proxied, f.decrypted),
+        (None, None, false, false)
+    );
+    let h = f.http.unwrap();
+    assert!(!h.complete && !h.redacted && h.trailers.is_empty());
+}
+
+#[test]
+fn new_kinds_and_events_degrade_for_older_and_newer_consumers() {
+    // A flow kind from a newer producer.
+    let line = r#"{"schema":1,"session":"s","seq":0,"pid":1,"ts_ms":0,"event":{"type":"flow","data":{"id":1,"ts_ms":0,"protocol":"tcp","local":"127.0.0.1:1","remote":"127.0.0.1:2","direction":"outbound","bytes":0,"packets":0,"kind":"http3"}}}"#;
+    let Event::Flow(f) = Envelope::from_json_line(line).unwrap().event else {
+        panic!("not a flow")
+    };
+    assert_eq!(f.kind, FlowKind::Unknown);
+    // A sparse proxy status.
+    let line = r#"{"schema":1,"session":"s","seq":0,"pid":1,"ts_ms":0,"event":{"type":"proxy","data":{"running":true}}}"#;
+    let Event::Proxy(p) = Envelope::from_json_line(line).unwrap().event else {
+        panic!("not a proxy status")
+    };
+    assert!(p.running && p.address.is_none() && p.rejected_hosts.is_empty());
+    assert_eq!(Event::Proxy(p).kind(), "proxy");
+    // gRPC and HTTP/2 kinds spell as documented.
+    assert_eq!(serde_json::to_string(&FlowKind::Grpc).unwrap(), "\"grpc\"");
+    assert_eq!(
+        serde_json::to_string(&FlowKind::Http2).unwrap(),
+        "\"http2\""
+    );
 }
 
 #[test]

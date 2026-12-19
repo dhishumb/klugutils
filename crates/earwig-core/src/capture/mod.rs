@@ -1,18 +1,21 @@
 //! From captured frames to flows: attribution to the watched process,
-//! TCP reassembly, HTTP/1.x decoding, TLS SNI and DNS naming.
+//! TCP reassembly, HTTP/1.x, HTTP/2 and gRPC decoding ([`crate::decode`]),
+//! TLS SNI and DNS naming.
 //!
 //! This part is pure (no libpcap): [`Pipeline::packet`] takes a frame and
 //! its link type and produces [`Output`]s. The live capture loop (cargo
 //! feature `pcap`) and the tests both drive it. Every table here is
 //! bounded.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::aws_ranges::AwsRanges;
+use crate::decode::{self, AppDecoder, Flows, Out};
 use crate::model::{ConnState, Direction, Flow, FlowKind, HostSource, Millis, Protocol};
-use crate::net::http::{self, HttpEvent, HttpHalf};
+use crate::net::http;
 use crate::net::packet::{LinkType, Segment, parse_frame};
 use crate::net::reasm::{Chunk, Reassembler};
 use crate::net::{dns, tls};
@@ -88,8 +91,6 @@ const UDP_IDLE_MS: u64 = 60 * 1000;
 const UPDATE_EVERY_MS: u64 = 1000;
 /// Bytes of an undecoded payload kept as its preview.
 const PREVIEW: usize = 256;
-/// HTTP exchanges awaiting a response per connection.
-const MAX_PENDING: usize = 256;
 
 type Key = (Protocol, SocketAddr, SocketAddr);
 
@@ -97,24 +98,12 @@ type Key = (Protocol, SocketAddr, SocketAddr);
 enum Proto {
     /// No payload yet.
     Unknown,
-    Http(Box<HttpConn>),
+    /// HTTP/1.x, HTTP/2 or gRPC.
+    App(Box<AppDecoder>),
     /// Waiting for the ClientHello.
     TlsHello(Vec<u8>),
     /// Not decoded further (TLS after its hello, other protocols).
     Opaque,
-}
-
-#[derive(Debug)]
-struct HttpConn {
-    requests: HttpHalf,
-    responses: HttpHalf,
-    /// Flow ids of requests awaiting responses, oldest first.
-    pending: VecDeque<u64>,
-    /// Flow receiving request body bytes.
-    cur_req: Option<u64>,
-    /// Flow receiving response body bytes.
-    cur_resp: Option<u64>,
-    host_reported: bool,
 }
 
 #[derive(Debug)]
@@ -139,6 +128,8 @@ struct TcpConn {
     last_ms: Millis,
     conn_dirty: bool,
     conn_sent_ms: Millis,
+    /// The connection's SYN was seen (capture did not join mid-stream).
+    saw_syn: bool,
 }
 
 impl TcpConn {
@@ -156,17 +147,28 @@ struct UdpSock {
     last_ms: Millis,
 }
 
+/// How a [`Pipeline`] decodes.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PipelineOptions {
+    /// Keep credentials in decoded headers instead of redacting them.
+    pub reveal: bool,
+    /// Connections to this address (earwig's own HTTPS proxy) are counted
+    /// but not decoded: the proxy reports their contents.
+    pub skip_remote: Option<SocketAddr>,
+}
+
 /// Packets in, outputs out. One per session (shared by the capture
 /// threads of its interfaces).
 pub(crate) struct Pipeline {
     tcp: HashMap<Key, TcpConn>,
     udp: HashMap<Key, UdpSock>,
-    /// HTTP exchanges in progress, by flow id.
-    exchanges: HashMap<u64, Flow>,
     names: HashMap<IpAddr, String>,
     ignored: HashMap<Key, Millis>,
     ranges: Option<Arc<AwsRanges>>,
-    next_flow: u64,
+    /// Flow ids, shared with anything else that makes flows for the
+    /// session (the proxy).
+    ids: Arc<AtomicU64>,
+    opts: PipelineOptions,
     last_tick: Millis,
     out: Vec<Output>,
     /// Packets seen and packets attributed, for diagnostics.
@@ -175,15 +177,28 @@ pub(crate) struct Pipeline {
 }
 
 impl Pipeline {
+    #[cfg(test)]
     pub(crate) fn new(ranges: Option<Arc<AwsRanges>>) -> Pipeline {
+        Pipeline::with(
+            ranges,
+            Arc::new(AtomicU64::new(1)),
+            PipelineOptions::default(),
+        )
+    }
+
+    pub(crate) fn with(
+        ranges: Option<Arc<AwsRanges>>,
+        ids: Arc<AtomicU64>,
+        opts: PipelineOptions,
+    ) -> Pipeline {
         Pipeline {
             tcp: HashMap::new(),
             udp: HashMap::new(),
-            exchanges: HashMap::new(),
             names: HashMap::new(),
             ignored: HashMap::new(),
             ranges,
-            next_flow: 1,
+            ids,
+            opts,
             last_tick: 0,
             out: Vec::new(),
             seen: 0,
@@ -197,9 +212,7 @@ impl Pipeline {
     }
 
     fn flow_id(&mut self) -> u64 {
-        let id = self.next_flow;
-        self.next_flow += 1;
-        id
+        self.ids.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Handle one captured frame.
@@ -327,21 +340,11 @@ impl Pipeline {
             local: owner.local,
             remote: owner.remote,
             direction: owner.direction,
-            bytes: 0,
-            packets: 0,
-            sni: None,
-            http: None,
-            preview: None,
             kind,
             pid: Some(owner.pid),
             host,
             service,
-            bytes_in: 0,
-            bytes_out: 0,
-            end_ms: None,
-            response: None,
-            alpn: Vec::new(),
-            note: None,
+            ..Flow::default()
         }
     }
 
@@ -378,13 +381,19 @@ impl Pipeline {
         self.matched += 1;
         if let Some(owner) = owner {
             self.evict_tcp();
+            // Traffic through earwig's proxy is reported by the proxy.
+            let proto = if self.opts.skip_remote == Some(owner.remote) {
+                Proto::Opaque
+            } else {
+                Proto::Unknown
+            };
             self.tcp.insert(
                 key,
                 TcpConn {
                     owner,
                     up: Reassembler::new(),
                     down: Reassembler::new(),
-                    proto: Proto::Unknown,
+                    proto,
                     flow: None,
                     flow_dirty: false,
                     flow_sent_ms: 0,
@@ -398,6 +407,7 @@ impl Pipeline {
                     last_ms: ts,
                     conn_dirty: true,
                     conn_sent_ms: 0,
+                    saw_syn: false,
                 },
             );
         }
@@ -408,6 +418,7 @@ impl Pipeline {
         c.packets += 1;
         c.last_ms = ts;
         if seg.flags.syn {
+            c.saw_syn = true;
             if from_local {
                 c.up.syn(seg.seq);
             } else {
@@ -481,7 +492,7 @@ impl Pipeline {
                 self.detect(c, from_client, &chunk, ts);
             }
             match &mut c.proto {
-                Proto::Http(_) => self.http_chunk(c, from_client, &chunk, ts),
+                Proto::App(_) => self.app_chunk(c, from_client, &chunk, ts),
                 Proto::TlsHello(buf) => {
                     if !from_client {
                         continue;
@@ -546,17 +557,15 @@ impl Pipeline {
             c.proto = Proto::Opaque;
             return;
         };
-        if (from_client && http::looks_like_request(d))
-            || (!from_client && http::looks_like_response(d))
-        {
-            c.proto = Proto::Http(Box::new(HttpConn {
-                requests: HttpHalf::requests(),
-                responses: HttpHalf::responses(),
-                pending: VecDeque::new(),
-                cur_req: None,
-                cur_resp: None,
-                host_reported: false,
-            }));
+        let settings = decode::Settings {
+            client_is_local: c.local_is_client(),
+            outbound: c.owner.direction == Direction::Outbound,
+            reveal: self.opts.reveal,
+            proxied: false,
+            decrypted: false,
+        };
+        if let Some(dec) = AppDecoder::detect(settings, from_client, d, !c.saw_syn) {
+            c.proto = Proto::App(Box::new(dec));
         } else if from_client && tls::looks_like_tls(d) {
             self.start_conn_flow(c, FlowKind::Tls, ts, None);
             c.proto = Proto::TlsHello(Vec::new());
@@ -580,67 +589,32 @@ impl Pipeline {
         c.flow_dirty = true;
     }
 
-    fn http_chunk(&mut self, c: &mut TcpConn, from_client: bool, chunk: &Chunk, ts: Millis) {
-        let Proto::Http(h) = &mut c.proto else { return };
-        let events = if from_client {
-            h.requests.feed(chunk, ts)
-        } else {
-            h.responses.feed(chunk, ts)
+    fn app_chunk(&mut self, c: &mut TcpConn, from_client: bool, chunk: &Chunk, ts: Millis) {
+        let owner = c.owner.clone();
+        let Proto::App(dec) = &mut c.proto else {
+            return;
         };
-        for ev in events {
-            self.http_event(c, from_client, ev, ts);
-        }
+        let outs = dec.feed(
+            from_client,
+            chunk,
+            ts,
+            &mut Maker {
+                p: self,
+                owner: &owner,
+            },
+        );
+        self.app_outputs(c, outs);
     }
 
-    fn http_event(&mut self, c: &mut TcpConn, from_client: bool, ev: HttpEvent, ts: Millis) {
-        // Bytes of a request count as sent when the watched process is
-        // the client.
-        let client_is_local = c.local_is_client();
-        let add = |f: &mut Flow, n: u64, client_side: bool| {
-            if client_side == client_is_local {
-                f.bytes_out += n;
-            } else {
-                f.bytes_in += n;
-            }
-            f.bytes = f.bytes_in + f.bytes_out;
-        };
-        match ev {
-            HttpEvent::Head(msg) if from_client => {
-                let mut f = self.new_flow(&c.owner, Protocol::Tcp, FlowKind::Http, ts);
-                f.ts_ms = msg.ts_ms;
-                add(&mut f, msg.head_bytes, true);
-                f.packets = 0;
-                let host_header = msg.header("host").map(|h| {
-                    // Drop the port: `example.com:8080` → `example.com`.
-                    match h.rsplit_once(':') {
-                        Some((name, port))
-                            if port.chars().all(|c| c.is_ascii_digit()) && !name.contains(']') =>
-                        {
-                            name.to_string()
-                        }
-                        _ => h.to_string(),
-                    }
-                });
-                let Proto::Http(h) = &mut c.proto else { return };
-                if let Some(m) = &msg.method {
-                    h.responses.expect_response_to(m);
-                }
-                if c.owner.direction == Direction::Outbound
-                    && let Some(name) =
-                        host_header.filter(|n| n.parse::<IpAddr>().is_err() && !n.is_empty())
-                {
-                    f.host = Some(name.clone());
-                    f.service = services::classify_addr(
-                        Some(&name),
-                        c.owner.remote.ip(),
-                        c.owner.remote.port(),
-                        Protocol::Tcp,
-                        self.ranges.as_deref(),
-                    );
-                    if !h.host_reported
-                        && let Some(id) = c.owner.connection_id
+    /// Turn decoder outputs into pipeline outputs.
+    fn app_outputs(&mut self, c: &mut TcpConn, outs: Vec<Out>) {
+        for o in outs {
+            match o {
+                Out::Flow(f) => self.out.push(Output::Flow(f)),
+                Out::Host(name) => {
+                    if let Some(id) = c.owner.connection_id
+                        && c.owner.direction == Direction::Outbound
                     {
-                        h.host_reported = true;
                         c.owner.host = Some(name.clone());
                         self.out.push(Output::ConnHost {
                             connection_id: id,
@@ -649,101 +623,17 @@ impl Pipeline {
                         });
                     }
                 }
-                f.http = Some(msg);
-                if h.pending.len() >= MAX_PENDING
-                    && let Some(old) = h.pending.pop_front()
-                {
-                    self.exchanges.remove(&old);
+                Out::Stopped(why) => {
+                    // The rest of the connection is counted as a TCP flow.
+                    c.proto = Proto::Opaque;
+                    let ts = c.last_ms;
+                    let mut f = self.new_flow(&c.owner, Protocol::Tcp, FlowKind::Tcp, ts);
+                    f.note = Some(format!("HTTP decoding stopped: {why}"));
+                    c.flow = Some(f);
+                    c.flow_dirty = true;
                 }
-                h.pending.push_back(f.id);
-                h.cur_req = Some(f.id);
-                self.out.push(Output::Flow(Box::new(f.clone())));
-                self.exchanges.insert(f.id, f);
-            }
-            HttpEvent::Head(msg) => {
-                let Proto::Http(h) = &mut c.proto else { return };
-                let id = match h.pending.pop_front() {
-                    Some(id) if self.exchanges.contains_key(&id) => id,
-                    _ => {
-                        // A response with no request seen (capture
-                        // started mid-exchange).
-                        let mut f = self.new_flow(&c.owner, Protocol::Tcp, FlowKind::Http, ts);
-                        f.ts_ms = msg.ts_ms;
-                        f.note = Some("request not captured".into());
-                        let id = f.id;
-                        self.exchanges.insert(id, f);
-                        id
-                    }
-                };
-                h.cur_resp = Some(id);
-                if let Some(f) = self.exchanges.get_mut(&id) {
-                    add(f, msg.head_bytes, false);
-                    f.response = Some(msg);
-                }
-            }
-            HttpEvent::End {
-                body_len,
-                preview,
-                truncated,
-                ts_ms,
-            } => {
-                let Proto::Http(h) = &mut c.proto else { return };
-                let id = if from_client { h.cur_req } else { h.cur_resp };
-                let Some(id) = id else { return };
-                let Some(f) = self.exchanges.get_mut(&id) else {
-                    return;
-                };
-                add(f, body_len, from_client);
-                let msg = if from_client {
-                    f.http.as_mut()
-                } else {
-                    f.response.as_mut()
-                };
-                if let Some(m) = msg {
-                    m.body_len = Some(body_len);
-                    m.body_preview = preview;
-                    m.body_truncated = truncated;
-                    m.complete = true;
-                }
-                if !from_client {
-                    f.end_ms = Some(ts_ms);
-                    if let Some(f) = self.exchanges.remove(&id) {
-                        self.out.push(Output::Flow(Box::new(f)));
-                    }
-                    h.cur_resp = None;
-                } else {
-                    h.cur_req = None;
-                }
-            }
-            HttpEvent::Lost(why) => self.http_stop(c, why),
-            HttpEvent::Switched => self.http_stop(
-                c,
-                "switched protocols (e.g. WebSocket); not decoded further".into(),
-            ),
-        }
-    }
-
-    /// Stop decoding HTTP on a connection; open exchanges are sent with a
-    /// note, and the rest of the connection is counted as a TCP flow.
-    fn http_stop(&mut self, c: &mut TcpConn, why: String) {
-        let Proto::Http(h) = &mut c.proto else { return };
-        let mut ids: Vec<u64> = h.pending.drain(..).collect();
-        ids.extend(h.cur_resp.take());
-        ids.extend(h.cur_req.take());
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            if let Some(mut f) = self.exchanges.remove(&id) {
-                f.note.get_or_insert_with(|| why.clone());
-                self.out.push(Output::Flow(Box::new(f)));
             }
         }
-        c.proto = Proto::Opaque;
-        let ts = c.last_ms;
-        let mut f = self.new_flow(&c.owner, Protocol::Tcp, FlowKind::Tcp, ts);
-        f.note = Some(format!("HTTP decoding stopped: {why}"));
-        c.flow = Some(f);
-        c.flow_dirty = true;
     }
 
     /// The connection ended (or is being forgotten): flush the streams and
@@ -753,32 +643,16 @@ impl Pipeline {
         let down = c.down.finish();
         self.stream(&mut c, true, up, ts);
         self.stream(&mut c, false, down, ts);
-        if let Proto::Http(h) = &mut c.proto {
-            let (req_ev, resp_ev) = (h.requests.close(ts), h.responses.close(ts));
-            // Requests come from the client side.
-            for ev in req_ev {
-                self.http_event(&mut c, true, ev, ts);
-            }
-            for ev in resp_ev {
-                self.http_event(&mut c, false, ev, ts);
-            }
-            if let Proto::Http(h) = &mut c.proto {
-                let mut ids: Vec<u64> = h.pending.drain(..).collect();
-                ids.extend(h.cur_resp.take());
-                ids.sort_unstable();
-                ids.dedup();
-                for id in ids {
-                    if let Some(mut f) = self.exchanges.remove(&id) {
-                        if f.response.is_none() {
-                            f.note.get_or_insert_with(|| {
-                                "no response before the connection ended".into()
-                            });
-                        }
-                        f.end_ms.get_or_insert(ts);
-                        self.out.push(Output::Flow(Box::new(f)));
-                    }
-                }
-            }
+        let owner = c.owner.clone();
+        if let Proto::App(dec) = &mut c.proto {
+            let outs = dec.close(
+                ts,
+                &mut Maker {
+                    p: self,
+                    owner: &owner,
+                },
+            );
+            self.app_outputs(&mut c, outs);
         }
         if let Some(mut f) = c.flow.take() {
             f.packets = c.packets;
@@ -918,6 +792,29 @@ impl Pipeline {
                 self.out.push(Output::Flow(Box::new(s.flow)));
             }
         }
+    }
+}
+
+/// New flows for one connection's decoder.
+struct Maker<'a> {
+    p: &'a mut Pipeline,
+    owner: &'a Owner,
+}
+
+impl Flows for Maker<'_> {
+    fn new_flow(&mut self, kind: FlowKind, ts: Millis) -> Flow {
+        self.p.new_flow(self.owner, Protocol::Tcp, kind, ts)
+    }
+
+    fn named(&mut self, f: &mut Flow, host: &str) {
+        f.host = Some(host.to_string());
+        f.service = services::classify_addr(
+            Some(host),
+            self.owner.remote.ip(),
+            self.owner.remote.port(),
+            Protocol::Tcp,
+            self.p.ranges.as_deref(),
+        );
     }
 }
 

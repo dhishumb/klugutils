@@ -4,7 +4,7 @@
 //! connection [`Tracker`].
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use super::Finisher;
 use super::conns::{Tracker, process_name};
 use super::hub::Hub;
 use crate::aws_ranges::AwsRanges;
-use crate::capture::{Attribute, Output, Owner, Pipeline};
+use crate::capture::{Attribute, Output, Owner, Pipeline, PipelineOptions};
 use crate::event::{Event, NoticeLevel};
 use crate::model::{Connection, Millis, Protocol, now_ms};
 use crate::net::packet::LinkType;
@@ -210,6 +210,8 @@ pub(crate) fn start(
     hub: Arc<Hub>,
     tracker: Arc<Mutex<Tracker>>,
     ranges: Arc<AwsRanges>,
+    ids: Arc<AtomicU64>,
+    opts: PipelineOptions,
 ) -> Option<Finisher> {
     let mut devices = vec!["lo0".to_string()];
     if let Some(d) = platform::default_interface()
@@ -217,7 +219,7 @@ pub(crate) fn start(
     {
         devices.push(d);
     }
-    let pipeline = Arc::new(Mutex::new(Pipeline::new(Some(ranges))));
+    let pipeline = Arc::new(Mutex::new(Pipeline::with(Some(ranges), ids, opts)));
     let done = Arc::new(AtomicBool::new(false));
     let mut threads: Vec<JoinHandle<()>> = Vec::new();
     let mut opened = Vec::new();

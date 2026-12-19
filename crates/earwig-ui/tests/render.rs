@@ -136,6 +136,7 @@ fn http_flow(id: u64, status: u16) -> Flow {
         body_preview: Some("hello".into()),
         body_truncated: false,
         complete: true,
+        ..HttpMessage::default()
     };
     Flow {
         id,
@@ -160,6 +161,7 @@ fn http_flow(id: u64, status: u16) -> Flow {
         response: Some(msg(false)),
         alpn: vec![],
         note: None,
+        ..Flow::default()
     }
 }
 
@@ -386,4 +388,177 @@ fn listener_picker_lists_own_listener() {
         .find(|x| x.port == port)
         .expect("own listener shown");
     assert_eq!(me.pid, std::process::id());
+}
+
+fn grpc_flow(id: u64) -> Flow {
+    use earwig_core::{GrpcCall, GrpcMessage, ProtoField, WireType};
+    let msg = GrpcMessage {
+        index: 0,
+        ts_ms: now_ms(),
+        length: 8,
+        compressed: false,
+        fields: vec![ProtoField {
+            number: 1,
+            wire: WireType::Len,
+            value: "\"ping\"".into(),
+            fields: vec![],
+        }],
+        note: None,
+        hex: Some("0a 04 70 69 6e 67".into()),
+    };
+    Flow {
+        id,
+        ts_ms: now_ms() - 5,
+        end_ms: Some(now_ms()),
+        protocol: Protocol::Tcp,
+        local: "127.0.0.1:50100".parse().unwrap(),
+        remote: "54.239.0.1:443".parse().unwrap(),
+        direction: Direction::Outbound,
+        kind: FlowKind::Grpc,
+        stream_id: Some(3),
+        proxied: true,
+        decrypted: true,
+        host: Some("api.example.com".into()),
+        http: Some(HttpMessage {
+            is_request: true,
+            method: Some("POST".into()),
+            path: Some("/demo.Echo/Ping".into()),
+            version: "HTTP/2".into(),
+            headers: vec![("authorization".into(), "Bearer [redacted, 12 chars]".into())],
+            redacted: true,
+            complete: true,
+            ..HttpMessage::default()
+        }),
+        response: Some(HttpMessage {
+            status: Some(200),
+            version: "HTTP/2".into(),
+            trailers: vec![("grpc-status".into(), "5".into())],
+            complete: true,
+            ..HttpMessage::default()
+        }),
+        grpc: Some(GrpcCall {
+            service: "demo.Echo".into(),
+            method: "Ping".into(),
+            status: Some(5),
+            message: Some("no such echo".into()),
+            request_count: 1,
+            response_count: 1,
+            request_bytes: 8,
+            response_bytes: 8,
+            requests: vec![msg.clone()],
+            responses: vec![msg],
+            ..GrpcCall::default()
+        }),
+        ..Flow::default()
+    }
+}
+
+#[test]
+fn traffic_details_show_http2_grpc_and_decryption() {
+    let g = grpc_flow(1);
+    let d = flow_details(&g);
+    for want in [
+        "HTTP/2 stream 3",
+        "decrypted by earwig's HTTPS proxy",
+        "POST /demo.Echo/Ping HTTP/2",
+        "Bearer [redacted, 12 chars]",
+        "credentials redacted",
+        "trailers:",
+        "grpc-status: 5",
+        "gRPC demo.Echo/Ping",
+        "5 NOT_FOUND",
+        "no such echo",
+        "schema-less protobuf",
+        "\"ping\"",
+    ] {
+        assert!(d.contains(want), "missing {want:?} in\n{d}");
+    }
+    // An HTTP/2 stream joined mid-stream, and an encrypted TLS flow.
+    let mut h2 = http_flow(2, 200);
+    h2.kind = FlowKind::Http2;
+    h2.stream_id = Some(5);
+    if let Some(r) = h2.http.as_mut() {
+        r.undecoded_headers = 2;
+    }
+    let d = flow_details(&h2);
+    assert!(d.contains("2 header field(s) not decodable"), "{d}");
+    let tls = Flow {
+        id: 3,
+        kind: FlowKind::Tls,
+        sni: Some("example.com".into()),
+        ..Flow::default()
+    };
+    assert!(flow_details(&tls).contains("contents encrypted"));
+    // Rows: kind cells carry the lock markers, gRPC its status.
+    use earwig_core::Tabular;
+    assert!(g.cell(FlowColumn::Kind, now_ms()).contains('\u{1F513}'));
+    assert!(tls.cell(FlowColumn::Kind, now_ms()).contains('\u{1F512}'));
+    assert_eq!(g.cell(FlowColumn::Status, now_ms()), "NOT_FOUND");
+    assert_eq!(g.cell(FlowColumn::Request, now_ms()), "gRPC demo.Echo/Ping");
+    assert_eq!(h2.cell(FlowColumn::Request, now_ms()), "GET /items/2");
+
+    // Drawn in a table and in a session's Traffic tab.
+    let ctx = egui::Context::default();
+    let mut t = flows_table();
+    for i in 0..50 {
+        t.push(grpc_flow(100 + i));
+    }
+    t.push(h2);
+    t.push(tls);
+    frames(&ctx, 3, |ui| t.show(ui, "traffic"));
+    t.query_mut().set_filter(FlowColumn::Request, "demo.echo");
+    frames(&ctx, 2, |ui| t.show(ui, "traffic"));
+    assert_eq!(t.visible().len(), 50);
+
+    let s = Session::open_export(earwig_core::SessionExport {
+        format: earwig_core::EXPORT_FORMAT.into(),
+        schema: earwig_core::SCHEMA_VERSION,
+        exported_ms: 1,
+        info: earwig_core::SessionInfo {
+            session: "s".into(),
+            process: earwig_core::ProcessInfo {
+                pid: 1,
+                name: "app".into(),
+                command: "app".into(),
+                path: None,
+            },
+            launched: true,
+            capabilities: earwig_core::capabilities(),
+            earwig_version: "0.1.0".into(),
+        },
+        connections: vec![],
+        flows: vec![grpc_flow(1)],
+        logs: vec![],
+        notices: vec![],
+        profiles: vec![],
+        heap: vec![],
+        leaks: None,
+        alloc_sites: None,
+        exit: None,
+    });
+    let mut view = SessionView::new(s);
+    view.tab = Tab::Traffic;
+    frames(&ctx, 3, |ui| view.show(ui));
+}
+
+#[test]
+fn proxy_line_and_picker_option() {
+    let mut p = earwig_core::ProxyStatus::default();
+    p.running = true;
+    p.address = Some("127.0.0.1:18080".into());
+    p.decrypted = 3;
+    p.rejected_hosts = vec!["pinned.example.com".into()];
+    let line = earwig_ui::proxy_line(&p);
+    assert!(line.contains("127.0.0.1:18080") && line.contains("3 decrypted"));
+    assert!(line.contains("refused by pinned.example.com"));
+    p.running = false;
+    assert!(earwig_ui::proxy_line(&p).contains("stopped"));
+    let ctx = egui::Context::default();
+    let mut picker = ListenerPicker::new(&ctx, Duration::from_secs(60));
+    assert!(!picker.decrypt_https(), "off by default");
+    picker.set_decrypt_https(true);
+    frames(&ctx, 2, |ui| {
+        picker.show(ui);
+    });
+    assert!(picker.decrypt_https());
 }

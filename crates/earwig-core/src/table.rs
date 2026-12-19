@@ -570,11 +570,16 @@ impl Tabular for Connection {
 }
 
 impl Flow {
-    /// The "Request" column: `GET /path` for HTTP, the SNI for TLS, the
-    /// payload preview for other flows.
+    /// The "Request" column: `GET /path` for HTTP/1 and HTTP/2,
+    /// `gRPC pkg.Service/Method` for gRPC, the SNI for TLS, the payload
+    /// preview for other flows.
     pub fn summary(&self) -> String {
         match self.kind {
-            FlowKind::Http => match &self.http {
+            FlowKind::Grpc => match &self.grpc {
+                Some(c) => format!("gRPC {}/{}", c.service, c.method),
+                None => "gRPC".into(),
+            },
+            FlowKind::Http | FlowKind::Http2 => match &self.http {
                 Some(r) => format!(
                     "{} {}",
                     r.method.as_deref().unwrap_or("?"),
@@ -637,21 +642,34 @@ impl Tabular for Flow {
                     crate::model::Direction::Inbound => "←",
                     crate::model::Direction::Outbound => "→",
                 };
-                format!("{arrow} {}", self.kind.as_str())
+                // Lock: contents encrypted; open lock: decrypted by
+                // earwig's proxy.
+                let lock = if self.decrypted {
+                    " \u{1F513}"
+                } else if self.kind == FlowKind::Tls {
+                    " \u{1F512}"
+                } else {
+                    ""
+                };
+                format!("{arrow} {}{lock}", self.kind.as_str())
             }
             FlowColumn::Host => format!("{}:{}", self.host_or_ip(), self.remote.port()),
             FlowColumn::Request => self.summary(),
             FlowColumn::Status => match (&self.response, &self.note) {
+                // gRPC: the call's status, not HTTP's (always 200).
+                _ if let Some(name) = self.grpc.as_ref().and_then(|c| c.status_name()) => {
+                    name.to_string()
+                }
                 (Some(r), _) => r.status.map(|s| s.to_string()).unwrap_or_default(),
-                (None, Some(_)) if self.kind == FlowKind::Http => "!".into(),
-                _ if self.kind == FlowKind::Http && self.end_ms.is_none() => "…".into(),
+                (None, Some(_)) if self.kind.is_http() => "!".into(),
+                _ if self.kind.is_http() && self.end_ms.is_none() => "…".into(),
                 _ => String::new(),
             },
             FlowColumn::Service => self.service.as_ref().map(|s| s.label()).unwrap_or_default(),
             FlowColumn::BytesIn => human_bytes(self.bytes_in),
             FlowColumn::BytesOut => human_bytes(self.bytes_out),
             FlowColumn::Duration => {
-                if self.kind == FlowKind::Http && self.end_ms.is_none() {
+                if self.kind.is_http() && self.end_ms.is_none() {
                     String::new()
                 } else {
                     human_duration(self.duration_ms(now_ms))
@@ -684,12 +702,30 @@ impl Tabular for Flow {
         s.push(' ');
         s.push_str(&self.remote.ip().to_string());
         for m in [&self.http, &self.response].into_iter().flatten() {
-            for (k, v) in &m.headers {
+            for (k, v) in m.headers.iter().chain(&m.trailers) {
                 s.push(' ');
                 s.push_str(k);
                 s.push_str(": ");
                 s.push_str(v);
             }
+        }
+        if let Some(c) = &self.grpc {
+            s.push_str(&format!(
+                " {}/{} {}",
+                c.service,
+                c.method,
+                c.status_name().unwrap_or("")
+            ));
+            if let Some(m) = &c.message {
+                s.push(' ');
+                s.push_str(m);
+            }
+        }
+        if self.decrypted {
+            s.push_str(" decrypted");
+        }
+        if self.proxied {
+            s.push_str(" proxied");
         }
         if let Some(n) = &self.note {
             s.push(' ');

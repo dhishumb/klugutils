@@ -8,10 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["pcap"]
+default = ["pcap", "proxy"]
 # Packet capture (libpcap, which macOS ships). Without it the app runs in
 # reduced mode only.
 pcap = ["earwig-core/pcap"]
+# The opt-in HTTPS-decrypting proxy (`earwig run --proxy`, `earwig proxy`).
+proxy = ["earwig-core/proxy"]
 
 [[bin]]
 name = "earwig"

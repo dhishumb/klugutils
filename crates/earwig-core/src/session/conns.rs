@@ -544,6 +544,26 @@ impl Tracker {
         changed
     }
 
+    /// The open connection with these endpoints (as the process sees
+    /// them), if polling or capture has seen it.
+    #[cfg_attr(not(feature = "proxy"), allow(dead_code))]
+    pub(crate) fn find(
+        &self,
+        protocol: Protocol,
+        local: SocketAddr,
+        remote: SocketAddr,
+    ) -> Option<u64> {
+        let key = self.by_tuple.get(&(protocol, local, remote))?;
+        self.open.get(key).map(|e| e.conn.id)
+    }
+
+    /// The process owning an open connection.
+    #[cfg_attr(not(feature = "proxy"), allow(dead_code))]
+    pub(crate) fn pid_of(&self, id: u64) -> Option<u32> {
+        let key = self.by_id.get(&id)?;
+        self.open.get(key).map(|e| e.conn.pid)
+    }
+
     /// A hostname for one connection (TLS SNI, HTTP Host).
     pub(crate) fn set_host(&mut self, id: u64, name: &str, source: HostSource) -> Vec<Connection> {
         let Some(key) = self.by_id.get(&id).copied() else {

@@ -7,6 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use earwig_core::install::{self, InstallPlan, InstallState};
+use earwig_core::proxy::{self, ProxyOptions};
 use earwig_core::table::{clock, human_bytes, human_duration, human_us};
 use earwig_core::{
     AllocSites, ConnState, Envelope, Event, Flow, FlowKind, HeapSnapshot, LeakReport,
@@ -15,7 +16,7 @@ use earwig_core::{
 };
 use serde_json::json;
 
-use crate::{LaunchArgs, ProfileArgs, StreamOpts, UnifiedLogArg};
+use crate::{LaunchArgs, ProfileArgs, ProxyArgs, StreamOpts, UnifiedLogArg};
 
 fn print_json(v: &serde_json::Value) -> i32 {
     match serde_json::to_string_pretty(v) {
@@ -301,7 +302,154 @@ fn options(o: &StreamOpts) -> SessionOptions {
         },
         include_children: !o.no_children,
         poll_interval: Duration::from_millis(o.poll_ms.max(100)),
+        reveal_secrets: o.reveal_secrets,
+        proxy: o
+            .proxy
+            .proxy
+            .then(|| proxy_options(&o.proxy, o.reveal_secrets)),
         ..SessionOptions::default()
+    }
+}
+
+fn proxy_options(a: &ProxyArgs, reveal: bool) -> ProxyOptions {
+    ProxyOptions {
+        port: a.proxy_port.unwrap_or(0),
+        passthrough: a.proxy_passthrough.clone(),
+        ca_dir: a.ca_dir.clone(),
+        reveal_secrets: reveal,
+        ..ProxyOptions::default()
+    }
+}
+
+/// What `earwig proxy ca` does.
+pub enum CaAction {
+    Path,
+    TrustInstructions,
+    Remove,
+}
+
+fn ca_common_name(dir: &std::path::Path) -> Option<String> {
+    let meta = std::fs::read_to_string(dir.join(proxy::CA_META_FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&meta).ok()?;
+    v["common_name"].as_str().map(str::to_string)
+}
+
+/// `earwig proxy ca --path | --trust-instructions | --remove`. Never
+/// changes any trust setting itself.
+pub fn proxy_ca(dir: Option<std::path::PathBuf>, action: CaAction, json: bool) -> i32 {
+    let dir = dir.unwrap_or_else(proxy::ca_dir);
+    let cert = proxy::ca_cert_path(&dir);
+    let exists = cert.exists();
+    let name = ca_common_name(&dir);
+    match action {
+        CaAction::Path => {
+            if json {
+                return print_json(&json!({
+                    "ca_cert": cert,
+                    "ca_bundle": proxy::ca_bundle_path(&dir),
+                    "exists": exists,
+                    "common_name": name,
+                }));
+            }
+            println!("{}", cert.display());
+            if !exists {
+                eprintln!(
+                    "earwig: no CA there yet; `earwig run --proxy` or `earwig proxy` creates it"
+                );
+            }
+            0
+        }
+        CaAction::TrustInstructions => {
+            let text = proxy::trust_instructions(&cert, name.as_deref());
+            if json {
+                return print_json(
+                    &json!({ "ca_cert": cert, "exists": exists, "instructions": text }),
+                );
+            }
+            if !exists {
+                eprintln!(
+                    "earwig: no CA there yet; `earwig run --proxy` or `earwig proxy` creates it"
+                );
+            }
+            print!("{text}");
+            0
+        }
+        CaAction::Remove => match proxy::remove_ca(&dir) {
+            Ok(removed) => {
+                if json {
+                    return print_json(&json!({ "removed": removed }));
+                }
+                if removed.is_empty() {
+                    println!("no CA files in {}", dir.display());
+                } else {
+                    for r in &removed {
+                        println!("removed {}", r.display());
+                    }
+                    println!(
+                        "If you trusted the CA in a keychain, remove that too (see `earwig proxy ca --trust-instructions`)."
+                    );
+                }
+                0
+            }
+            Err(e) => fail(
+                json,
+                &format!("cannot remove the CA in {}: {e}", dir.display()),
+            ),
+        },
+    }
+}
+
+/// `earwig proxy`: the proxy alone, for programs started elsewhere.
+pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> i32 {
+    #[cfg(not(feature = "proxy"))]
+    {
+        let _ = (a, duration, reveal);
+        fail(
+            json,
+            "this build has no HTTPS proxy (cargo feature `proxy`)",
+        )
+    }
+    #[cfg(feature = "proxy")]
+    {
+        let json = json || !std::io::stdout().is_terminal();
+        let session = match Session::proxy(proxy_options(a, reveal), reveal) {
+            Ok(s) => s,
+            Err(e) => return fail(json, &e.to_string()),
+        };
+        let (Some(addr), Some(st)) = (session.proxy_addr(), session.proxy_status()) else {
+            return fail(json, "the proxy did not start");
+        };
+        let cert = std::path::PathBuf::from(st.ca_cert.clone().unwrap_or_default());
+        let bundle = std::path::PathBuf::from(st.ca_bundle.clone().unwrap_or_default());
+        // stdout carries only events in JSON mode: the settings go to stderr.
+        let mut err = std::io::stderr();
+        let _ = writeln!(
+            err,
+            "earwig: HTTPS proxy on {addr}. Start programs with these variables (per process; nothing system-wide changes):"
+        );
+        for (k, v) in proxy::env_vars(addr, &cert, &bundle) {
+            let _ = writeln!(err, "export {k}='{v}'");
+        }
+        let _ = writeln!(
+            err,
+            "earwig: only programs started with them go through the proxy; running ones cannot be redirected. Ctrl-C stops."
+        );
+        let o = StreamOpts {
+            duration,
+            no_connections: true,
+            no_capture: true,
+            no_logs: true,
+            unified_log: UnifiedLogArg::Never,
+            no_children: true,
+            poll_ms: 500,
+            reveal_secrets: reveal,
+            proxy: a.clone(),
+        };
+        // Ctrl-C ends the process; the OS closes the listener and
+        // sockets. Only the CA files persist.
+        pump(&session, &o, json);
+        session.stop();
+        0
     }
 }
 
@@ -310,7 +458,7 @@ fn options(o: &StreamOpts) -> SessionOptions {
 /// they end.
 fn human_flow(f: &Flow, printed: &mut HashSet<u64>) -> Option<String> {
     let done = match f.kind {
-        FlowKind::Http => {
+        k if k.is_http() => {
             f.response.as_ref().is_some_and(|r| r.complete)
                 || f.end_ms.is_some()
                 || f.note.is_some()
@@ -326,7 +474,16 @@ fn human_flow(f: &Flow, printed: &mut HashSet<u64>) -> Option<String> {
         earwig_core::Direction::Outbound => "->",
     };
     let what = match f.kind {
-        FlowKind::Http => {
+        FlowKind::Grpc => {
+            let status = f.grpc.as_ref().and_then(|c| c.status_name()).unwrap_or("-");
+            let msgs = f
+                .grpc
+                .as_ref()
+                .map(|c| format!(" ({} req, {} resp msgs)", c.request_count, c.response_count))
+                .unwrap_or_default();
+            format!("{} -> {status}{msgs}", f.summary())
+        }
+        k if k.is_http() => {
             let status = f
                 .response
                 .as_ref()
@@ -337,8 +494,15 @@ fn human_flow(f: &Flow, printed: &mut HashSet<u64>) -> Option<String> {
         }
         _ => f.summary(),
     };
+    let how = if f.decrypted {
+        " [decrypted]"
+    } else if f.proxied {
+        " [via proxy]"
+    } else {
+        ""
+    };
     Some(format!(
-        "{} {:<6} {arrow} {}:{} {} {} ({}, in {}, out {}){}",
+        "{} {:<6} {arrow} {}:{} {} {} ({}, in {}, out {}){how}{}",
         clock(f.ts_ms),
         f.kind.as_str(),
         f.host_or_ip(),
@@ -396,6 +560,12 @@ fn human(env: &Envelope, printed: &mut HashSet<u64>) -> Option<String> {
         }
         Event::Flow(f) => human_flow(f, printed),
         Event::Notice(n) => Some(format!("earwig: {}", n.message)),
+        Event::Proxy(p) if p.running && p.connections == 0 => Some(format!(
+            "earwig: HTTPS proxy on {} ({} {}); only programs given its variables are decrypted",
+            p.address.as_deref().unwrap_or("?"),
+            if p.ca_created { "created CA" } else { "CA" },
+            p.ca_cert.as_deref().unwrap_or("?"),
+        )),
         Event::ProfileSample(p) => Some(human_profile(p, 10)),
         Event::HeapSnapshot(h) => Some(human_heap(h)),
         Event::Leaks(l) => Some(human_leaks(l)),

@@ -18,5 +18,5 @@ pub use profile::{
 pub use table::{TableStyle, TableView};
 pub use views::{
     ListenerPicker, PickerAction, SessionView, Tab, capabilities_line, capture_banner,
-    connections_table, flow_details, flows_table, level_color, logs_table, placeholder,
+    connections_table, flow_details, flows_table, level_color, logs_table, placeholder, proxy_line,
 };

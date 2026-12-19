@@ -12,9 +12,13 @@ mod conns;
 mod hub;
 mod logs;
 mod profile;
+#[cfg(feature = "proxy")]
+mod proxy;
 
 use std::ffi::OsStr;
+use std::net::SocketAddr;
 use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,7 +29,9 @@ pub use logs::is_log_like;
 use crate::aws_ranges::AwsRanges;
 use crate::caps::{Capabilities, Mode, capabilities};
 use crate::error::{Error, Result};
-use crate::event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
+use crate::event::{
+    Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
+};
 use crate::export::{EXPORT_FORMAT, SessionExport};
 use crate::model::{
     AllocSites, Connection, Flow, FunctionTime, HeapSnapshot, LeakReport, LogRecord, LogSource,
@@ -33,6 +39,7 @@ use crate::model::{
 };
 use crate::platform;
 use crate::profile::{HeapGrowth, ProfileRequest, heap_growth};
+use crate::proxy::ProxyOptions;
 use crate::table::{ConnColumn, FlowColumn, FuncColumn, LogColumn, Query, TableData};
 use conns::Tracker;
 use hub::Hub;
@@ -40,6 +47,27 @@ use hub::Hub;
 /// Work to finish (flush packet capture, let a profile window end)
 /// before `exited` is emitted.
 pub(crate) type Finisher = Box<dyn FnOnce() + Send>;
+
+/// What `launch` prepares for the network side before the program
+/// starts.
+struct Network {
+    /// Flow ids shared by capture and the proxy.
+    ids: Arc<AtomicU64>,
+    proxy_addr: Option<SocketAddr>,
+    #[cfg(feature = "proxy")]
+    proxy: Option<proxy::Running>,
+}
+
+impl Default for Network {
+    fn default() -> Self {
+        Network {
+            ids: Arc::new(AtomicU64::new(1)),
+            proxy_addr: None,
+            #[cfg(feature = "proxy")]
+            proxy: None,
+        }
+    }
+}
 
 /// How long a running profile window may take to finish once the process
 /// has exited (`sample` still symbolicates).
@@ -112,6 +140,17 @@ pub struct SessionOptions {
     pub inherit_stdin: bool,
     /// Profiling to start with the session (off by default).
     pub profile: ProfileOptions,
+    /// Keep credentials (`Authorization`, cookies, API keys, secret
+    /// query parameters) in decoded traffic. Off by default: they are
+    /// shown as `Bearer [redacted, 41 chars]`. See [`crate::redact`].
+    pub reveal_secrets: bool,
+    /// Launch only: start earwig's HTTPS-decrypting proxy and give the
+    /// program per-process variables that route its HTTP(S) through it
+    /// and trust earwig's local CA (see [`crate::proxy`]). Needs the
+    /// cargo feature `proxy`; launching fails without it. Attached
+    /// processes cannot be redirected, so for `attach` this only adds a
+    /// notice saying so.
+    pub proxy: Option<ProxyOptions>,
 }
 
 impl Default for SessionOptions {
@@ -129,6 +168,8 @@ impl Default for SessionOptions {
             max_logs: 50_000,
             inherit_stdin: false,
             profile: ProfileOptions::default(),
+            reveal_secrets: false,
+            proxy: None,
         }
     }
 }
@@ -166,8 +207,14 @@ impl Session {
         }
         let process = platform::process_info(pid).ok_or(Error::NoSuchProcess(pid))?;
         let s = Session::start(session_info(process, false), &opts);
+        if opts.proxy.is_some() {
+            s.hub.notice(
+                NoticeLevel::Warn,
+                "HTTPS decryption needs `earwig run --proxy`: a running process cannot be redirected through the proxy (its HTTPS stays encrypted)",
+            );
+        }
         let profile = opts.profile.clone();
-        s.start_network(opts, false);
+        s.start_network(opts, false, Network::default());
         s.start_profile_options(&profile);
         Ok(s)
     }
@@ -181,6 +228,26 @@ impl Session {
     pub fn launch_with<S: AsRef<OsStr>>(command: &[S], opts: SessionOptions) -> Result<Session> {
         let (program, args) = command.split_first().ok_or(Error::EmptyCommand)?;
         let mut cmd = Command::new(program);
+        #[cfg_attr(not(feature = "proxy"), allow(unused_mut))]
+        let mut net = Network::default();
+        if let Some(p) = &opts.proxy {
+            #[cfg(feature = "proxy")]
+            {
+                let run = proxy::Running::start(p, opts.reveal_secrets, Arc::clone(&net.ids))?;
+                // Only this program's environment changes: nothing
+                // system-wide, and nothing for other processes.
+                cmd.envs(run.env_vars());
+                net.proxy_addr = Some(run.addr());
+                net.proxy = Some(run);
+            }
+            #[cfg(not(feature = "proxy"))]
+            {
+                let _ = p;
+                return Err(Error::Proxy(
+                    "this build of earwig-core has no HTTPS proxy (cargo feature `proxy`)".into(),
+                ));
+            }
+        }
         if opts.profile.malloc_stacks {
             cmd.env("MallocStackLogging", "1");
         }
@@ -291,7 +358,7 @@ impl Session {
             );
         }
         let profile = opts.profile.clone();
-        s.start_network(opts, true);
+        s.start_network(opts, true, net);
         s.start_profile_options(&profile);
         Ok(s)
     }
@@ -311,28 +378,56 @@ impl Session {
         }
     }
 
-    /// Socket polling, plus packet capture in full mode.
-    fn start_network(&self, opts: SessionOptions, launched: bool) {
+    /// Socket polling, plus packet capture in full mode, plus the proxy's
+    /// events when it runs.
+    fn start_network(&self, opts: SessionOptions, launched: bool, net: Network) {
         let ranges = Arc::new(AwsRanges::embedded());
         let tracker = Arc::new(Mutex::new(Tracker::new(Some(Arc::clone(&ranges)))));
         let full = self.hub.lock().info.capabilities.mode == Mode::Full;
-        let finish: Option<Finisher> = if opts.capture && opts.connections && full {
+        let Network {
+            ids,
+            proxy_addr,
+            #[cfg(feature = "proxy")]
+            proxy,
+        } = net;
+        let capture: Option<Finisher> = if opts.capture && opts.connections && full {
             #[cfg(feature = "pcap")]
             {
-                capture::start(Arc::clone(&self.hub), Arc::clone(&tracker), ranges)
+                capture::start(
+                    Arc::clone(&self.hub),
+                    Arc::clone(&tracker),
+                    ranges,
+                    ids,
+                    crate::capture::PipelineOptions {
+                        reveal: opts.reveal_secrets,
+                        // The proxy decodes those connections itself.
+                        skip_remote: proxy_addr,
+                    },
+                )
             }
             #[cfg(not(feature = "pcap"))]
             {
-                drop(ranges);
+                drop((ranges, ids, proxy_addr));
                 None
             }
         } else {
+            drop((ranges, ids, proxy_addr));
             None
         };
+        #[cfg(feature = "proxy")]
+        let proxy: Option<Finisher> =
+            proxy.map(|run| proxy::pump(Arc::clone(&self.hub), Some(Arc::clone(&tracker)), run));
+        #[cfg(not(feature = "proxy"))]
+        let proxy: Option<Finisher> = None;
         // Profiling work started at any time must finish before `exited`.
         let h = Arc::clone(&self.hub);
         let finish: Finisher = Box::new(move || {
-            if let Some(f) = finish {
+            // The proxy first: its last flows may name connections
+            // capture is about to close.
+            if let Some(f) = proxy {
+                f();
+            }
+            if let Some(f) = capture {
                 f();
             }
             h.finish_workers(FINISH_PROFILE);
@@ -434,6 +529,55 @@ impl Session {
     /// How the process ended, once it has.
     pub fn exit_info(&self) -> Option<ExitInfo> {
         self.hub.lock().exited.clone()
+    }
+
+    /// The HTTPS proxy's last status, for sessions started with one.
+    pub fn proxy_status(&self) -> Option<ProxyStatus> {
+        self.hub.lock().proxy.clone()
+    }
+
+    /// Where the session's HTTPS proxy listens (on 127.0.0.1), while it
+    /// runs.
+    pub fn proxy_addr(&self) -> Option<SocketAddr> {
+        let g = self.hub.lock();
+        let p = g.proxy.as_ref().filter(|p| p.running)?;
+        p.address.as_deref()?.parse().ok()
+    }
+
+    /// Run only the HTTPS proxy, for programs started elsewhere with its
+    /// variables ([`crate::proxy::env_vars`], or `earwig proxy`). The
+    /// session watches no process (pid 0): its flows are everything sent
+    /// through the proxy, and it runs until stopped.
+    #[cfg(feature = "proxy")]
+    pub fn proxy(opts: ProxyOptions, reveal_secrets: bool) -> Result<Session> {
+        let ids = Arc::new(AtomicU64::new(1));
+        let run = proxy::Running::start(&opts, reveal_secrets, ids)?;
+        let info = session_info(
+            ProcessInfo {
+                pid: 0,
+                name: "earwig proxy".into(),
+                command: format!("earwig proxy on {}", run.addr()),
+                path: None,
+            },
+            false,
+        );
+        let s = Session::start(
+            info,
+            &SessionOptions {
+                logs: false,
+                ..SessionOptions::default()
+            },
+        );
+        let finish = proxy::pump(Arc::clone(&s.hub), None, run);
+        // Runs until the session stops; the finisher joins the proxy.
+        let hub = Arc::clone(&s.hub);
+        spawn_named("earwig-proxy-wait", move || {
+            while !hub.stopping() {
+                thread::sleep(Duration::from_millis(100));
+            }
+            finish();
+        });
+        Ok(s)
     }
 
     /// True until the process exits or the session is stopped.

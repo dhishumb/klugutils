@@ -290,3 +290,121 @@ fn replayed_ethernet_capture_names_tls_by_dns_then_sni() {
     assert_eq!(tls.service.as_ref().unwrap().label(), "AWS S3 (us-west-2)");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn replayed_h2c_grpc_and_http2_flows_come_out_as_events() {
+    use crate::net::grpc::build as gb;
+    use crate::net::h2::build as h2b;
+    use crate::net::protobuf::encode as pb;
+
+    let dir = std::env::temp_dir().join(format!("earwig-replay-h2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lo0-h2.pcap");
+    let mut t = Tcp {
+        c: "127.0.0.1:61500".parse().unwrap(),
+        s: "127.0.0.1:50051".parse().unwrap(),
+        cseq: 100,
+        sseq: 200,
+    };
+    let mut msg = Vec::new();
+    pb::bytes(&mut msg, 1, b"replay");
+    let mut cl = h2b::PREFACE.to_vec();
+    cl.extend(h2b::settings());
+    cl.extend(h2b::headers(
+        1,
+        &[
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/demo.Echo/Say"),
+            (":authority", "localhost:50051"),
+            ("content-type", "application/grpc+proto"),
+        ],
+        false,
+    ));
+    cl.extend(h2b::data(1, &gb::message(&msg, false), true));
+    cl.extend(h2b::headers(
+        3,
+        &[
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":path", "/healthz"),
+            (":authority", "localhost:50051"),
+        ],
+        true,
+    ));
+    let mut sv = h2b::settings();
+    sv.extend(h2b::headers(
+        3,
+        &[(":status", "200"), ("content-type", "text/plain")],
+        false,
+    ));
+    sv.extend(h2b::data(3, b"ok", true));
+    sv.extend(h2b::headers(
+        1,
+        &[(":status", "200"), ("content-type", "application/grpc")],
+        false,
+    ));
+    sv.extend(h2b::data(1, &gb::message(&msg, false), false));
+    sv.extend(h2b::headers(1, &[("grpc-status", "0")], true));
+    let (sv1, sv2) = sv.split_at(sv.len() / 2);
+    let frames: Vec<Vec<u8>> = vec![
+        t.seg(true, SYN, b""),
+        t.seg(false, SYN_ACK, b""),
+        t.seg(true, ACK, b""),
+        t.seg(true, ACK, &cl),
+        t.seg(false, ACK, sv1),
+        t.seg(false, ACK, sv2),
+        t.seg(false, FIN, b""),
+        t.seg(true, FIN, b""),
+    ];
+    let base = 1_766_000_100_000u64;
+    let frames: Vec<(u64, Vec<u8>)> = frames
+        .into_iter()
+        .enumerate()
+        .map(|(i, f)| (base + i as u64, build::null(&f)))
+        .collect();
+    write_pcap(&path, 0, &frames);
+
+    let hub = hub();
+    let tracker = Arc::new(Mutex::new(Tracker::new(None)));
+    lock(&tracker).update(
+        &[sock("0.0.0.0:50051", "0.0.0.0:0", ConnState::Listen)],
+        base - 100,
+        |_| None,
+        |_| "server".into(),
+    );
+    let events = replay(&path, &hub, &tracker, Box::new(|_| Vec::new()));
+    let mut last: std::collections::BTreeMap<u64, crate::model::Flow> = Default::default();
+    for e in &events {
+        if let Event::Flow(f) = &e.event {
+            last.insert(f.id, (**f).clone());
+        }
+        assert_eq!(&Envelope::from_json_line(&e.to_json_line()).unwrap(), e);
+    }
+    let flows: Vec<_> = last.values().collect();
+    assert_eq!(flows.len(), 2, "{flows:#?}");
+    let g = flows
+        .iter()
+        .find(|f| f.kind == FlowKind::Grpc)
+        .expect("gRPC flow");
+    let call = g.grpc.as_ref().unwrap();
+    assert_eq!(
+        (call.service.as_str(), call.method.as_str(), call.status),
+        ("demo.Echo", "Say", Some(0))
+    );
+    assert_eq!(call.requests[0].fields[0].value, "\"replay\"");
+    assert_eq!(g.stream_id, Some(1));
+    let h = flows
+        .iter()
+        .find(|f| f.kind == FlowKind::Http2)
+        .expect("HTTP/2 flow");
+    assert_eq!(h.stream_id, Some(3));
+    assert_eq!(
+        h.response.as_ref().unwrap().body_preview.as_deref(),
+        Some("ok")
+    );
+    // Both streams belong to the one connection.
+    assert!(g.connection_id.is_some());
+    assert_eq!(g.connection_id, h.connection_id);
+    let _ = std::fs::remove_dir_all(&dir);
+}

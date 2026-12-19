@@ -5,11 +5,12 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use earwig_core::net::protobuf;
 use earwig_core::table::{clock, human_bytes, human_duration};
 use earwig_core::{
     Capabilities, ConnColumn, ConnState, Connection, Envelope, Event, Feature, Flow, FlowColumn,
-    FlowKind, HttpMessage, Level, Listener, LogColumn, LogRecord, Mode, Notice, NoticeLevel,
-    Session, list_listeners,
+    FlowKind, GrpcCall, GrpcMessage, HttpMessage, Level, Listener, LogColumn, LogRecord, Mode,
+    Notice, NoticeLevel, ProxyStatus, Session, list_listeners,
 };
 use egui::{Color32, RichText, TextEdit, Ui};
 
@@ -114,7 +115,7 @@ fn flow_color(f: &Flow, col: FlowColumn) -> Option<Color32> {
             .and_then(status_color)
             .or_else(|| f.note.as_ref().map(|_| ORANGE)),
         FlowColumn::Kind => match f.kind {
-            FlowKind::Http => Some(BLUE),
+            FlowKind::Http | FlowKind::Http2 | FlowKind::Grpc => Some(BLUE),
             FlowKind::Tls => Some(GREEN),
             _ => None,
         },
@@ -145,6 +146,12 @@ fn http_text(out: &mut String, m: &HttpMessage) {
     for (k, v) in &m.headers {
         out.push_str(&format!("{k}: {v}\n"));
     }
+    if m.undecoded_headers > 0 {
+        out.push_str(&format!(
+            "[{} header field(s) not decodable: the connection was joined mid-stream]\n",
+            m.undecoded_headers
+        ));
+    }
     match (&m.body_len, &m.body_preview) {
         (Some(0), _) | (None, None) => {}
         (len, preview) => {
@@ -167,8 +174,72 @@ fn http_text(out: &mut String, m: &HttpMessage) {
             ));
         }
     }
+    if !m.trailers.is_empty() {
+        out.push_str("trailers:\n");
+        for (k, v) in &m.trailers {
+            out.push_str(&format!("  {k}: {v}\n"));
+        }
+    }
+    if m.redacted {
+        out.push_str("[credentials redacted; reveal with --reveal-secrets]\n");
+    }
     if !m.complete {
         out.push_str("[incomplete]\n");
+    }
+}
+
+fn grpc_message_text(out: &mut String, dir: &str, m: &GrpcMessage) {
+    out.push_str(&format!(
+        "{dir} #{} at {}: {}{}\n",
+        m.index,
+        clock(m.ts_ms),
+        human_bytes(m.length),
+        if m.compressed { ", compressed" } else { "" }
+    ));
+    if let Some(n) = &m.note {
+        out.push_str(&format!("  ({n})\n"));
+    }
+    if !m.fields.is_empty() {
+        protobuf::render(&m.fields, 1, out);
+    } else if let Some(h) = &m.hex {
+        out.push_str(&format!("  hex: {h}\n"));
+    }
+}
+
+fn grpc_text(out: &mut String, c: &GrpcCall) {
+    out.push_str(&format!(
+        "\n── gRPC {}/{} ──\nstatus: {}{}{}\nrequests: {} ({})   responses: {} ({})\n",
+        c.service,
+        c.method,
+        match (c.status, c.status_name()) {
+            (Some(n), Some(name)) => format!("{n} {name}"),
+            _ => "(no status yet)".into(),
+        },
+        c.message
+            .as_deref()
+            .map(|m| format!(" — {m}"))
+            .unwrap_or_default(),
+        c.encoding
+            .as_deref()
+            .map(|e| format!("   encoding: {e}"))
+            .unwrap_or_default(),
+        c.request_count,
+        human_bytes(c.request_bytes),
+        c.response_count,
+        human_bytes(c.response_bytes),
+    ));
+    if c.requests.is_empty() && c.responses.is_empty() {
+        return;
+    }
+    out.push_str(
+        "messages (schema-less protobuf: field numbers and wire types only; \
+         names and exact types need the .proto, so readings are guesses):\n",
+    );
+    for m in &c.requests {
+        grpc_message_text(out, "→ request", m);
+    }
+    for m in &c.responses {
+        grpc_message_text(out, "← response", m);
     }
 }
 
@@ -198,12 +269,23 @@ pub fn flow_details(f: &Flow) -> String {
             .map(|c| format!("  connection #{c}"))
             .unwrap_or_default(),
     );
+    if let Some(id) = f.stream_id {
+        s.push_str(&format!("HTTP/2 stream {id}\n"));
+    }
+    if f.decrypted {
+        s.push_str("\u{1F513} decrypted by earwig's HTTPS proxy\n");
+    } else if f.proxied {
+        s.push_str("through earwig's proxy (not decrypted)\n");
+    }
     if let Some(sni) = &f.sni {
         s.push_str(&format!("TLS server name: {sni}"));
         if !f.alpn.is_empty() {
             s.push_str(&format!("   ALPN: {}", f.alpn.join(", ")));
         }
-        s.push_str("\n(contents encrypted)\n");
+        if !f.decrypted {
+            s.push_str("\n\u{1F512} contents encrypted (launch with \"Decrypt HTTPS\" or `earwig run --proxy` to see them)");
+        }
+        s.push('\n');
     }
     if let Some(n) = &f.note {
         s.push_str(&format!("note: {n}\n"));
@@ -222,8 +304,33 @@ pub fn flow_details(f: &Flow) -> String {
         ));
         http_text(&mut s, r);
     }
+    if let Some(c) = &f.grpc {
+        grpc_text(&mut s, c);
+    }
     if let (None, Some(p)) = (&f.http, &f.preview) {
         s.push_str(&format!("\nfirst bytes: {p}\n"));
+    }
+    s
+}
+
+/// One line about a session's HTTPS proxy.
+pub fn proxy_line(p: &ProxyStatus) -> String {
+    if !p.running {
+        return "HTTPS decryption: proxy stopped".into();
+    }
+    let mut s = format!(
+        "\u{1F513} HTTPS decryption on ({}): {} decrypted",
+        p.address.as_deref().unwrap_or("?"),
+        p.decrypted
+    );
+    if p.tunnelled > 0 {
+        s.push_str(&format!(", {} passed through", p.tunnelled));
+    }
+    if p.upstream_failures > 0 {
+        s.push_str(&format!(", {} upstream failures", p.upstream_failures));
+    }
+    if !p.rejected_hosts.is_empty() {
+        s.push_str(&format!(", refused by {}", p.rejected_hosts.join(", ")));
     }
     s
 }
@@ -354,6 +461,7 @@ pub struct ListenerPicker {
     selected: BTreeSet<u32>,
     filter: String,
     command: String,
+    decrypt_https: bool,
     updated: Option<Instant>,
 }
 
@@ -382,6 +490,7 @@ impl ListenerPicker {
             selected: BTreeSet::new(),
             filter: String::new(),
             command: String::new(),
+            decrypt_https: false,
             updated: None,
         }
     }
@@ -392,6 +501,17 @@ impl ListenerPicker {
 
     pub fn selected(&self) -> &BTreeSet<u32> {
         &self.selected
+    }
+
+    /// The run box's "Decrypt HTTPS" option: launch the command through
+    /// earwig's local HTTPS proxy (see `earwig_core::proxy`). Read it
+    /// when handling [`PickerAction::Launch`].
+    pub fn decrypt_https(&self) -> bool {
+        self.decrypt_https
+    }
+
+    pub fn set_decrypt_https(&mut self, on: bool) {
+        self.decrypt_https = on;
     }
 
     fn drain(&mut self) {
@@ -443,7 +563,7 @@ impl ListenerPicker {
                     || l.pid.to_string() == f
             })
             .collect();
-        let bottom = 110.0;
+        let bottom = 135.0;
         egui::ScrollArea::vertical()
             .id_salt("listeners")
             .max_height((ui.available_height() - bottom).max(100.0))
@@ -509,6 +629,17 @@ impl ListenerPicker {
                 action = Some(PickerAction::Launch(self.command.trim().to_string()));
             }
         });
+        ui.checkbox(
+            &mut self.decrypt_https,
+            "Decrypt HTTPS (launch through proxy)",
+        )
+        .on_hover_text(
+            "Starts earwig's local proxy on 127.0.0.1 and gives only this program \
+             proxy and CA variables (HTTPS_PROXY, SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, ...), \
+             so its HTTPS requests and responses can be shown. Nothing system-wide changes; \
+             apps that ignore the variables or pin certificates are not decrypted. \
+             Credentials are redacted. Already-running processes cannot be redirected.",
+        );
         action
     }
 }
@@ -538,6 +669,7 @@ pub struct SessionView {
     profile: ProfileView,
     export_path: String,
     export_status: Option<(bool, String)>,
+    proxy: Option<ProxyStatus>,
 }
 
 impl SessionView {
@@ -563,7 +695,13 @@ impl SessionView {
             profile: ProfileView::new(),
             export_path: default_export_path(&session_file_name(&info)),
             export_status: None,
+            proxy: None,
         }
+    }
+
+    /// The session's HTTPS proxy status, when it has one.
+    pub fn proxy(&self) -> Option<&ProxyStatus> {
+        self.proxy.as_ref()
     }
 
     /// The Profile tab's state (profiles, heap, leaks received so far).
@@ -619,6 +757,7 @@ impl SessionView {
                 Event::HeapSnapshot(h) => self.profile.add_heap(*h),
                 Event::Leaks(l) => self.profile.set_leaks(*l),
                 Event::AllocSites(a) => self.profile.set_alloc_sites(*a),
+                Event::Proxy(p) => self.proxy = Some(p),
                 Event::Exited(x) => {
                     self.exited = Some(match (x.code, x.signal) {
                         (Some(c), _) => format!("exited with code {c}"),
@@ -664,6 +803,19 @@ impl SessionView {
         });
         ui.horizontal(|ui| {
             capabilities_line(ui, &info.capabilities);
+            if let Some(p) = &self.proxy {
+                let c = if p.running { GREEN } else { GREY };
+                ui.label(RichText::new(proxy_line(p)).color(c).small())
+                    .on_hover_text(format!(
+                        "Only processes started with the proxy's variables are decrypted.\nCA certificate: {}\nPassthrough: {}",
+                        p.ca_cert.as_deref().unwrap_or("-"),
+                        if p.passthrough.is_empty() {
+                            "-".to_string()
+                        } else {
+                            p.passthrough.join(", ")
+                        }
+                    ));
+            }
             if let Some(x) = &self.exited {
                 ui.colored_label(ORANGE, x);
             }
@@ -687,9 +839,10 @@ impl SessionView {
             for (t, name) in [
                 (
                     Tab::Traffic,
-                    match self.mode {
-                        Mode::Full => format!("Traffic ({})", self.traffic.len()),
-                        Mode::Reduced => "Traffic".to_string(),
+                    if self.mode == Mode::Full || !self.traffic.is_empty() {
+                        format!("Traffic ({})", self.traffic.len())
+                    } else {
+                        "Traffic".to_string()
                     },
                 ),
                 (
@@ -712,6 +865,19 @@ impl SessionView {
         match self.tab {
             Tab::Traffic => match self.mode {
                 Mode::Full => self.traffic.show(ui, "traffic"),
+                // Without capture, the proxy's decrypted flows are the
+                // traffic.
+                Mode::Reduced if self.proxy.is_some() => {
+                    ui.label(
+                        RichText::new(
+                            "Reduced mode: showing traffic through earwig's HTTPS proxy only \
+                             (no packet capture).",
+                        )
+                        .small()
+                        .color(ORANGE),
+                    );
+                    self.traffic.show(ui, "traffic");
+                }
                 Mode::Reduced => {
                     capture_banner(ui, &info.capabilities);
                     ui.add_space(4.0);

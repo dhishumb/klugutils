@@ -67,6 +67,7 @@ pub mod caps;
 // Driven by the live capture loop, which only exists with `pcap`.
 #[cfg_attr(not(feature = "pcap"), allow(dead_code))]
 mod capture;
+mod decode;
 mod dns;
 pub mod error;
 pub mod event;
@@ -79,6 +80,8 @@ pub mod net;
 pub mod parse;
 pub mod platform;
 pub mod profile;
+pub mod proxy;
+pub mod redact;
 pub mod services;
 mod session;
 pub mod table;
@@ -87,7 +90,9 @@ pub use caps::{
     Capabilities, CaptureCheck, Feature, FeatureStatus, Mode, ProfileTools, capabilities,
 };
 pub use error::{Error, Result};
-pub use event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
+pub use event::{
+    Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
+};
 pub use export::{EXPORT_FORMAT, SessionExport};
 pub use listeners::list_listeners;
 pub use model::*;

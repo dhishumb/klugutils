@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::event::{Envelope, Event, ExitInfo, Notice, NoticeLevel, SCHEMA_VERSION, SessionInfo};
+use crate::event::{
+    Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
+};
 use crate::model::{
     AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, ProfileSample, now_ms,
 };
@@ -49,6 +51,8 @@ pub(crate) struct Inner {
     pub(crate) heap: Vec<HeapSnapshot>,
     pub(crate) leaks: Option<LeakReport>,
     pub(crate) alloc_sites: Option<AllocSites>,
+    /// The HTTPS proxy's last status, for sessions with one.
+    pub(crate) proxy: Option<ProxyStatus>,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
 }
@@ -97,6 +101,7 @@ impl Hub {
                 heap: Vec::new(),
                 leaks: None,
                 alloc_sites: None,
+                proxy: None,
                 subscribers: Vec::new(),
             }),
             stop: AtomicBool::new(false),
@@ -301,6 +306,7 @@ impl Hub {
             }
             Event::Leaks(l) => g.leaks = Some((**l).clone()),
             Event::AllocSites(a) => g.alloc_sites = Some((**a).clone()),
+            Event::Proxy(p) => g.proxy = Some(p.clone()),
             _ => {}
         }
         let mut subs = std::mem::take(&mut g.subscribers);
@@ -321,7 +327,8 @@ impl Hub {
 
     /// A receiver that first gets the current state (`started`, notices,
     /// every stored connection, flow and log line, profiles, heap
-    /// snapshots, the last leak check and allocation sites, `exited` if
+    /// snapshots, the last leak check and allocation sites, the proxy's
+    /// status, `exited` if
     /// the process has ended), then live events. Holding the lock while replaying means no
     /// event is missed or duplicated.
     pub(crate) fn subscribe(&self) -> Receiver<Envelope> {
@@ -329,6 +336,7 @@ impl Hub {
         let mut g = self.lock();
         let mut replay: Vec<Event> = vec![Event::Started(g.info.clone())];
         replay.extend(g.notices.iter().cloned().map(Event::Notice));
+        replay.extend(g.proxy.iter().cloned().map(Event::Proxy));
         replay.extend(g.connections.rows().iter().cloned().map(Event::Connection));
         replay.extend(
             g.flows
