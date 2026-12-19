@@ -1,0 +1,641 @@
+# earwig architecture
+
+How the code is organised, what each crate owns, how data gets from a
+process to a table, and the rules that keep the SDK embeddable. Read this
+before changing anything in `earwig-core`. [DEVELOPER.md](DEVELOPER.md)
+has the build, the recipes and the SDK guide; this is the map.
+
+## Contents
+
+- [Crates](#crates)
+- [The session model](#the-session-model)
+- [Data flow](#data-flow)
+- [Threading](#threading)
+- [Capabilities: full and reduced](#capabilities-full-and-reduced)
+- [Schema versioning](#schema-versioning)
+- [Redaction pipeline](#redaction-pipeline)
+- [AWS analysis](#aws-analysis)
+- [Export format](#export-format)
+- [Bounds](#bounds)
+- [In-process helpers](#in-process-helpers)
+
+## Crates
+
+```
+crates/
+├── earwig-core/   the SDK: discovery, sessions, parsers, profilers,
+│                  proxy, tap, install plan. No UI, no async runtime,
+│                  no global state.
+├── earwig-ui/     egui 0.36 widgets that draw earwig-core types.
+└── earwig/        the product: eframe window + clap CLI. Thin.
+```
+
+```
+            ┌────────────┐
+            │   earwig   │  window (app.rs) + CLI (cli.rs)
+            └─────┬──────┘
+          ┌───────┴────────┐
+          ▼                ▼
+   ┌────────────┐   ┌─────────────┐
+   │ earwig-ui  │──▶│ earwig-core │◀── another app (Pluck) links here,
+   └────────────┘   └─────────────┘    with or without earwig-ui
+```
+
+Dependency rules:
+
+- **`earwig-core` knows nothing about rendering.** No egui type, no
+  colour, no pixel. Table logic (sort, filter, search, cell text) lives in
+  core so a consumer with its own UI gets the same behaviour; flame graph
+  *layout* lives in core (`profile::flame`) and only the drawing is in
+  `earwig-ui`.
+- **`earwig-core` has no async runtime and no global state.** Each
+  `Session` owns its threads and stops them when dropped. Several run at
+  once. Nothing is `static mut`, nothing is a lazily-initialised
+  singleton.
+- **`earwig-ui` only draws.** It holds no thread except the listener
+  picker's scan thread and the two dialog workers (restart, enable
+  capture). Widgets return an action enum; the host decides.
+- **`earwig` is a shell.** `app.rs` wires the picker to session views;
+  `cli.rs` turns flags into `SessionOptions` and prints events. Logic that
+  another consumer would want belongs in core.
+
+Cargo features of `earwig-core`. `pcap` and `proxy` are off by default;
+`interpose` is on:
+
+| Feature | Adds | Pulls in |
+| --- | --- | --- |
+| `pcap` | live packet capture (`session/capture.rs`) | libpcap through the `pcap` crate |
+| `proxy` | the HTTPS proxy server (`proxy/{ca,relay,server}.rs`, `session/proxy.rs`) | rustls (ring), rcgen, rustls-native-certs, webpki-roots |
+| `interpose` (default) | the [in-process interposer](#in-process-helpers), macOS only | a C file compiled by `build.rs` with the system `clang`; no crate |
+
+The `earwig` binary turns both on. The protocol parsers (`net::*`),
+`redact`, `body`, `aws`, the proxy's option types and helpers, the shared
+proxy state, the shell code and the install plan are public and compile
+without either feature. `egui` and `eframe` are pinned to the same minor
+as Pluck so the widgets embed there.
+
+### `earwig-core` modules
+
+| Module | Owns |
+| --- | --- |
+| `session/` | `Session`, the `Hub`, and the worker threads: `conns` (socket polling and the connection tracker), `logs` (file tails, unified log, pipes), `capture` (libpcap loop), `profile`, `proxy`, `ux` (overview, tap, restart) |
+| `event`, `model`, `export`, `overview` | the wire types: `Envelope`, `Event`, rows, `SessionExport`, `ProcessOverview` |
+| `table` | `Tabular`, `Query`, `TableData`, the column enums, sort and filter |
+| `listeners/` | which processes listen, and what app each is (`AppInfo`) |
+| `caps`, `install`, `admin` | what works here; the root script; the administrator prompt |
+| `capture/` | frames to flows: attribution, reassembly, decode. Pure, no libpcap |
+| `decode` | one plaintext TCP conversation to HTTP/1.x, HTTP/2 and gRPC flows |
+| `net/` | `packet`, `reasm`, `http`, `h2`, `hpack`, `grpc`, `protobuf`, `dns`, `tls` |
+| `logparse`, `accesslog` | log lines to level/time/message; access-log lines to requests |
+| `proxy/`, `tap` | the HTTPS proxy, its CA, the shared-proxy state, the shell code; the inbound relay |
+| `profile/` | `sample`, `heap`, `leaks`, `malloc_history`, Node inspector, flame layout |
+| `aws`, `aws_ranges`, `services`, `body`, `redact` | naming and reading what was decoded |
+| `inspect`, `restart` | gathering a `ProcessOverview`; planning a restart |
+| `platform/` | every call into libproc, sysctl or a system tool. `macos.rs` and `proc_macos.rs` are real; `other.rs` and `proc_other.rs` are stubs |
+
+## The session model
+
+A **`Session`** watches one process. It is created by `attach(pid)`,
+`launch(argv)`, `proxy(..)` / `shared_proxy(..)` (no process, pid 0), or
+`load(path)` / `open_export(..)` (a recording). It is a handle to an
+`Arc<Hub>`.
+
+The **`Hub`** (`session/hub.rs`) is the shared state of one session:
+
+```
+Hub
+├── inner: Mutex<Inner>
+│     ├── info: SessionInfo
+│     ├── connections: TableData<Connection>   cap 10 000
+│     ├── flows:       TableData<Flow>         cap 20 000
+│     ├── logs:        TableData<LogRecord>    cap 50 000
+│     ├── notices (200), profiles (50), heap (1000)
+│     ├── leaks, alloc_sites, proxy, tap, overview   latest only
+│     ├── resources: last 120 samples
+│     ├── exited: Option<ExitInfo>
+│     └── subscribers: Vec<(Sender<Envelope>, next_seq)>
+├── stop: AtomicBool            every worker checks it
+├── flow_ids: Arc<AtomicU64>    shared by capture, proxy, tap, access log
+├── guards: Vec<Weak<ToolGuard>>   running sample/heap/... to cancel
+└── launched: Mutex<Option<pid>>   the child to kill on stop
+```
+
+Everything a worker learns goes through one function, `Hub::emit(event)`:
+
+1. for a `Flow`, compute its AWS reading (`aws::analyze`);
+2. take the lock; if `exited` is already set, drop the event;
+3. store it (upsert rows by id, replace "latest" values, append bounded
+   lists);
+4. wrap it in an `Envelope` per subscriber, with that subscriber's next
+   `seq`, and send it. A subscriber whose receiver is gone is removed.
+
+So the stored state and the stream are the same data, and there are two
+ways to read a session:
+
+- **Events.** `subscribe()` returns an `mpsc::Receiver<Envelope>`. Under
+  the lock it first replays the current state (`started`, notices, every
+  stored connection, flow and log line, profiles, heap snapshots, the
+  last leak check and allocation sites, the proxy's and the tap's status,
+  the overview, and `exited` if the process has ended), then registers
+  the subscriber. Because
+  replay and registration happen under the lock `emit` takes, no event is
+  missed or duplicated. Each subscription counts `seq` from 0.
+- **Tables.** `connections(&Query)`, `flows(&Query)`, `logs(&Query)`,
+  `functions(&Query)` return sorted, filtered copies of the stored rows.
+
+Rows are upserted by id: a `Connection` or `Flow` event with an id seen
+before replaces the earlier row. A consumer does the same.
+
+**`exited` is always the last event.** For a launched process the wait
+thread records the exit and the poll thread finishes: it stops capture
+and the proxy pump, lets a running profile window complete (up to 20 s),
+closes every connection, waits 300 ms for the file tails to read their
+last lines, emits `exited` and stops the session.
+
+`stop()` (and `Drop`) sets the stop flag, runs stop hooks synchronously
+(the shared proxy removes its state file here), kills the launched
+process, cancels tool guards and stops the tap and unified log follower.
+
+## Data flow
+
+```
+ process ──┬─ sockets ── nettop / libproc ── poll ─┐
+           │                                       ├─▶ Tracker ─▶ Connection
+ lo0, en0 ─┼─ libpcap ─▶ Pipeline ─────────────────┘
+           │               ├─ reasm ─▶ decode (http, h2, grpc) ─▶ Flow
+           │               ├─ tls ClientHello ─▶ Flow + host name
+           │               └─ dns answer ─▶ host name
+ proxy ────┼─ CONNECT ─▶ TLS both sides ─▶ decode ─▶ Flow (decrypted)
+ tap ──────┼─ relay ─▶ decode ─▶ Flow
+ log file ─┼─ Tail ─┐
+ stdout ───┼─ pipe ─┼─▶ LineSink ─▶ logparse ─▶ LogRecord
+ os_log ───┼────────┘                   └─ accesslog ─▶ Flow (reduced mode)
+ sample ───┼─ report ─▶ profile::sample ─▶ ProfileSample
+ heap ─────┴─ report ─▶ profile::heap ─▶ HeapSnapshot
+                                                │
+                                   all of it ─▶ Hub::emit ─▶ tables + stream
+```
+
+### Listener discovery
+
+`list_listeners()` asks `netstat2` for listening TCP sockets (`lsof` is
+the fallback), reads each owner with libproc, and classifies it
+(`listeners/app.rs`). `AppInfo::classify` is pure: it takes the process's
+name, command line, executable and working directory plus a "does this
+path exist" callback, and returns category, title, label, runtime and
+project. The result is one `Listener` per (pid, port), sorted by port. `ListenerScanner` caches the result per (pid, start time) so a
+list that refreshes every two seconds stays cheap. `process_overview`
+uses the same code, which is why the left panel and the Overview always
+agree on the project and runtime.
+
+### Connections: polling
+
+The poll thread (`session/conns.rs`) runs every `poll_interval` (500 ms):
+
+1. is the process alive? If not, finish and emit `exited`;
+2. list the process's sockets and its descendants' with one `nettop`
+   sample (per-socket bytes in and out). If `nettop` fails, fall back to
+   libproc without byte counts, with a notice;
+3. hand the snapshot to the `Tracker`, which diffs it against the last
+   one and returns the connections that are new, changed or closed;
+4. emit each as a `Connection`.
+
+The tracker names the remote end: reverse DNS on a background thread
+(`dns.rs`, one resolver per session, cached), then `services::classify`
+for a service label from the hostname, AWS's published IP ranges
+(`aws_ranges`, a snapshot compiled into the binary), or the port.
+
+### Packet capture
+
+Only in full mode with the `pcap` feature.
+`session/capture.rs` opens `lo0` and the default interface with libpcap
+(immediate mode, snaplen 65 535, filter `tcp or udp`), one thread each,
+feeding one shared `Pipeline` (`capture/mod.rs`):
+
+```
+frame ─▶ net::packet (link, IP, TCP/UDP)
+      ─▶ attribution: is this the watched process's?
+            known socket ─ listening port ─ lookup on a new outbound SYN
+      ─▶ TCP: net::reasm per direction ─▶ AppDecoder
+         UDP port 53 answers: net::dns ─▶ address → name
+      ─▶ Output::{Flow, DnsName, ConnHost, ConnUpdate}
+```
+
+Capture sees every process's packets, so attribution decides what is
+kept. The `Attribute` trait asks the `Tracker` whether a (protocol,
+source, destination) belongs to the watched process tree: by its known
+sockets, by its listening ports for inbound, and, for an opening
+connection the last poll has not seen, by one on-demand socket lookup
+(rate-limited to one every 2 ms). A pair of endpoints that is not the
+process's is ignored for the next 2 s, so other processes' packets cost
+one lookup, not one per packet, and are never reassembled.
+
+`Pipeline` is pure: `packet(ts, link, bytes, attr)` in, `Output`s out. The
+live loop and the tests both drive it; the tests replay pcap files through
+libpcap, which needs no privileges.
+
+Outputs update the tracker (so a connection too short for the poll still
+gets a row, and gets its name from SNI, `Host` or a sniffed DNS answer)
+and become `Flow` events. Polling stays the source of truth for
+long-lived sockets and byte counts.
+
+### Decoders
+
+`decode.rs` turns one plaintext TCP conversation into flows and is shared
+by capture, the proxy and the tap, which differ only in where the bytes
+come from. `AppDecoder::detect` looks at a conversation's first bytes:
+something that looks like an HTTP/1.x request or response selects `http1`
+(which moves to HTTP/2 on `Upgrade: h2c`), the client's HTTP/2 preface
+selects `h2`, and bare HTTP/2 frames with no preface select `h2` with
+unknown HPACK state (the capture joined late). Anything else is not HTTP
+and stays a `tcp` flow.
+
+- `net::http`: streaming HTTP/1.x, one direction at a time. Heads parsed
+  with `httparse`; Content-Length, chunked and read-to-close bodies;
+  pipelining and keep-alive.
+- `net::h2` + `net::hpack`: frames, header blocks with CONTINUATION,
+  padding, priority, trailers, RST_STREAM, GOAWAY. A hand-written HPACK
+  that degrades instead of guessing when the dynamic table is unknown.
+- `net::grpc` + `net::protobuf`: length-prefixed messages out of a
+  stream's DATA, status from trailers, a schema-less field view.
+- `net::tls`: SNI and ALPN from the ClientHello. Nothing is decrypted.
+
+Every parser is a pure function over bytes that returns `None` or an
+error value on malformed input and never panics. Redaction happens inside
+`decode.rs`, before a flow leaves it.
+
+### The HTTPS proxy
+
+Feature `proxy`. `proxy/server.rs` is a forward proxy on `127.0.0.1`: one
+accept thread, one thread per client connection.
+
+```
+app ── CONNECT host:443 ──▶ proxy
+app ── ClientHello ───────▶ proxy reads SNI and ALPN
+                            proxy ── TLS ──▶ real server   (verified against
+                                                            system roots)
+app ◀─ cert for host, signed by the local CA, ALPN the server chose
+app ◀═══ plaintext relayed both ways (proxy/relay.rs, poll(2)) ═══▶ server
+                    │
+                    └─▶ AppDecoder ─▶ ProxyEvent ─▶ pump ─▶ Hub::emit
+```
+
+For a launched session the proxy starts **before** the program, so its
+address can go into the program's environment (`proxy::env_vars`, from the
+single list `ENV_SPEC`). `session/proxy.rs` pumps `ProxyEvent`s into the
+hub and links each flow to the program's connection. Capture is told to
+skip the proxy's address so the same bytes are not decoded twice.
+
+`Session::proxy` runs the proxy with no process; `Session::shared_proxy`
+adds the state file shells follow (`proxy/shared.rs`), guarded by an
+exclusive `flock` so one runs per state directory. `proxy/shell.rs`
+generates the zsh and bash code from the same `ENV_SPEC`.
+
+### The tap
+
+`tap.rs`, in every build. A plain TCP relay on `127.0.0.1:<port>` to the
+app's own port: one accept thread and two threads per connection, at most
+256 connections. Both directions go through `AppDecoder`. It records its
+own outbound connections (`Hub::tap_clients`) so the access-log path does
+not add a second row for a request the tap already shows.
+
+### Logs
+
+`session/logs.rs`, one `earwig-files` thread per session:
+
+- every 3 s, list the files the process tree has open (libproc, `lsof`
+  as fallback) and keep the ones `is_log_like` accepts, plus stdout and
+  stderr when they are redirected to a file;
+- tail each (`Tail`): start 16 KiB before the end of a newly found file,
+  read new bytes every 250 ms, follow rotation;
+- once, decide whether to follow the unified log (`log stream
+  --process`): per `UnifiedLog`, and in `Auto` only when there are no log
+  files, the process is attached, and its output goes nowhere earwig can
+  name. Otherwise emit a notice saying where the output goes and what to
+  do.
+
+A launched process's stdout and stderr are pipes read by one
+`earwig-pipe` thread each.
+
+Every line goes through a `LineSink`, which owns a `logparse::LineParser`
+for that source: JSON, then logfmt, then text with a level word, else raw.
+The parser carries level and target over to continuation lines. When no
+packet capture runs, `accesslog::parse_access` also turns access-log lines
+into `Flow` rows marked as from the access log.
+
+### Overview
+
+`inspect.rs` gathers a `ProcessOverview` with libproc and
+`sysctl(KERN_PROCARGS2)`: resources every second (kept as 120 samples),
+the rest every few seconds, the code section once and when the working
+directory changes, git state every 15 s. An `overview` event is emitted
+at start, when something other than the resource figures changes, and
+about every 10 s.
+
+### Profilers
+
+`session/profile.rs` runs each tool on a worker thread under a
+`ToolGuard` that the session cancels on stop, so no `sample` or `heap`
+outlives it.
+
+| Request | Runs | Parser | Event |
+| --- | --- | --- | --- |
+| `start_profile` | `/usr/bin/sample`, or V8's profiler over the Node inspector (`profile/node.rs`, `ws.rs`) | `profile::sample`, `tree` | `profile_sample` |
+| `start_heap_polling`, `snapshot_heap` | `heap`, `vmmap --summary` | `profile::heap` | `heap_snapshot` |
+| `check_leaks` | `leaks` | `profile::heap` | `leaks` |
+| `collect_alloc_sites` | `malloc_history -callTree` | `profile::tree` | `alloc_sites` |
+
+`profile::capture` picks the profiler: the Node inspector when the target
+(or a child) is node with its inspector reachable and the runtime is not
+`Native`, else `sample`. A Python program earwig started is profiled by
+earwig's agent (see [In-process helpers](#in-process-helpers)); one it
+did not start is sampled natively with a warning.
+
+### To the UI
+
+`SessionView::new(session)` subscribes once. `pump()` drains up to 20 000
+envelopes per frame into the view's own `TableView`s (so a flood of log
+lines cannot stall a frame), and `show()` draws the active tab. The view
+keeps its own copy of the rows because sort, filter, pause and "clear"
+are per view. The app pumps background tabs too so their channels do not
+grow, and repaints every 250 ms while a session is open.
+
+## Threading
+
+Plain `std::thread`, named, no runtime. Per session:
+
+| Thread | When | Does |
+| --- | --- | --- |
+| `earwig-poll` | sessions with a process | socket polling, exit detection, the final `exited` |
+| `earwig-files` | `logs: true` | file tails, unified-log decision |
+| `earwig-overview` | sessions with a process | `ProcessOverview` refresh |
+| `earwig-pipe` ×2, `earwig-wait` | launched | stdout, stderr, reaping the child |
+| `earwig-capture-<dev>` | full mode | one per interface |
+| `earwig-dns` | first lookup | reverse DNS |
+| `earwig-oslog` | unified log on | reads `log stream` |
+| `earwig-proxy`, `earwig-proxy-conn`, `earwig-proxy-pump`, `earwig-proxy-wait` | proxy | accept, one per client, events to the hub, proxy-only lifetime |
+| `earwig-tap`, `earwig-tap-conn` | tap | accept, two per connection |
+| profile workers | on request | one per running tool |
+
+Outside sessions: `earwig-listeners` (the picker's scan loop, ends when
+the picker is dropped), `earwig-restart` and `earwig-enable-capture` (one
+dialog action each).
+
+Rules that hold this together:
+
+- **One lock for session state.** `Hub::inner`. Workers compute outside
+  it and take it only to store and send. The capture threads share a
+  second lock, the `Pipeline`, and the poll and capture threads a third,
+  the `Tracker`. The order is pipeline, then tracker or hub: attribution
+  runs inside `Pipeline::packet`. The poll loop and attribution release
+  the tracker before they emit, so tracker and hub are not nested there.
+- **A poisoned lock is recovered** (`unwrap_or_else(|e| e.into_inner())`):
+  a panicking worker must not take the session down.
+- **Thread creation may fail.** `spawn_named` ignores the error; the
+  session then lacks that source rather than failing.
+- **Reaping happens under `Hub::launched`**, the lock `stop` kills under,
+  so `stop` never signals a reused pid.
+- **The UI thread never blocks on a session.** It only `try_recv`s. The
+  slow actions (restart, the administrator prompt) run on their own
+  threads and report back.
+
+## Capabilities: full and reduced
+
+`capabilities()` (`caps.rs`) answers, for this build on this machine,
+which `Feature`s work, why each missing one is missing and what to do. It
+is evaluated when a session starts and stored in `SessionInfo`, so a
+recording remembers the mode it was made in.
+
+```
+Mode::Full     the build has `pcap`  AND  a /dev/bpf* device opens
+Mode::Reduced  otherwise
+```
+
+`CaptureCheck::detect` probes a BPF device and reads the install state
+(`install::status`: group, membership, whether this login session has the
+group, boot script, launchd job, device permissions). `install::assess`
+turns those facts into a state, a one-line summary and a next step; it is
+a pure function of the facts.
+
+What the mode changes inside a session:
+
+| | Reduced | Full |
+| --- | --- | --- |
+| capture threads | none | `lo0` + default interface |
+| `Flow`s come from | proxy, tap, access-log lines | capture, proxy, tap |
+| access-log rows (`Hub::access_rows`) | on | off |
+| connection names | reverse DNS, IP ranges, port | plus DNS answers, SNI, `Host` |
+
+Profiling, heap, logs, the Overview, the tap and the proxy do not depend
+on the mode. `SessionOptions::capture = false` forces a session to behave
+as reduced.
+
+## Schema versioning
+
+The event stream and the export are a public contract: Pluck and scripts
+read them. `SCHEMA_VERSION` is 1.
+
+Within one schema version:
+
+- **Fields are only added**, with `#[serde(default)]`, so an older line
+  or file still deserializes. A new optional part of an export also gets
+  `skip_serializing_if` so older readers see no surprise.
+- **Event types may be added.** `Envelope` deserializes `event` through
+  `lenient_event`: a `type` not in `KNOWN_TYPES` becomes `Event::Unknown`
+  instead of failing the line.
+- **Enum values may be added** where the enum has a catch-all
+  (`Feature::Unknown` via `#[serde(other)]`, `FlowKind` reading unknown
+  kinds as `unknown`).
+- **Removing or renaming a field, or changing what one means, bumps
+  `SCHEMA_VERSION`.**
+
+A reader refuses an export whose `schema` is greater than its own
+(`Error::Format`) and accepts anything lower or equal.
+
+The Rust API follows the same idea: public enums a consumer matches on
+(`Event`, `Error`, `Feature`, `FlowKind`, `HostSource`) and structs that
+grow (`ProxyStatus`, `TapStatus`, `AppInfo`, `RestartPlan`, `Recorded`)
+are `#[non_exhaustive]`.
+
+The shared proxy's state file has its own `schema=1` line and the same
+rule: readers ignore unknown keys.
+
+`crates/earwig-core/tests/stream_roundtrip.rs` pins this: events
+round-trip, an unknown type reads as `Unknown`, and lines written without
+newer fields still parse.
+
+## Redaction pipeline
+
+```
+bytes ─▶ AppDecoder ─▶ HttpMessage ─┬─ reveal? ── yes ─▶ as sent
+                                    └─ no ─▶ redact_headers (headers, trailers)
+                                             redact_target  (query string)
+                                             redact_body    (preview)
+                                             m.redacted = true
+                                    ─▶ Flow ─▶ aws::analyze ─▶ emit
+```
+
+Redaction is in `decode.rs`, so it covers capture, the proxy and the tap
+alike, and happens **before** a flow is stored, streamed, shown or
+exported. AWS analysis runs after it and so never sees a redacted value.
+A redacted value keeps its shape: `Bearer [redacted, 143 chars]`, cookie
+names with redacted values, a SigV4 `Authorization` with its scope and
+signed header names.
+
+`reveal_secrets` is a per-session option fixed at start.
+
+What redaction does not cover is listed in
+[security.md](security.md#redaction): log lines, command lines, the first
+bytes of non-HTTP flows, gRPC message fields, and body values whose key
+does not look like a credential.
+
+Environment values take a separate path: they are never in an overview,
+an event or an export. `Session::environment(true)` reads them on request
+and applies `overview::redact_env`.
+
+## AWS analysis
+
+`aws::analyze(&Flow) -> Option<AwsCall>` is a pure function called from
+`Hub::emit` for every flow, and again when an export is reopened, so an
+old export is read as the current version reads it.
+
+1. **Is it AWS?** The host ends in `.amazonaws.com`, `.amazonaws.com.cn`
+   or `.api.aws`, or the flow's service was already labelled AWS (from
+   the IP ranges), or the request carries a SigV4 `Authorization` or an
+   `X-Amz-Target`. The last test is what recognises DynamoDB Local and
+   LocalStack on localhost.
+2. **Which protocol?** Told from the request itself:
+
+   | Protocol | Sign | Operation from | Services |
+   | --- | --- | --- | --- |
+   | JSON 1.0/1.1 | `X-Amz-Target` | the target's suffix | DynamoDB, SQS, KMS, Secrets Manager, SSM, CloudWatch Logs, Kinesis |
+   | Query | `Action=` in the form body or query | `Action` | STS, SNS, IAM, EC2, CloudFormation |
+   | REST-JSON | neither | method and path | Bedrock, Lambda, API Gateway |
+   | REST-XML | neither, S3 host or signing name | method and path | S3 |
+
+3. **Details per service**: `dynamodb()` (expressions with names and
+   values substituted, consumed capacity, counts), `bedrock()` (model,
+   tokens, stop reason, including from the decoded event stream),
+   `s3_operation()`, `rest_operation()`.
+4. **Outcome**: request id, error code and message, throttling (a list of
+   error codes plus 429), the retry attempt from `amz-sdk-request`, the
+   SDK from the user agent.
+
+A TLS flow earwig could not decrypt yields only the service and region
+from the server name, with `AwsCall::encrypted` set.
+
+`body.rs` decodes `application/vnd.amazon.eventstream` bodies into one
+line per event before analysis. `aws::summarize` groups calls per service
+and operation; `AwsRow` is the `Tabular` row the AWS tab and `earwig aws`
+share.
+
+## Export format
+
+One JSON object (`export.rs`, `SessionExport`):
+
+```json
+{"format":"earwig-session","schema":1,"exported_ms":1734567890123,
+ "info":{ "session":"…","process":{…},"launched":false,
+          "capabilities":{…},"earwig_version":"0.1.0" },
+ "connections":[…],"flows":[…],"logs":[…],"notices":[…],
+ "profiles":[…],"heap":[…],"leaks":null,"alloc_sites":null,
+ "exit":{"code":0,"signal":null},
+ "proxy":null,"overview":{…},"tap":{…},"resources":[…]}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `format` | `"earwig-session"` | checked on load |
+| `schema` | integer | a file newer than the reader is refused |
+| `exported_ms` | Unix ms | |
+| `info` | `SessionInfo` | includes the capabilities at the time |
+| `connections`, `flows`, `logs`, `notices` | arrays | the stored rows, the same types as the stream |
+| `profiles`, `heap` | arrays, oldest first | |
+| `leaks`, `alloc_sites` | object or null | the latest |
+| `exit` | object or null | null when the process was still running |
+| `proxy` | `ProxyStatus` or null | added within schema 1 |
+| `overview`, `tap`, `resources`, `in_process` | optional | added within schema 1; omitted when empty |
+
+`Session::open_export` builds a hub from the file and marks it
+`Recorded`: the query methods and `subscribe()` work, and anything that
+needs a process returns `Error::Unavailable`.
+`SessionExport::events()` gives the file as the events a subscriber would
+have seen.
+
+## Bounds
+
+Every table and buffer has a cap, so a busy or hostile peer costs bounded
+memory. The ones that shape behaviour:
+
+| What | Cap |
+| --- | --- |
+| stored connections / flows / logs per session | 10 000 / 20 000 / 50 000 (`SessionOptions`) |
+| body preview per message | 16 KiB (`net::http::PREVIEW_MAX`) |
+| body text searched | first 4 KiB |
+| HTTP head | 64 KiB, 128 headers |
+| TCP segments held out of order | 256 KiB or 128 segments per direction |
+| HTTP/2 frame (non-DATA) and header block | 256 KiB each; 1 024 streams |
+| gRPC messages kept | first 16 each way, 16 KiB each, inflate to 64 KiB |
+| first bytes of a non-HTTP flow | 256 |
+| capture: tracked TCP connections / UDP sockets / names | 4 096 / 1 024 / 8 192 |
+| proxy and tap client connections | 256 each |
+| profiles / heap snapshots / notices | 50 / 1 000 / 200 |
+
+## In-process helpers
+
+These docs were first written against commit `55bd8ac`. Commit `6a67d1d`
+added this while they were being written. This section was checked
+against `6a67d1d` by reading the source and running its tests. It is
+shorter than the sections above; the module docs of `inproc` are the
+fuller reference.
+
+A launched session (never an attached one) can see inside the program it
+started. `Session::launch_with` prepares the helpers before the spawn,
+because the program connects while it loads.
+
+```text
+   launched program (and its children)                 earwig (session)
+  ┌──────────────────────────────────┐
+  │ libearwig_interpose.dylib        │  unix datagram   ┌──────────────────┐
+  │  wraps accept/connect/read/write │ ───────────────▶ │ inproc::receiver │─▶ AppDecoder ─▶ Hub
+  │  send/recv/close/dup2/sendfile   │  40-byte header  │ thread            │   (Flow.in_process,
+  ├──────────────────────────────────┤  + payload       └──────────────────┘    Connection rows)
+  │ sitecustomize.py + earwig_agent  │  unix stream     ┌──────────────────┐
+  │  (Python only, one idle thread)  │ ◀──────────────▶ │ inproc::agent    │─▶ profile::python ─▶ Hub
+  └──────────────────────────────────┘  JSON lines      │ server            │   (ProfileSample, PyHeap)
+                                                        └──────────────────┘
+```
+
+| Piece | Where | Notes |
+| --- | --- | --- |
+| the interposer | `crates/earwig-core/interpose/earwig_interpose.c`, built by `build.rs` into a universal dylib and embedded with `include_bytes!` | cargo feature `interpose`, on by default, macOS only; needs the system `clang` (`EARWIG_CLANG` overrides) |
+| the Python agent | `crates/earwig-core/agent/{sitecustomize.py, earwig_agent.py}`, embedded with `include_str!` | standard library only |
+| helper files on disk | `inproc::helpers_dir()`: `<state dir>/helpers/<version>-<hash of the helpers>` | written once, directory 0700 |
+| sockets | `inproc::socket_dir()`: a fresh 0700 directory per session under the temporary directory | removed when the session ends |
+| will dyld load it? | `inproc/macho.rs`: `dyld_policy`, `read_signature` | reads the program's code signature and path |
+| wire format | `inproc/proto.rs` | additive: unknown message kinds are skipped |
+| receiver | `inproc/receiver.rs` | thread `earwig-inproc`; at most 4 096 open connections followed; non-HTTP connections keep 256 bytes each way |
+| agent server | `inproc/agent.rs` | threads `earwig-agents` (accept) and `earwig-agent` (one per Python process); newline-delimited JSON |
+| session glue | `session/inproc.rs` | builds the environment, publishes `InProcessStatus`, thread `earwig-inproc-watch` |
+| Python profile | `profile/python.rs` | agent stacks become the same `ProfileSample` as native ones; `ProfileSource::PythonAgent`, `FunctionTime::origin` |
+| guidance lines | `earwig-ui/src/lead.rs` | one line and one button per tab, from session state |
+
+Environment given to the launched program, and only to it:
+`DYLD_INSERT_LIBRARIES`, `EARWIG_IP_SOCK`, `EARWIG_IP_DYLIB`,
+`PYTHONPATH` (earwig's directory first), `EARWIG_AGENT_SOCK`,
+`EARWIG_PROJECT_ROOT`, and `PYTHONUNBUFFERED` unless already set.
+Children inherit them, which is how forks, workers and reloaders are
+followed.
+
+Additions to the wire format, all within schema 1: event `in_process`
+(`Event::InProcess(InProcessStatus)`, replaces the previous one; also
+`SessionExport::in_process`), `Flow::in_process`, `FunctionTime::origin`
+(`CodeOrigin`), `HeapSnapshot::python` (`PyHeap`),
+`ProfileSource::PythonAgent`. `KNOWN_TYPES` has 15 entries.
+
+The bytes the interposer sends go through the same `AppDecoder` and the
+same redaction as capture, the proxy and the tap.
+
+Not described here because it was not traced in detail: the interposer's
+internal re-entrancy and fork handling, and how the receiver's sink waits
+for the hub (`session/inproc.rs`, `Late`).
