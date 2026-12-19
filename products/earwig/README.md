@@ -284,6 +284,23 @@ device permissions, whether a device opens) and the next step.
 memberships it added; it deletes the group only if earwig created it and
 Wireshark's ChmodBPF is not installed.
 
+**Installed through klug** (`./klug setup earwig`, and every `./klug
+update` after it), the run ends with both steps by default, each only
+when it is not done yet, so a later update asks no password and rewrites
+no rc file: first the shell integration (`earwig install --shell-only`,
+below), then packet capture. klug prints what will change under
+`/Library` and why a password is needed (the one-time `/dev/bpf*`
+access), then `sudo` asks for it in the terminal; there is no extra y/n
+question. Ctrl-C at the prompt skips it, and a cancelled or failed sudo
+never fails the update: earwig stays installed in reduced mode with one
+line saying so, and the next update does not ask again (`./klug admin
+earwig`, or `./klug setup earwig`, does). Away from a terminal (a script,
+CI) and in klug's scratch rehearsals there is no sudo, only one line
+naming `./klug admin earwig`. `--no-admin` and `--no-shell` on `setup`
+or `update` leave either step out on that machine (`--admin`, `--shell`
+put them back); `./klug admin earwig [--dry-run | --undo]` stays the
+manual way, showing the script first and asking before it runs.
+
 earwig is in **full mode** when it was built with the `pcap` feature (the
 `earwig` binary has it by default) and a BPF device opens. Otherwise it is
 in **reduced mode** and `earwig caps`, the window's header and the Traffic
@@ -430,11 +447,15 @@ side panel, or `earwig proxy on` / `earwig proxy off` without the window.
 Every shell with earwig's integration follows it at its next prompt; you
 never type anything in the shell.
 
-**Install once** (no sudo): `earwig install` does it along with packet
-capture, `earwig install --shell-only` does only this (for an installer
-script: non-interactive, exit 0 on success), and the window's panel has
-**Install shell integration** when it is missing. It adds one marked block
-to `${ZDOTDIR:-$HOME}/.zshrc` (and to `~/.bashrc` when that file exists;
+**Install once** (no sudo): `./klug setup earwig` does it by default
+(above), `earwig install` does it along with packet capture, `earwig
+install --shell-only` does only this (for an installer script:
+non-interactive, exit 0 on success), and the window's panel has
+**Install shell integration** when it is missing. It writes the code of
+`earwig shell-init zsh --default-on` to `shell-init.zsh` (and
+`shell-init.bash`) in earwig's folder (mode 0600; `$EARWIG_STATE_DIR`
+moves it) and adds one marked block that loads it to
+`${ZDOTDIR:-$HOME}/.zshrc` (and to `~/.bashrc` when that file exists;
 `--shell zsh|bash` chooses):
 
 ```sh
@@ -442,24 +463,32 @@ to `${ZDOTDIR:-$HOME}/.zshrc` (and to `~/.bashrc` when that file exists;
 # >>> earwig shell integration >>>
 # Follows earwig's "HTTPS proxy for my shells" toggle (the window, or
 # `earwig proxy on|off`) at each prompt. Added by `earwig install`;
-# `earwig uninstall --shell-only` removes this block.
-if command -v earwig >/dev/null 2>&1; then _earwig_init="$(earwig shell-init zsh --default-on 2>/dev/null)" && case "$_earwig_init" in '# earwig shell integration'*) eval "$_earwig_init" ;; esac; unset _earwig_init; fi
+# `earwig uninstall --shell-only` removes this block. Starts no process.
+if command -v earwig >/dev/null 2>&1 && [ -f '/Users/you/.klugutils/data/earwig/shell-init.zsh' ] && [ -r '/Users/you/.klugutils/data/earwig/shell-init.zsh' ]; then IFS= read -r _earwig_l < '/Users/you/.klugutils/data/earwig/shell-init.zsh'; case "$_earwig_l" in '# earwig shell integration'*) . '/Users/you/.klugutils/data/earwig/shell-init.zsh' ;; esac; unset _earwig_l; fi
 # <<< earwig shell integration <<<
 ```
 
-(with earwig's full path when it is not on your `PATH`). A shell never
-breaks on earwig's account: with earwig missing the block does nothing, and
-when earwig fails or prints anything but its own shell code (a broken or
-replaced binary) nothing is evaluated and nothing is shown. Installing again
-changes nothing (one block, updated in place if earwig moved); the file is
-written to a temporary file and renamed over the original, keeping its
-permissions; a symlinked rc file (a dotfiles repository) is edited at its
-target and stays a link. `--dry-run` prints each file and the exact block;
-`--status` says where it is installed (exit 1 when it is not).
-`earwig uninstall --shell-only` (or **Remove** in the panel; `earwig
-uninstall` does it too) takes out exactly that block and the newline
-before it, so the file is byte-for-byte what it was. Shells already open
-pick the block up after `exec zsh` or in a new terminal.
+(with earwig's full path, checked with `[ -x ]`, when it is not on your
+`PATH`). A new shell starts no process for earwig: every test in the block
+is a shell builtin, so a hung or broken `earwig` binary can never hold up
+a new terminal. A shell never breaks on earwig's account: with earwig
+missing the block does nothing, and when the file is missing, is not a
+regular readable file (never a FIFO that would block), or its first line is
+not earwig's header, nothing is loaded and nothing is shown. Installing
+again changes nothing (one block, updated in place if earwig moved, and
+the file rewritten only when this earwig would write something else, e.g.
+after an upgrade; `--status` reports it as not current until then, and
+klug does it after every install). 0.2.0's block, which ran `earwig
+shell-init` at every shell start, is replaced in place the same way. The
+rc file is written to a temporary file and renamed over the original,
+keeping its permissions; a symlinked rc file (a dotfiles repository) is
+edited at its target and stays a link. `--dry-run` prints each file, the
+exact block and the code file's path; `--status` says where it is
+installed (exit 1 when it is not, or not current). `earwig uninstall
+--shell-only` (or **Remove** in the panel; `earwig uninstall` does it
+too) takes out exactly that block and the newline before it, so the file
+is byte-for-byte what it was, and removes the code file. Shells already
+open pick the block up after `exec zsh` or in a new terminal.
 
 **The toggle.** On, the shared proxy runs (in the window as a tab with a
 Process column naming each client, e.g. `curl (4242)`; with `earwig proxy

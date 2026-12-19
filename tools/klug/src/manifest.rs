@@ -118,10 +118,11 @@ pub struct Tenant {
     /// can then never break the update of the others (Earwig, 2026-12-19).
     #[serde(default = "yes")]
     pub default_selected: bool,
-    /// Paths under `/Library` a product's own opt-in step leaves (Earwig's
-    /// `earwig install`, through `klug admin earwig`). Snapshot and verify
-    /// record whether each exists, nothing more; klug never creates,
-    /// changes or removes them.
+    /// Paths under `/Library` a product's own administrator step leaves
+    /// (Earwig's `earwig install` script, run with sudo by the last phase
+    /// of setup/update or by `klug admin earwig`). Snapshot and verify
+    /// record whether each exists, nothing more; klug itself never writes
+    /// them.
     #[serde(default)]
     pub system: Vec<String>,
     #[serde(default)]

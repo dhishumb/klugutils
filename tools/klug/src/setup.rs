@@ -51,16 +51,20 @@ struct Opts {
     allow: bool,
     /// `--no-repair`: the closing check only reports.
     no_repair: bool,
+    /// Earwig's step after an install (`--no-admin`, `--no-shell`, ...).
+    auto: crate::admin::Auto,
     /// The arguments as given (for the new klug after a pull).
     args: Vec<String>,
 }
 
 /// `klug setup [products...] [--no-pull] [--dry-run] [--no-repair]
-/// [--allow-unreleased]`.
+/// [--allow-unreleased] [--no-admin|--admin] [--no-shell|--shell]`.
 pub fn setup(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     let mut known = vec!["--no-pull", "--dry-run", "--no-repair"];
     known.extend(ALLOW_UNRELEASED);
+    known.extend(crate::admin::AUTO_FLAGS);
     let (fl, names) = flags(rest, &known)?;
+    let auto = crate::admin::Auto::from_flags(&fl, &names)?;
     run(
         ctx,
         out,
@@ -72,23 +76,26 @@ pub fn setup(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
             dry: fl.iter().any(|f| f == "--dry-run"),
             allow: fl.iter().any(|f| ALLOW_UNRELEASED.contains(&f.as_str())),
             no_repair: fl.iter().any(|f| f == "--no-repair"),
+            auto,
             args: rest.to_vec(),
         },
     )
 }
 
 /// `klug update [--no-pull] [--fetch] [--dry-run] [--no-repair]
-/// [--allow-unreleased]`.
+/// [--allow-unreleased] [--no-admin|--admin] [--no-shell|--shell]`.
 pub fn update(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     let mut known = vec!["--no-pull", "--fetch", "--dry-run", "--no-repair"];
     known.extend(ALLOW_UNRELEASED);
+    known.extend(crate::admin::AUTO_FLAGS);
     let (fl, names) = flags(rest, &known)?;
     if !names.is_empty() {
         return Err(
-            "usage: klug update [--no-pull] [--fetch] [--dry-run] [--no-repair] [--allow-unreleased] (it looks at every selected product; `klug setup <t>` adds one)"
+            "usage: klug update [--no-pull] [--fetch] [--dry-run] [--no-repair] [--allow-unreleased] [--no-admin|--admin] [--no-shell|--shell] (it looks at every selected product; `klug setup <t>` adds one)"
                 .to_string(),
         );
     }
+    let auto = crate::admin::Auto::from_flags(&fl, &names)?;
     run(
         ctx,
         out,
@@ -100,6 +107,7 @@ pub fn update(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
             dry: fl.iter().any(|f| f == "--dry-run"),
             allow: fl.iter().any(|f| ALLOW_UNRELEASED.contains(&f.as_str())),
             no_repair: fl.iter().any(|f| f == "--no-repair"),
+            auto,
             args: rest.to_vec(),
         },
     )
@@ -289,6 +297,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
         closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
+        earwig_step(ctx, out, &mut ph, &m, &reg, &selected, &o)?;
         return Ok(0);
     }
 
@@ -395,8 +404,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     }
     // 8. check
     closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
-    // Earwig selected and installed with capture off: one line, once.
-    crate::admin::hint_once(ctx, out, &m, &reg, &selected)?;
+    earwig_step(ctx, out, &mut ph, &m, &reg, &selected, &o)?;
     if !unmoved.is_empty() {
         writeln!(
             out,
@@ -574,6 +582,27 @@ fn closing_check(
         crate::check::restart_ply(ctx, out, &f.ply)?;
     }
     Ok(())
+}
+
+/// The last phase when Earwig is selected and installed (macOS): its shell
+/// integration and packet capture, each when not set up yet
+/// ([`crate::admin::after_install`]). After verify and check: both change
+/// files the snapshot does not expect, and the sudo step is the one that
+/// may ask a password.
+fn earwig_step(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    ph: &mut Phases,
+    m: &Manifest,
+    reg: &Registry,
+    selected: &[String],
+    o: &Opts,
+) -> Result<()> {
+    if !crate::admin::after_install_applies(ctx, m, reg, selected, &o.auto)? {
+        return Ok(());
+    }
+    ph.next(out, "earwig: shell integration and packet capture")?;
+    crate::admin::after_install(ctx, out, m, reg, selected, &o.auto)
 }
 
 /// `klug update`'s install step (and setup's): each step through its

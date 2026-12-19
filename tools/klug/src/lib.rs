@@ -254,11 +254,12 @@ klug: install the klugutils tenants, only what changed
 
 usage: klug <command> [args]
 
-  setup [t...] [--no-repair]
+  setup [t...] [--no-repair] [--no-admin|--admin] [--no-shell|--shell]
                            the one command for a machine, first time: selects these
                            tenants, then does what update does. `./klug setup kludge
                            ermine yoink issei pluck` on a new or half-moved machine
   update [--no-pull] [--fetch] [--dry-run] [--no-repair] [--allow-unreleased]
+         [--no-admin|--admin] [--no-shell|--shell]
                            every time after: on main with nothing uncommitted under
                            products/ or tools/, `git pull --ff-only` (offline: carries
                            on with what is here; diverged: stops; when klug's own
@@ -274,7 +275,8 @@ usage: klug <command> [args]
                            updated as usual (it uses the new one) and never holds up
                            the others. Linux: the login keyring step below runs inline
                            when a tenant needs it, and a DISPLAY with no X server is
-                           replaced by the only one
+                           replaced by the only one. macOS, Earwig selected: a last
+                           phase sets up what is not set up yet (see admin below)
   check [t...] [--json]    is this machine what klug installed? Per selected product:
                            one copy (its commands on PATH and the usual places; macOS:
                            its app in /Applications, ~/Applications, klug's app
@@ -307,10 +309,10 @@ usage: klug <command> [args]
   deselect <t...>          leave these tenants alone on this machine
   adopt [t...]             record what is installed when it is the pinned version (runs nothing)
   plan [t...]              what install would do, in order, and why (touches nothing)
-  install [t...] [--dry-run]
+  install [t...] [--dry-run] [--no-admin|--admin] [--no-shell|--shell]
                            run the plan through each tenant's scripts/install.sh; on a
                            machine with nothing installed, asks which products first.
-                           A new product starts in <root>/data/<t>
+                           A new product starts in <root>/data/<t>. Earwig: as setup
   migrate                  ended: moving a product's old folder into <root>/data/<t>
                            ended with klugutils tag last-migrate. It says so and changes
                            nothing; a machine with an old folder checks out that tag,
@@ -358,8 +360,17 @@ usage: klug <command> [args]
                            installed earwig gives (`earwig install --dry-run`) and what it
                            changes under /Library, then, at a terminal and only on `y`,
                            runs exactly it with sudo (your password once). --undo takes it
-                           back (`earwig uninstall --dry-run`'s script). setup and update
-                           never run it; status and doctor say whether capture is on
+                           back (`earwig uninstall --dry-run`'s script). status and doctor
+                           say whether capture is on.
+                           setup, update and install with Earwig selected end with its
+                           shell integration (`earwig install --shell-only`, no sudo) and
+                           this step, each only when not set up yet, with no question:
+                           one statement of what changes and why, then sudo asks your
+                           password (Ctrl-C skips it). Away from a terminal, in a scratch
+                           run, and on update after a try that did not finish: one line
+                           instead, never sudo; a cancelled sudo never fails the run.
+                           --no-admin / --no-shell leave either out on this machine
+                           (remembered; --admin / --shell put it back)
   doctor [--login [--after <s>]]
                            what breaks at a restart: privacy grants, every agent started
                            by launchd, a Ply session in more than one window, errors
@@ -512,10 +523,13 @@ fn dispatch(args: &[String], ctx: &Ctx, out: &mut dyn Write) -> Result<i32> {
             Ok(0)
         }
         "install" => {
-            let dry = rest.iter().any(|a| a == "--dry-run");
-            let ts: Vec<String> = rest.iter().filter(|a| *a != "--dry-run").cloned().collect();
+            let mut known = vec!["--dry-run"];
+            known.extend(admin::AUTO_FLAGS);
+            let (fl, ts) = flags(rest, &known)?;
+            let dry = fl.iter().any(|a| a == "--dry-run");
+            let auto = admin::Auto::from_flags(&fl, &ts)?;
             ctx.run.borrow_mut().begin("install");
-            let r = install::install(ctx, out, &names(&ts)?, dry);
+            let r = install::install(ctx, out, &ts, dry, &auto);
             summary::finish(ctx, out, r)
         }
         // Ended (src/migrate.rs): says so, changes nothing, exits 1.

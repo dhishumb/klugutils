@@ -418,7 +418,13 @@ fn choose(ctx: &Ctx, out: &mut dyn Write, m: &Manifest) -> Result<Option<Vec<Str
     }
 }
 
-pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -> Result<i32> {
+pub fn install(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    only: &[String],
+    dry_run: bool,
+    auto: &crate::admin::Auto,
+) -> Result<i32> {
     let w = |e: std::io::Error| e.to_string();
     let m = Manifest::load(&ctx.repo)?;
     if dry_run {
@@ -523,6 +529,10 @@ pub fn install(ctx: &Ctx, out: &mut dyn Write, only: &[String], dry_run: bool) -
     drop(grants);
     // An install that ends untrusted is not finished (grant-once.md).
     crate::privacy::after_run(ctx, out);
+    // Earwig installed here: its shell integration and packet capture.
+    if matches!(code, Ok(0)) {
+        crate::admin::after_install(ctx, out, &m, &reg, &tenants, auto)?;
+    }
     code
 }
 

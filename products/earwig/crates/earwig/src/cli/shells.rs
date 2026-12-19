@@ -68,9 +68,10 @@ fn status_line(st: &RcStatus) -> String {
 pub(crate) fn shell_status() -> Result<Vec<RcStatus>, String> {
     let env = rc_env()?;
     let earwig = earwig::earwig_command();
+    let dir = shared::state_dir();
     Ok(all_targets(&env)
         .into_iter()
-        .map(|(s, p)| rc::rc_status(s, &p, &earwig))
+        .map(|(s, p)| rc::rc_status(s, &p, &earwig, &dir))
         .collect())
 }
 
@@ -85,9 +86,12 @@ pub(crate) fn print_shell_status(sts: &[RcStatus]) {
 pub(crate) fn install_blocks(shells: &[Shell]) -> Result<Vec<rc::RcResult>, String> {
     let env = rc_env()?;
     let earwig = earwig::earwig_command();
+    let dir = shared::state_dir();
     targets(&env, shells)
         .into_iter()
-        .map(|(s, p)| rc::install(s, &p, &earwig).map_err(|e| format!("{}: {e}", p.display())))
+        .map(|(s, p)| {
+            rc::install(s, &p, &earwig, &dir).map_err(|e| format!("{}: {e}", p.display()))
+        })
         .collect()
 }
 
@@ -131,10 +135,11 @@ pub fn install_shell(dry_run: bool, status: bool, shells: &[Shell], json: bool) 
         Err(e) => return fail(json, &e),
     };
     let earwig = earwig::earwig_command();
+    let dir = shared::state_dir();
     if status {
         let sts: Vec<RcStatus> = all_targets(&env)
             .into_iter()
-            .map(|(s, p)| rc::rc_status(s, &p, &earwig))
+            .map(|(s, p)| rc::rc_status(s, &p, &earwig, &dir))
             .collect();
         // Installed (and current) everywhere it would be installed.
         let wanted = targets(&env, shells);
@@ -156,9 +161,9 @@ pub fn install_shell(dry_run: bool, status: bool, shells: &[Shell], json: bool) 
     if dry_run {
         let mut plans = Vec::new();
         for (s, p) in targets(&env, shells) {
-            let st = rc::rc_status(s, &p, &earwig);
-            let block = rc::block(s, &earwig);
-            let target = rc::plan_install(s, &p, &earwig)
+            let st = rc::rc_status(s, &p, &earwig, &dir);
+            let block = rc::block(&earwig, &rc::init_path(&dir, s));
+            let target = rc::plan_install(s, &p, &earwig, &dir)
                 .map(|(t, _)| t)
                 .map_err(|e| e.to_string());
             let change = match (&target, st.installed, st.current) {
@@ -180,6 +185,7 @@ pub fn install_shell(dry_run: bool, status: bool, shells: &[Shell], json: bool) 
                         "error": t.as_ref().err(),
                         "change": change,
                         "block": block,
+                        "init_file": rc::init_path(&dir, *s),
                     })
                 })
                 .collect();
@@ -205,6 +211,11 @@ pub fn install_shell(dry_run: bool, status: bool, shells: &[Shell], json: bool) 
                         }
                     );
                     print!("{}", block.trim_start_matches('\n'));
+                    println!(
+                        "# and {}: the code the block loads (`earwig shell-init {} --default-on`), so a new shell starts no process",
+                        rc::init_path(&dir, *s).display(),
+                        s.name()
+                    );
                 }
                 Err(e) => {
                     println!("# {} {}: cannot install: {e}", s.name(), p.display());
@@ -229,9 +240,10 @@ pub fn install_shell(dry_run: bool, status: bool, shells: &[Shell], json: bool) 
 /// Remove the block from every rc file that has it.
 pub(crate) fn remove_blocks() -> Result<Vec<rc::RcResult>, String> {
     let env = rc_env()?;
+    let dir = shared::state_dir();
     all_targets(&env)
         .into_iter()
-        .map(|(s, p)| rc::remove(s, &p).map_err(|e| format!("{}: {e}", p.display())))
+        .map(|(s, p)| rc::remove(s, &p, &dir).map_err(|e| format!("{}: {e}", p.display())))
         .collect()
 }
 

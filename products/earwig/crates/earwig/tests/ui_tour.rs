@@ -676,11 +676,14 @@ fn shell_proxy_scenes(p: &mut Pass) {
 
     click(&mut h, INSTALL_LABEL);
     let text = std::fs::read_to_string(&zshrc).unwrap();
+    let init = state.join("shell-init.zsh");
     p.check(
-        "shells: Install adds one marked block to the temporary ~/.zshrc, keeping the rest",
+        "shells: Install adds one marked block to the temporary ~/.zshrc, keeping the rest, and the code it loads",
         text.starts_with(original)
             && text.matches("# >>> earwig shell integration >>>").count() == 1
-            && text.contains("shell-init zsh --default-on"),
+            && text.contains(&format!(". '{}'", init.display()))
+            && std::fs::read_to_string(&init)
+                .is_ok_and(|c| c.starts_with("# earwig shell integration for zsh")),
     );
     p.check(
         "shells: the panel says which file it changed, and that shells follow",
@@ -810,6 +813,7 @@ fn shell_proxy_scenes(p: &mut Pass) {
     p.check(
         "shells: Remove takes the block out, the file is byte-identical, and Install is back",
         std::fs::read_to_string(&zshrc).unwrap() == original
+            && !init.exists()
             && has_label_starting(&h, "Removed the earwig block from ~/.zshrc")
             && has_label(&h, INSTALL_LABEL),
     );

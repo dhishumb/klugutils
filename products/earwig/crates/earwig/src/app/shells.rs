@@ -134,7 +134,7 @@ impl ShellProxy {
         let mut problem = None;
         for sh in [Shell::Zsh, Shell::Bash] {
             let path = env.rc_path(sh);
-            let st = rc::rc_status(sh, &path, &self.earwig);
+            let st = rc::rc_status(sh, &path, &self.earwig, &self.state_dir);
             if st.installed {
                 installed_in.push(self.tilde(&path));
             }
@@ -303,7 +303,7 @@ impl ShellProxy {
         let mut changed = Vec::new();
         for sh in self.install_shells(&env) {
             let path = env.rc_path(sh);
-            match rc::install(sh, &path, &self.earwig) {
+            match rc::install(sh, &path, &self.earwig, &self.state_dir) {
                 Ok(r) => {
                     if matches!(r.change, RcChange::Added | RcChange::Updated) {
                         changed.push(self.tilde(&r.target));
@@ -336,7 +336,7 @@ impl ShellProxy {
         let mut removed = Vec::new();
         for sh in [Shell::Zsh, Shell::Bash] {
             let path = env.rc_path(sh);
-            match rc::remove(sh, &path) {
+            match rc::remove(sh, &path, &self.state_dir) {
                 Ok(r) if r.change == RcChange::Removed => removed.push(self.tilde(&r.target)),
                 Ok(_) => {}
                 Err(e) => {

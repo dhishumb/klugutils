@@ -8,6 +8,19 @@ The JSON event stream and the export file carry their own version,
 `schema` (currently 1). Within one schema version fields and event types
 are only added; anything else bumps it and is called out here.
 
+## [Unreleased]
+
+## [0.3.0] - 2026-12-19
+
+`./klug setup earwig` now sets earwig up completely by default: the shell
+integration, so "HTTPS proxy for my shells" works in every new terminal,
+and packet capture, because capture is what earwig is for.
+
+### Changed
+
+- **klug installs the shell integration and sets up packet capture.** After installing earwig, `./klug setup earwig` and every `./klug update` end with a phase that runs `earwig install --shell-only` (no sudo) and then the packet-capture script (`earwig install --dry-run`'s, through `sudo` in the terminal), each only when `earwig install --status` says it is not done yet: a later update asks no password and rewrites no rc file. Before sudo asks, klug says what changes under `/Library` and why a password is needed (the one-time `/dev/bpf*` access); there is no y/n question. Ctrl-C at the prompt skips it, and a cancelled or failed sudo leaves earwig installed in reduced mode with one line saying so; updates do not ask again after that (`./klug admin earwig` or `./klug setup earwig` does). Without a terminal (scripts, CI) and in klug's scratch rehearsals sudo never runs; one line names `./klug admin earwig`. `--no-admin` / `--no-shell` leave either out on a machine (`--admin` / `--shell` put them back). `./klug admin earwig [--dry-run|--undo]` is unchanged.
+- **A new shell starts no process for earwig.** The shell integration block used to run `earwig shell-init zsh --default-on` at every shell start, so a hung earwig binary would have hung every new terminal. `earwig install --shell-only` now writes that code to `shell-init.zsh` / `shell-init.bash` in earwig's folder (mode 0600) and the block only sources it, with shell builtins: earwig is there, the file is a regular readable file (never a FIFO), and its first line is earwig's header; anything else loads nothing and shows nothing. `earwig install --status` reports a 0.2.0 block, or a file another earwig wrote, as not current; `earwig install --shell-only` replaces the block in place and rewrites the file (klug does it after every install). `earwig uninstall --shell-only` removes the file with the block and still leaves the rc file byte for byte as it was. What `--default-on` means is unchanged.
+
 ## [0.2.0] - 2026-12-19
 
 Earwig joins klugutils as its eighth product: `./klug setup earwig`

@@ -518,18 +518,27 @@ exists. The block, after an empty line:
 # >>> earwig shell integration >>>
 # Follows earwig's "HTTPS proxy for my shells" toggle (the window, or
 # `earwig proxy on|off`) at each prompt. Added by `earwig install`;
-# `earwig uninstall --shell-only` removes this block.
-if command -v earwig >/dev/null 2>&1; then _earwig_init="$(earwig shell-init zsh --default-on 2>/dev/null)" && case "$_earwig_init" in '# earwig shell integration'*) eval "$_earwig_init" ;; esac; unset _earwig_init; fi
+# `earwig uninstall --shell-only` removes this block. Starts no process.
+if command -v earwig >/dev/null 2>&1 && [ -f '/Users/you/.klugutils/data/earwig/shell-init.zsh' ] && [ -r '/Users/you/.klugutils/data/earwig/shell-init.zsh' ]; then IFS= read -r _earwig_l < '/Users/you/.klugutils/data/earwig/shell-init.zsh'; case "$_earwig_l" in '# earwig shell integration'*) . '/Users/you/.klugutils/data/earwig/shell-init.zsh' ;; esac; unset _earwig_l; fi
 # <<< earwig shell integration <<<
 ```
 
+The install also writes the code the block loads, `earwig shell-init zsh
+--default-on`'s output, to `shell-init.zsh` (and `shell-init.bash`) in
+earwig's folder (`$EARWIG_STATE_DIR` moves it), mode 0600. So a new shell
+starts no process for earwig: every test in the block is a shell builtin,
+and a hung or broken `earwig` binary cannot hold up a new terminal.
 When `earwig` is not on your `PATH`, the line holds its absolute path,
 quoted, checked with `[ -x '/path/earwig' ]`. A shell never breaks on
-earwig's account: with earwig missing (uninstalled) the block does nothing;
-when earwig fails, or prints anything that does not start with its own
-header (`# earwig shell integration`), nothing is evaluated and nothing is
-shown. A block from 0.1.0 (a plain `eval`) is reported as not current by
-`earwig install --status`; `earwig install --shell-only` updates it.
+earwig's account: with earwig missing (uninstalled) the block does
+nothing; when the file is missing, is not a regular readable file, or its
+first line does not start with earwig's own header (`# earwig shell
+integration`), nothing is loaded and nothing is shown. After an upgrade,
+`earwig install --status` reports the block as not current until
+`earwig install --shell-only` rewrites the file (klug does that after
+every install). Blocks from 0.1.0 (a plain `eval`) and 0.2.0 (which ran
+`earwig shell-init` at every shell start) are not current either;
+`earwig install --shell-only` replaces them in place.
 
 - Installing again changes nothing: there is one block, updated in place
   if earwig moved.
@@ -552,7 +561,8 @@ shown. A block from 0.1.0 (a plain `eval`) is reported as not current by
 Remove it with `earwig uninstall --shell-only`, or **Remove** in the
 panel. `earwig uninstall` removes the block first, then the rest. Removal
 takes out exactly the block and the newline before it, so the file is
-byte for byte what it was; a file earwig created is left empty. Shells
+byte for byte what it was; a file earwig created is left empty. The code
+file in earwig's folder goes too. Shells
 that are already open pick the block up after `exec zsh`, or in a new
 terminal.
 

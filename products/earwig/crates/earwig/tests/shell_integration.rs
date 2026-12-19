@@ -202,12 +202,13 @@ fn installed_hook_follows_the_toggle_in_a_real_interactive_zsh() {
     let dry = w.ok(&["install", "--shell-only", "--dry-run"]);
     assert!(dry.contains(&w.zshrc().display().to_string()), "{dry}");
     assert!(dry.contains("# >>> earwig shell integration >>>"), "{dry}");
-    assert!(
-        dry.contains(&format!("'{BIN}' shell-init zsh --default-on"))
-            || dry.contains("earwig shell-init zsh --default-on"),
-        "{dry}"
-    );
+    // The block sources the code file in earwig's state folder; it runs
+    // no earwig command.
+    let init = w.0.join("state/shell-init.zsh");
+    assert!(dry.contains(&format!(". '{}'", init.display())), "{dry}");
+    assert!(dry.contains("earwig shell-init zsh --default-on"), "{dry}");
     assert_eq!(std::fs::read_to_string(w.zshrc()).unwrap(), original);
+    assert!(!init.exists(), "a dry run writes nothing");
 
     // Install twice: one block.
     let first = w.ok(&["install", "--shell-only"]);
@@ -220,6 +221,11 @@ fn installed_hook_follows_the_toggle_in_a_real_interactive_zsh() {
         1
     );
     assert!(text.starts_with(&original));
+    assert!(
+        std::fs::read_to_string(&init)
+            .unwrap()
+            .starts_with("# earwig shell integration for zsh")
+    );
     assert_eq!(
         w.earwig(&["install", "--shell-only", "--status"])
             .status
@@ -289,6 +295,7 @@ fn installed_hook_follows_the_toggle_in_a_real_interactive_zsh() {
     let un = w.ok(&["uninstall", "--shell-only"]);
     assert!(un.contains("removed the earwig block from"), "{un}");
     assert_eq!(std::fs::read(w.zshrc()).unwrap(), original.as_bytes());
+    assert!(!init.exists(), "the code file goes with the block");
     let again = w.ok(&["uninstall", "--shell-only"]);
     assert!(again.contains("no earwig block in"), "{again}");
     assert_eq!(std::fs::read(w.zshrc()).unwrap(), original.as_bytes());
@@ -322,4 +329,171 @@ fn a_symlinked_zshrc_is_edited_through_the_link() {
             .file_type()
             .is_symlink()
     );
+}
+
+/// 0.2.0's block for zsh and `earwig` on PATH, exactly as it wrote it.
+const BLOCK_0_2_0: &str = "\n# >>> earwig shell integration >>>\n\
+    # Follows earwig's \"HTTPS proxy for my shells\" toggle (the window, or\n\
+    # `earwig proxy on|off`) at each prompt. Added by `earwig install`;\n\
+    # `earwig uninstall --shell-only` removes this block.\n\
+    if command -v earwig >/dev/null 2>&1; then _earwig_init=\"$(earwig shell-init zsh --default-on 2>/dev/null)\" && case \"$_earwig_init\" in '# earwig shell integration'*) eval \"$_earwig_init\" ;; esac; unset _earwig_init; fi\n\
+    # <<< earwig shell integration <<<\n";
+
+impl World {
+    /// `bin/earwig`, a link to the binary under test, so the block names
+    /// `earwig` (found on PATH) as a real install's does.
+    fn link_dir(&self) -> PathBuf {
+        let d = self.0.join("bin");
+        if !d.join("earwig").exists() {
+            std::fs::create_dir_all(&d).unwrap();
+            std::os::unix::fs::symlink(BIN, d.join("earwig")).unwrap();
+        }
+        d
+    }
+
+    /// The binary under test, run as `bin/earwig` with that folder on PATH.
+    fn ok_on_path(&self, args: &[&str]) -> String {
+        let dir = self.link_dir();
+        let mut c = Command::new(dir.join("earwig"));
+        self.env(&mut c);
+        c.env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", dir.display()),
+        );
+        let o = c.args(args).stdin(Stdio::null()).output().unwrap();
+        assert!(
+            o.status.success(),
+            "earwig {args:?}: {}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
+
+    /// A stand-in `earwig` that never answers and leaves a mark when run:
+    /// its folder (for PATH) and the mark.
+    fn hung_earwig(&self) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let d = self.0.join("hung");
+        std::fs::create_dir_all(&d).unwrap();
+        let mark = self.0.join("hung-ran");
+        let f = d.join("earwig");
+        std::fs::write(
+            &f,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nexec sleep 60\n",
+                mark.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (d, mark)
+    }
+
+    /// `zsh -i -c <cmd>` reading this world's .zshrc, with `path_dir` first
+    /// on PATH, in its own process group (killed with all it started once
+    /// it returns, or after `limit`): (returned within the limit, how long
+    /// it took, stdout).
+    fn zsh_start(&self, path_dir: &Path, cmd: &str, limit: Duration) -> (bool, Duration, String) {
+        use std::os::unix::process::CommandExt;
+        let out = self.0.join("zsh-start.out");
+        let mut c = Command::new("/bin/zsh");
+        self.env(&mut c);
+        c.env(
+            "PATH",
+            format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", path_dir.display()),
+        )
+        .args(["-i", "-c", cmd])
+        .stdin(Stdio::null())
+        .stdout(std::fs::File::create(&out).unwrap())
+        .stderr(Stdio::null())
+        .process_group(0);
+        let start = Instant::now();
+        let mut child = c.spawn().unwrap();
+        let done = loop {
+            if child.try_wait().unwrap().is_some() {
+                break true;
+            }
+            if start.elapsed() > limit {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let took = start.elapsed();
+        // SAFETY: the process group this test started (process_group(0)).
+        unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = child.wait();
+        (
+            done,
+            took,
+            std::fs::read_to_string(&out).unwrap_or_default(),
+        )
+    }
+}
+
+#[test]
+fn a_hung_earwig_never_holds_up_a_new_shell() {
+    if !Path::new("/bin/zsh").exists() {
+        eprintln!("skipped: no /bin/zsh");
+        return;
+    }
+    let w = World::new("hung");
+    std::fs::write(w.zshrc(), "# my zshrc\n").unwrap();
+    let out = w.ok_on_path(&["install", "--shell-only"]);
+    assert!(out.contains("added the earwig block to"), "{out}");
+    let text = std::fs::read_to_string(w.zshrc()).unwrap();
+    assert!(text.contains("if command -v earwig "), "{text}");
+
+    // The earwig a new shell finds never answers: the shell starts at once,
+    // with the integration loaded, and never ran it.
+    let (hung, mark) = w.hung_earwig();
+    let probe = "typeset -f _earwig_precmd >/dev/null && print -r -- LOADED";
+    let (done, took, out) = w.zsh_start(&hung, probe, Duration::from_secs(20));
+    assert!(done, "zsh -i did not return");
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    assert_eq!(out.trim(), "LOADED");
+    assert!(!mark.exists(), "a new shell started earwig");
+    let (done, _, _) = w.zsh_start(&hung, "true", Duration::from_secs(20));
+    assert!(done && !mark.exists());
+
+    // What this replaces: 0.2.0's block, with the same stand-in, waits on
+    // it (the shell is killed after 3 s).
+    std::fs::write(w.zshrc(), format!("# my zshrc\n{BLOCK_0_2_0}")).unwrap();
+    let (done, _, _) = w.zsh_start(&hung, "true", Duration::from_secs(3));
+    assert!(!done, "0.2.0's block waits on earwig");
+    assert!(mark.exists());
+}
+
+#[test]
+fn a_0_2_0_block_is_upgraded_in_place_and_uninstall_restores_the_bytes() {
+    let w = World::new("upgrade");
+    let original = "# my zshrc\nexport A=1\n";
+    let later = "alias ll='ls -l'\n";
+    std::fs::write(w.zshrc(), format!("{original}{BLOCK_0_2_0}{later}")).unwrap();
+    // Not current: the status says so (exit 1).
+    let o = w.earwig(&["install", "--shell-only", "--status"]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = w.ok_on_path(&["install", "--shell-only"]);
+    assert!(out.contains("updated the earwig block in"), "{out}");
+    let text = std::fs::read_to_string(w.zshrc()).unwrap();
+    assert_eq!(
+        text.matches("# >>> earwig shell integration >>>").count(),
+        1
+    );
+    assert!(
+        text.starts_with(original) && text.ends_with(later),
+        "{text}"
+    );
+    assert!(!text.contains("_earwig_init"), "{text}");
+    let init = w.0.join("state/shell-init.zsh");
+    assert!(text.contains(&format!(". '{}'", init.display())), "{text}");
+    let again = w.ok_on_path(&["install", "--shell-only"]);
+    assert!(again.contains("already set up"), "{again}");
+    // Uninstall: the file as it was before 0.2.0 added its block.
+    w.ok_on_path(&["uninstall", "--shell-only"]);
+    assert_eq!(
+        std::fs::read(w.zshrc()).unwrap(),
+        format!("{original}{later}").as_bytes()
+    );
+    assert!(!init.exists());
 }

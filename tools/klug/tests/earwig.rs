@@ -59,13 +59,24 @@ echo "$*" >> "$HOME/ran-$name"
 "#;
 
 /// A fake earwig: logs every call; `install --status` reads
-/// ~/earwig-status.json; the dry runs print a script that leaves a mark.
+/// ~/earwig-status.json; the dry runs print a script that leaves a mark
+/// (the install script then makes ~/after-admin.json the status, when
+/// there is one); `install --shell-only` writes ~/shell-block (and fails
+/// while ~/shell-fails exists), and its `--status` says whether that is
+/// there.
 const FAKE_EARWIG: &str = r#"#!/bin/sh
 echo "$*" >> "$HOME/earwig-calls"
-case "$1 $2" in
-    "--version "*) echo "earwig 0.2.0" ;;
-    "install --status") cat "$HOME/earwig-status.json" ;;
-    "install --dry-run") printf '#!/bin/sh\n# fake install script\necho install >> "$HOME/admin-ran"\n' ;;
+case "$*" in
+    "--version") echo "earwig 0.2.0" ;;
+    "install --status --json") cat "$HOME/earwig-status.json" ;;
+    "install --shell-only --status --json")
+        if [ -f "$HOME/shell-block" ]; then echo '{"schema":1,"installed":true,"shell":[]}'
+        else echo '{"schema":1,"installed":false,"shell":[]}'; exit 1; fi ;;
+    "install --shell-only")
+        if [ -f "$HOME/shell-fails" ]; then echo "earwig: $HOME/.zshrc: Permission denied" >&2; exit 1; fi
+        echo block >> "$HOME/shell-block"
+        echo "earwig: added the earwig block to $HOME/.zshrc" ;;
+    "install --dry-run") printf '#!/bin/sh\n# fake install script\necho install >> "$HOME/admin-ran"\nif [ -f "$HOME/after-admin.json" ]; then cp "$HOME/after-admin.json" "$HOME/earwig-status.json"; fi\n' ;;
     "uninstall --dry-run") printf '#!/bin/sh\n# fake uninstall script\necho uninstall >> "$HOME/admin-ran"\n' ;;
     *) echo "fake earwig: unexpected $*" >&2; exit 9 ;;
 esac
@@ -75,6 +86,13 @@ esac
 const FAKE_SUDO: &str = r#"#!/bin/sh
 echo "$*" >> "$HOME/sudo-calls"
 exec "$@"
+"#;
+
+/// A fake sudo whose password prompt was cancelled: records, runs nothing.
+const CANCELLED_SUDO: &str = r#"#!/bin/sh
+echo "$*" >> "$HOME/sudo-calls"
+echo "sudo: a password is required" >&2
+exit 1
 "#;
 
 fn fixture() -> Fixture {
@@ -89,8 +107,18 @@ fn fixture() -> Fixture {
 }
 
 fn status_is(f: &Fixture, state: &str, installed: bool, current: bool) {
+    status_file(f, "earwig-status.json", state, installed, current);
+}
+
+/// What `earwig install --status --json` says once the fake install
+/// script ran.
+fn after_admin(f: &Fixture, state: &str) {
+    status_file(f, "after-admin.json", state, true, true);
+}
+
+fn status_file(f: &Fixture, name: &str, state: &str, installed: bool, current: bool) {
     write(
-        &f.home().join("earwig-status.json"),
+        &f.home().join(name),
         &serde_json::json!({
             "schema": 1,
             "install": {
@@ -120,6 +148,15 @@ fn sudo_calls(f: &Fixture) -> String {
 
 fn admin_ran(f: &Fixture) -> String {
     read(&f.home().join("admin-ran"))
+}
+
+/// How often earwig was called with exactly `args`.
+fn called(f: &Fixture, args: &str) -> usize {
+    calls(f).iter().filter(|c| *c == args).count()
+}
+
+fn shell_installed(f: &Fixture) -> bool {
+    f.home().join("shell-block").exists()
 }
 
 fn tmp_files(f: &Fixture) -> Vec<PathBuf> {
@@ -189,20 +226,18 @@ fn earwig_is_not_for_linux() {
 // ---------------------------------------------------------------- the mode line
 
 #[test]
-fn status_and_doctor_name_the_capture_mode_and_update_never_asks_for_admin() {
+fn status_and_doctor_name_the_capture_mode_and_no_terminal_never_runs_sudo() {
     let f = fixture();
     // Not installed: no line, nothing asked.
     assert!(!f.ok(&["status"]).contains("capture"));
     assert!(calls(&f).is_empty());
 
+    // Away from a terminal: capture is left with one line, every time.
     let out = f.ok(&["setup", "earwig", "--no-pull"]);
-    // The end of the first update with capture off says so, once.
-    assert!(
-        out.contains("packet capture is off (reduced mode); `./klug admin earwig`"),
-        "{out}"
-    );
+    let skipped = "earwig: packet capture not set up: sudo needs your password at a terminal, and this run has none. Earwig works in reduced mode until `./klug admin earwig` (at a terminal) sets it up";
+    assert!(out.contains(skipped), "{out}");
     let out = f.ok(&["update", "--no-pull"]);
-    assert!(!out.contains("packet capture is off"), "{out}");
+    assert!(out.contains(skipped), "{out}");
 
     let text = f.ok(&["status"]);
     assert!(
@@ -242,13 +277,20 @@ fn status_and_doctor_name_the_capture_mode_and_update_never_asks_for_admin() {
     assert!(f.ok(&["status"]).contains("earwig: capture on"));
 
     // Through all of it: earwig was asked its version and its status, and
-    // nothing else; sudo was never run.
+    // set up the shell integration (no sudo); sudo was never run.
     for c in calls(&f) {
         assert!(
-            c == "--version" || c == "install --status --json",
+            [
+                "--version",
+                "install --status --json",
+                "install --shell-only --status --json",
+                "install --shell-only"
+            ]
+            .contains(&c.as_str()),
             "unexpected earwig call: {c}"
         );
     }
+    assert_eq!(called(&f, "install --shell-only"), 1);
     assert_eq!(sudo_calls(&f), "");
     assert_eq!(admin_ran(&f), "");
 }
@@ -407,6 +449,232 @@ fn admin_refuses_other_products_and_a_missing_earwig() {
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("gave no script"), "{out}");
     assert_eq!(sudo_calls(&f), "");
+}
+
+// ---------------------------------------------------------------- after the install
+
+/// The statement printed before sudo asks, for capture off.
+const STATEMENT: [&str; 4] = [
+    "  earwig: packet capture, for programs earwig did not start, needs read access to /dev/bpf*, which macOS gives only to root. So, once, as root:",
+    "    an access_bpf group with you in it, and a job that lets that group read /dev/bpf* at every boot:",
+    "      /Library/klug-test-never-there/local.earwig.ChmodBPF.plist",
+    "  earwig: sudo asks your password for this now (Ctrl-C skips it: Earwig then works in reduced mode). `./klug admin earwig --dry-run` shows the script; `--no-admin` leaves this step out.",
+];
+
+#[test]
+fn setup_at_a_terminal_installs_the_shell_block_and_sets_up_capture_without_a_question() {
+    let f = fixture();
+    f.terminal(true);
+    after_admin(&f, "needs_relogin");
+    let out = f.ok(&["setup", "earwig", "--no-pull"]);
+    // The shell integration, through earwig's own command.
+    assert!(shell_installed(&f), "{out}");
+    assert!(
+        out.contains(&format!(
+            "earwig: added the earwig block to {}/.zshrc",
+            f.home().display()
+        )),
+        "{out}"
+    );
+    // What changes and why, before sudo; no y/n question.
+    assert!(out.contains(&STATEMENT.join("\n")), "{out}");
+    assert!(!out.contains("[y/N]"), "{out}");
+    let sudo = sudo_calls(&f);
+    assert_eq!(sudo.lines().count(), 1, "{sudo}");
+    assert!(sudo.starts_with("/bin/sh ") && sudo.contains("/tmp/earwig-admin-"));
+    assert_eq!(admin_ran(&f), "install\n");
+    assert!(tmp_files(&f).is_empty(), "{:?}", tmp_files(&f));
+    assert!(
+        out.contains("earwig: packet capture is set up; log out and back in for it to apply"),
+        "{out}"
+    );
+    // The shell step comes first (no password), and the run ends well.
+    assert!(out.find("added the earwig block").unwrap() < out.find(STATEMENT[0]).unwrap());
+    assert!(!out.contains("needs you: earwig"), "{out}");
+    assert_eq!(f.state("earwig").0, "ok");
+
+    // Already set up: the next update asks nothing and rewrites nothing.
+    for state in ["needs_relogin", "ready"] {
+        status_is(&f, state, true, true);
+        let out = f.ok(&["update", "--no-pull"]);
+        assert!(
+            out.contains("earwig: shell integration: already set up"),
+            "{out}"
+        );
+        if state == "ready" {
+            assert!(
+                out.contains("earwig: packet capture: already set up"),
+                "{out}"
+            );
+        }
+        assert!(!out.contains("needs read access"), "{out}");
+    }
+    assert_eq!(sudo_calls(&f).lines().count(), 1);
+    assert_eq!(called(&f, "install --shell-only"), 1);
+    assert_eq!(called(&f, "install --dry-run"), 1);
+}
+
+#[test]
+fn an_older_or_partial_capture_is_brought_up_to_date_and_klug_install_does_it_too() {
+    let f = fixture();
+    f.terminal(true);
+    after_admin(&f, "ready");
+    status_is(&f, "ready", true, false);
+    let out = f.ok(&["install", "earwig"]);
+    assert!(
+        out.contains("earwig: packet capture was set up by an older Earwig; its boot job is brought up to date, as root:"),
+        "{out}"
+    );
+    assert!(out.contains("earwig: packet capture is on"), "{out}");
+    assert!(shell_installed(&f));
+    status_is(&f, "partial", true, true);
+    let out = f.ok(&["setup", "earwig", "--no-pull"]);
+    assert!(
+        out.contains("earwig: packet capture is partly set up (partly installed; missing: the boot script); the rest is done, as root:"),
+        "{out}"
+    );
+    assert_eq!(admin_ran(&f), "install\ninstall\n");
+}
+
+#[test]
+fn away_from_a_terminal_the_install_succeeds_with_one_line_and_no_sudo() {
+    let f = fixture();
+    let (code, out) = f.klug(&["setup", "earwig", "--no-pull"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(shell_installed(&f), "{out}");
+    let header = "== 7. earwig: shell integration and packet capture";
+    assert!(out.contains(header), "{out}");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|l| l.contains("packet capture") && *l != header)
+        .collect();
+    assert_eq!(lines.len(), 2, "{out}");
+    assert!(lines[0].contains("`./klug admin earwig` (at a terminal) sets it up"));
+    // The ending names it.
+    assert!(
+        lines[1].contains("needs you: earwig packet capture: `./klug admin earwig`"),
+        "{out}"
+    );
+    assert_eq!(sudo_calls(&f), "");
+    assert_eq!(called(&f, "install --dry-run"), 0);
+    assert_eq!(f.state("earwig").0, "ok");
+}
+
+#[test]
+fn a_cancelled_sudo_leaves_earwig_installed_and_update_does_not_ask_again() {
+    let mut f = fixture();
+    let cancel = f.root.join("cancelled-sudo");
+    executable(&cancel, CANCELLED_SUDO);
+    f.set_env(klug::admin::SUDO_ENV, cancel.to_str().unwrap());
+    f.terminal(true);
+    let (code, out) = f.klug(&["setup", "earwig", "--no-pull"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("earwig: packet capture not set up (sudo was cancelled or failed: exit 1); Earwig is installed and works in reduced mode. `./klug admin earwig` sets it up later"),
+        "{out}"
+    );
+    assert!(out.contains("needs you: earwig packet capture"), "{out}");
+    assert_eq!(f.state("earwig").0, "ok");
+    assert!(shell_installed(&f));
+    assert_eq!(admin_ran(&f), "");
+    // update: no second password question after a try that did not finish.
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(
+        out.contains("the last try did not finish. `./klug admin earwig` sets it up (or `./klug setup earwig` asks again)"),
+        "{out}"
+    );
+    assert_eq!(sudo_calls(&f).lines().count(), 1);
+    // Naming it asks again; this time sudo works.
+    f.set_env(
+        klug::admin::SUDO_ENV,
+        f.root.join("fake-sudo").to_str().unwrap(),
+    );
+    after_admin(&f, "ready");
+    let out = f.ok(&["setup", "earwig", "--no-pull"]);
+    assert!(out.contains("earwig: packet capture is on"), "{out}");
+    assert_eq!(admin_ran(&f), "install\n");
+    // A sudo that cannot even start: still a success, with the reason.
+    status_is(&f, "not_installed", false, false);
+    f.set_env(klug::admin::SUDO_ENV, "/nonexistent/sudo");
+    let (code, out) = f.klug(&["setup", "earwig", "--no-pull"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("packet capture not set up (could not run /nonexistent/sudo"),
+        "{out}"
+    );
+}
+
+#[test]
+fn no_admin_and_no_shell_are_remembered_on_this_machine() {
+    let f = fixture();
+    f.terminal(true);
+    let (code, out) = f.klug(&["setup", "earwig", "--no-pull", "--admin", "--no-admin"]);
+    assert_eq!(code, 2, "{out}");
+    let out = f.ok(&["setup", "earwig", "--no-pull", "--no-admin", "--no-shell"]);
+    assert!(
+        out.contains(
+            "shell integration left out on this machine (--no-shell; `--shell` puts it back)"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("earwig: packet capture is off (reduced mode; left out on this machine, --no-admin): `./klug admin earwig` sets it up"),
+        "{out}"
+    );
+    assert!(!out.contains("needs you: earwig"), "{out}");
+    // Later updates leave both out, quietly (not even the phase's header).
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(!out.contains("packet capture"), "{out}");
+    assert!(!out.contains("shell integration"), "{out}");
+    assert!(!shell_installed(&f));
+    assert_eq!(called(&f, "install --shell-only"), 0);
+    assert_eq!(called(&f, "install --dry-run"), 0);
+    assert_eq!(sudo_calls(&f), "");
+    // Put back, one at a time.
+    after_admin(&f, "ready");
+    let out = f.ok(&["update", "--no-pull", "--shell"]);
+    assert!(shell_installed(&f), "{out}");
+    assert_eq!(sudo_calls(&f), "");
+    let out = f.ok(&["update", "--no-pull", "--admin"]);
+    assert!(out.contains("earwig: packet capture is on"), "{out}");
+    assert_eq!(sudo_calls(&f).lines().count(), 1);
+    // klug admin earwig stays the manual way, whatever was chosen.
+    let out = f.ok(&["admin", "earwig", "--dry-run"]);
+    assert!(out.contains("nothing to do"), "{out}");
+}
+
+#[test]
+fn a_scratch_or_test_run_never_reaches_the_real_sudo() {
+    let mut f = fixture();
+    f.clear_env(klug::admin::SUDO_ENV);
+    f.terminal(true);
+    let out = f.ok(&["setup", "earwig", "--no-pull"]);
+    assert!(
+        out.contains("earwig: packet capture not set up: a scratch or test run never runs the real sudo. `./klug admin earwig` sets it up"),
+        "{out}"
+    );
+    assert_eq!(called(&f, "install --dry-run"), 0);
+    assert_eq!(admin_ran(&f), "");
+}
+
+#[test]
+fn a_failing_shell_step_is_one_line_and_the_run_carries_on() {
+    let f = fixture();
+    write(&f.home().join("shell-fails"), "");
+    let (code, out) = f.klug(&["setup", "earwig", "--no-pull"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains(&format!(
+            "earwig: shell integration not installed (earwig: {}/.zshrc: Permission denied); Earwig itself is installed. `~/bin/earwig install --shell-only` tries again",
+            f.home().display()
+        )),
+        "{out}"
+    );
+    assert_eq!(f.state("earwig").0, "ok");
+    // Fixed: the next update installs it.
+    std::fs::remove_file(f.home().join("shell-fails")).unwrap();
+    f.ok(&["update", "--no-pull"]);
+    assert!(shell_installed(&f));
 }
 
 #[test]

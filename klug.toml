@@ -54,10 +54,11 @@
 #   config     files are recorded by mode and sha256; directories by a listing
 #              of their top-level names, modes and sizes (contents never read)
 #   apps       .app bundles (CFBundleShortVersionString, signature)
-#   system     paths under /Library its own opt-in step leaves (Earwig's
-#              packet capture, `klug admin earwig`): snapshot and verify
-#              record whether each exists, nothing else; klug never creates,
-#              changes or removes them
+#   system     paths under /Library its administrator step leaves (Earwig's
+#              packet capture: the product's own script, run with sudo by
+#              the last phase of setup/update or by `klug admin earwig`):
+#              snapshot and verify record whether each exists, nothing
+#              else; klug itself never writes them
 #   platforms  where it may be selected: "macos", "linux"
 #   default_selected  false: selected only where named (`./klug setup <t>`,
 #              `klug select <t>`); true (the default): on its platforms on a
@@ -257,12 +258,24 @@ requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }
 # Developed here from the start: imported 2026-12-19 with `git subtree add`
 # from its own folder (master at 48362b7, history kept); there is no remote.
 upstream = "none: developed in products/earwig"
-tag = "v0.2.0"
+tag = "v0.3.0"
 # scripts/install.sh builds, signs (SIGN_IDENTITY; the interposer library
 # inside it too) and installs ~/.local/bin/earwig, one file. No daemon of its
-# own, no LaunchAgent, no Keychain item, no macOS privacy grant. Its packet
-# capture is the one step that needs an administrator: never in an update,
-# only `./klug admin earwig` (docs/plans/earwig-onboarding.md, design 6).
+# own, no LaunchAgent, no Keychain item, no macOS privacy grant. The
+# installer runs no sudo and edits no shell file; after it, setup and update
+# end with Earwig's own two steps, each only when not done yet
+# (tools/klug/src/admin.rs, the owner's choice of 2026-12-19):
+#   - the shell integration, `earwig install --shell-only` (no sudo): one
+#     block in ~/.zshrc (and ~/.bashrc) loading data/earwig/shell-init.zsh,
+#     so shells follow "HTTPS proxy for my shells";
+#   - packet capture, the one step that needs an administrator: klug says
+#     what changes and why, then runs `earwig install --dry-run`'s script
+#     with sudo (your password in the terminal; Ctrl-C skips it). Never
+#     without a terminal, never in a scratch run; a cancelled sudo leaves
+#     Earwig in reduced mode and the run successful.
+#   `--no-shell` / `--no-admin` on setup or update leave either out on this
+#   machine (`--shell` / `--admin` put them back); `./klug admin earwig
+#   [--dry-run|--undo]` is the manual way.
 binaries = ["~/.local/bin/earwig"]
 version = ["~/.local/bin/earwig", "--version"]
 install = ["scripts/install.sh"]
@@ -272,7 +285,8 @@ upgrade = ["scripts/install.sh", "--upgrade"]
 # ~/Library/Application Support/earwig is moved here by earwig itself on its
 # first start, so klug never looks there.
 config = ["$KLUG_HOME/data/earwig", "$KLUG_HOME/data/earwig/ca"]
-# `earwig install` (through `klug admin earwig`): crates/earwig-core/src/install.rs.
+# `earwig install`'s script (setup/update's last phase, or `klug admin
+# earwig`): crates/earwig-core/src/install.rs.
 system = [
     "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist",
     "/Library/Application Support/earwig/ChmodBPF",

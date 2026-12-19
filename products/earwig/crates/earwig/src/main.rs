@@ -267,19 +267,22 @@ enum Cmd {
     ///
     /// It also installs the shell integration (no sudo): a marked block in
     /// ${ZDOTDIR:-$HOME}/.zshrc (and ~/.bashrc when it exists) so every
-    /// new shell follows the "HTTPS proxy for my shells" toggle.
-    /// `--shell-only` does only that, without sudo.
+    /// new shell follows the "HTTPS proxy for my shells" toggle. The block
+    /// sources the code of `earwig shell-init <shell> --default-on`, which
+    /// this writes to shell-init.zsh / shell-init.bash in earwig's folder:
+    /// a new shell starts no process. `--shell-only` does only that,
+    /// without sudo; run it again after an upgrade to refresh the file.
     Install {
         /// Print what would be done, and do nothing. Without
         /// `--shell-only`: the script that would run as root (`earwig
         /// install --dry-run | sudo sh` runs it yourself; the shell step is
-        /// described on stderr). With `--shell-only`: each rc file and the
-        /// exact block that would be written to it.
+        /// described on stderr). With `--shell-only`: each rc file, the
+        /// exact block that would be written to it, and the code file.
         #[arg(long)]
         dry_run: bool,
         /// Report what is installed and whether capture works; no sudo.
-        /// With `--shell-only`, only the shell integration (exit 0 when it
-        /// is installed and current, 1 when not).
+        /// With `--shell-only`, only the shell integration (exit 0 when the
+        /// block and its code file are installed and current, 1 when not).
         #[arg(long, conflicts_with = "dry_run")]
         status: bool,
         /// Only the shell integration: no sudo, no packet capture.
@@ -401,9 +404,9 @@ enum Cmd {
         query: Vec<String>,
     },
     /// Print shell code that lets a shell follow the shared proxy. `earwig
-    /// install --shell-only` adds a block to your rc file that runs
-    /// `earwig shell-init zsh --default-on`; this command itself changes
-    /// no file. It defines a prompt hook and `earwig-proxy on|off|status`
+    /// install --shell-only` writes `earwig shell-init zsh --default-on`'s
+    /// code to a file in earwig's folder and adds a block to your rc file
+    /// that sources it; this command itself changes no file. It defines a prompt hook and `earwig-proxy on|off|status`
     /// (a per-shell override; off by default without `--default-on`).
     ShellInit {
         /// The shell: zsh or bash.

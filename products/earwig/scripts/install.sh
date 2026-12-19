@@ -18,10 +18,12 @@
 #        earwig (the window, or the shared proxy) keeps the file it started
 #        from; it runs the new build once you start it again;
 #     5. say where things stand: the shell integration block, if you
-#        installed one, and whether it names this earwig (`earwig install
-#        --shell-only` refreshes it; the installer never edits it), and
-#        packet capture (`./klug admin earwig`, the one step that needs an
-#        administrator; never run from here).
+#        installed one, and whether it and the code file it loads are this
+#        earwig's (`earwig install --shell-only` refreshes them; klug runs
+#        it right after this script; the installer never edits them), and
+#        packet capture (the one step that needs an administrator: klug
+#        setup/update run it after this script at a terminal, `./klug
+#        admin earwig` by hand; never run from here).
 #     A failure before the swap leaves everything as it was; a failure
 #     after it puts the previous binary back.
 #   --uninstall  removes ~/.local/bin/earwig (and earwig.prev); asks a
@@ -251,8 +253,8 @@ ACTIVE=0
 status="$("$BIN" install --status --json </dev/null 2>/dev/null || true)"
 if grep -Eq '"installed": *true' <<<"$status"; then
     if grep -Eq '"current": *false' <<<"$status"; then
-        warn "your shell integration block names another earwig, or is from an older one:"
-        warn "    earwig install --shell-only   (refreshes it; the installer never edits your shell files)"
+        warn "your shell integration is another earwig's, or an older one's:"
+        warn "    earwig install --shell-only   (refreshes it; klug runs it after this; the installer never edits your shell files)"
     else
         ok "the shell integration block names this earwig"
     fi
@@ -261,7 +263,7 @@ state="$(grep -Eo '"state": *"[a-z_]+"' <<<"$status" | head -1 | sed 's/.*"\([a-
 case "$state" in
     ready) ok "packet capture is set up" ;;
     needs_relogin) info "packet capture is set up; log out and back in for it to apply" ;;
-    *) info "packet capture is off (reduced mode): \`./klug admin earwig\` sets it up with your administrator password, once" ;;
+    *) info "packet capture is off (reduced mode): klug sets it up next at a terminal, or \`./klug admin earwig\`, with your administrator password, once" ;;
 esac
 if resolved="$(command -v earwig 2>/dev/null)" && [[ -n "$resolved" ]] && ! [[ "$resolved" -ef "$BIN" ]]; then
     warn "\`earwig\` on your PATH is not the one just installed:"

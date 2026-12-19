@@ -35,9 +35,12 @@ there would otherwise use (and move into) your real one.
   environment is broken: no home, an unwritable folder, no clang, no
   display, no BPF access, a broken CA. The shell integration block and the
   proxy toggle must never break a shell or the network, with earwig
-  present, broken, replaced or uninstalled. The block checks the binary
-  (`[ -x ]` / `command -v`), drops its stderr and evaluates only an answer
-  starting `# earwig shell integration` (`proxy/rc.rs::block`); keep it so.
+  present, broken, replaced or uninstalled. The block starts no
+  process: it checks the binary (`[ -x ]` / `command -v`), then sources
+  `shell-init.<sh>` from earwig's state folder only when that is a
+  readable regular file whose first line starts
+  `# earwig shell integration` (`proxy/rc.rs::block`); keep it so. A hung
+  or replaced earwig must never hold up a new shell.
   The shared proxy only ever affects shells that opted in, and only while
   its state file names a live, listening loopback proxy.
 - **Nothing held over a day.** Every long-lived in-memory structure in a
@@ -52,10 +55,14 @@ there would otherwise use (and move into) your real one.
   goes in it as a commented line with its default, and every new option
   gets one in the same change.
 - **Administrator steps are the user's.** Only `earwig install` /
-  `earwig uninstall` (and `./klug admin earwig`, which shows and runs
-  exactly their `--dry-run` script) use `sudo`. The installer, `klug
-  update`, tests and agents never do: no `sudo`, no `earwig install`, no
-  change to `/Library`, the trust store or the Keychain.
+  `earwig uninstall` and klug (`./klug admin earwig`, and the step after
+  an install in `klug setup` / `update` / `install`, which run exactly
+  their `--dry-run` script) use `sudo`, and klug only at a terminal the
+  user is sitting at, after saying what changes (the owner's choice of
+  2026-12-19: packet capture is set up by default). `scripts/install.sh`,
+  tests, rehearsals and agents never do: no `sudo`, no `earwig install`
+  against the real home, no change to `/Library`, the trust store or the
+  Keychain.
 - **Signing.** `scripts/install.sh` signs with `SIGN_IDENTITY` (klug
   passes `klugutils-codesign`), else that identity if present, else ad hoc,
   and signs the interposer library the same way at build time

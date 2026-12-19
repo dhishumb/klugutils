@@ -237,10 +237,14 @@ only what you start through the proxy.
 - **The one dotfile edit.** `earwig install` (or `--shell-only`, or
   **Install shell integration** in the window) appends one marked block
   to `${ZDOTDIR:-$HOME}/.zshrc`, and to `~/.bashrc` when it exists. It
-  needs no sudo. The block is an empty line, a begin marker, two comment
-  lines, one line that runs `eval "$(earwig shell-init zsh
-  --default-on)"` if earwig is found (the absolute path, quoted, when it
-  is not on `PATH`), and an end marker. Nothing else in the file is read
+  needs no sudo. The block is an empty line, a begin marker, three comment
+  lines, one line that sources `shell-init.zsh` (or `.bash`) from
+  earwig's folder if earwig is found (the absolute path, quoted, when it
+  is not on `PATH`), the file is a regular readable file and its first
+  line is earwig's header, and an end marker. That file holds `earwig
+  shell-init zsh --default-on`'s code, written by the same install (mode
+  0600, in earwig's folder, made 0700); a shell start runs only
+  builtins, never earwig. Nothing else in the file is read
   for any purpose but finding the markers, and nothing else is changed.
   The write goes to a temporary file in the same directory and is renamed
   over the original, so a crash leaves either file whole; the file's mode
