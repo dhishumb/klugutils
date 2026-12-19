@@ -1007,6 +1007,7 @@ extends = "ply"
                 "{preset}"
             );
             let level = hint(&km, Some("go"));
+            // One entry for the pair, as `k/j prompt ↑/↓` is.
             assert!(
                 level.entries().any(|e| e.word == "peek"),
                 "{preset}: {:?}",
@@ -1015,7 +1016,6 @@ extends = "ply"
                     .map(|e| (&e.keys, &e.word))
                     .collect::<Vec<_>>()
             );
-            assert!(level.entries().any(|e| e.word == "peek newest"), "{preset}");
         }
         let km = Keymap::preset("ply");
         assert!(go_row(&km, "p", "peek at a pane (pick one)"));

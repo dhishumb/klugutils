@@ -652,6 +652,7 @@ fn pair_word(a: &[Action], b: &[Action]) -> Option<&'static str> {
         ([ScrollHalfUp], [ScrollHalfDown]) => "half ↑/↓",
         ([AiRight], [AiDown]) => "AI →/↓",
         ([SplitRight], [SplitDown]) => "split →/↓",
+        ([Peek(None)], [PeekNewest]) => "peek",
         _ => return None,
     })
 }

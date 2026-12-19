@@ -120,6 +120,19 @@ reuses `target/release` from a build you already did (say, for tests).
   `docs/USER_GUIDE.md`, `docs/UPGRADING.md` and `scripts/install.sh` are
   hand-written and go stale. Grep for `⌘` and check every claim resolves.
 - Test every preset the change can touch (`Keymap::preset("zellij")` too).
+- **Help is laid out, not appended to.** The hint and the help are
+  organised by what belongs together, most reached-for first; a new key
+  is placed into the run it belongs to in the keymap file (the file's
+  order is the hint's order; `[modes.go]` says its runs in comments),
+  and the whole level is read again afterwards: print it at 80 and 120
+  columns (`ply hint --preset ply --width 80 cmd+g`) and check every
+  page still reads as groups. Never add a key at the end of a group
+  (peek shipped on page 3 of `⌘g`, behind Tab, and looked missing).
+  Fold a pair into one entry (`pair_word`) when both are one idea. A
+  test pins the level's pages, and the printed rows go in the change's
+  report so the owner sees the help before the feature ships. The keys
+  inside a new mode get the same care: its own footer names them and
+  `ply keys <mode>` lists them.
 
 ## Tests
 

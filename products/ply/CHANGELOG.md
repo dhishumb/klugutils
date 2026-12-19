@@ -6,6 +6,12 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.31.1] — 2026-12-19
+
+### Fixed
+
+- **The `⌘g` hint is laid out in runs, and peek is on its first page.** `p` and `P` were bound and listed, but added at the end of the group, so the hint showed them only on its last page, behind Tab: you pressed `⌘g`, saw neither, and the feature looked missing. The group now reads in runs: find (`f` `g` `/` `[`), another pane (`p/P peek`, `n` last notice), this pane's commands (`k/j`, `y`), the AI (`a/i`, `x`), recall (`r`, `d`), then themes. `p/P peek` is one entry on the first page at every width from 80 columns up. No key changed.
+
 ## [3.31.0] — 2026-12-19
 
 ### Added

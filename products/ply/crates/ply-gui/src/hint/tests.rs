@@ -591,3 +591,30 @@ fn walks_follow_the_keymap() {
     );
     assert!(walk(&km, &[c("cmd+g"), c("q")]).is_err());
 }
+
+/// Peek shipped on the last page of `⌘g`, behind Tab: the hint was
+/// opened, showed neither `p` nor `P`, and the feature looked missing.
+/// The group is laid out in runs (find, another pane, this pane's
+/// commands, the AI, recall, looks); a key added to it is placed in its
+/// run and this row is read again.
+#[test]
+fn go_reads_in_runs_with_peek_on_its_first_page() {
+    let km = Keymap::preset("ply");
+    let go = keymap_level(&km, Some("go"), false);
+    let rows: Vec<String> = pages(&go, 80)
+        .iter()
+        .map(|p| p.text().trim_end().to_string())
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "⌘g go  f files  g ripgrep  / search  [ copy mode  p/P peek       Tab 1/3  ? keys",
+            "⌘g go  n last notice  k/j prompt ↑/↓  y copy output  a/i AI →/↓  Tab 2/3  ? keys",
+            "⌘g go  x fix last  r history  d dirs  t themes                   Tab 3/3  ? keys",
+        ]
+    );
+    for width in [100, 120, 200] {
+        let first = pages(&go, width).remove(0).text();
+        assert!(first.contains("p/P peek"), "width {width}: {first}");
+    }
+}

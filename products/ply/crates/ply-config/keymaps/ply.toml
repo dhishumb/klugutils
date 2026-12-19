@@ -173,26 +173,34 @@ ctrl_shift_alias = true
 # ---- ⌘g — go: finding things, and moving around inside the pane.
 
 [modes.go]
+# The order here is the order of the hint's pages (`ply hint cmd+g`), so
+# it is laid out by what belongs together, the most reached-for first.
+# A new key goes into the run it belongs to, never at the end.
+# Find something: a file, a line in the project, text in this pane.
 "f" = ["files", "normal"]
 "g" = ["ripgrep", "normal"]
 "/" = ["search", "normal"]
 "[" = ["copy mode", "normal"]
-"t" = ["themes", "normal"]
+# Another pane that wants you. Peek puts it over yours, live, without
+# leaving; `i` there sends it one line. `p` picks the pane, `P` takes the
+# one with the newest mark (finished, failed, asking). `n` goes to the
+# pane the newest notice came from; again, the one before.
+"p" = ["peek", "normal"]
+"P" = ["peek newest", "normal"]
+"n" = ["last notice", "normal"]
+# This pane's commands and their output.
 "k" = ["prompt prev", "normal"]
 "j" = ["prompt next", "normal"]
 "y" = ["copy output", "normal"]
+# Ask the AI about it.
 "a" = ["ai", "normal"]
 "i" = ["ai down", "normal"]
 "x" = ["fix last", "normal"]
+# Recall: a command you ran, a folder you were in.
 "r" = ["history", "normal"]
 "d" = ["dirs", "normal"]
-# The pane the newest notice came from; again, the one before.
-"n" = ["last notice", "normal"]
-# Peek: another pane of this session over yours, live, without leaving
-# yours; `i` there sends it one line. `p` picks the pane, `P` takes the
-# one with the newest mark (finished, failed, asking).
-"p" = ["peek", "normal"]
-"P" = ["peek newest", "normal"]
+# How it looks: the rarest, so last.
+"t" = ["themes", "normal"]
 
 # ---- Resize: hjkl / arrows push the divider; stays until Esc / Enter.
 
