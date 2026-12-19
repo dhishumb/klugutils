@@ -20,11 +20,11 @@ use super::{
 use crate::model::{ConnState, ProcessInfo, Protocol};
 use crate::parse::{self, NettopSocket};
 
-fn bsd_info(pid: u32) -> Option<BSDInfo> {
+pub(super) fn bsd_info(pid: u32) -> Option<BSDInfo> {
     pidinfo::<BSDInfo>(pid as i32, 0).ok()
 }
 
-fn c_name(raw: &[std::os::raw::c_char]) -> String {
+pub(super) fn c_name(raw: &[std::os::raw::c_char]) -> String {
     let bytes: Vec<u8> = raw
         .iter()
         .take_while(|c| **c != 0)
@@ -211,25 +211,25 @@ pub fn lsof_listen_sockets() -> Result<Vec<ListenSocket>, String> {
 
 #[repr(C)]
 #[derive(Default)]
-struct VnodeInfo {
-    vi_stat: VInfoStat,
+pub(super) struct VnodeInfo {
+    pub(super) vi_stat: VInfoStat,
     vi_type: libc::c_int,
     vi_pad: libc::c_int,
     vi_fsid: [i32; 2],
 }
 
 #[repr(C)]
-struct VnodeInfoPath {
-    vip_vi: VnodeInfo,
-    vip_path: [std::os::raw::c_char; libc::PATH_MAX as usize],
+pub(super) struct VnodeInfoPath {
+    pub(super) vip_vi: VnodeInfo,
+    pub(super) vip_path: [std::os::raw::c_char; libc::PATH_MAX as usize],
 }
 
 /// `struct vnode_fdinfowithpath` (PROC_PIDFDVNODEPATHINFO), which
 /// libproc-rs does not wrap.
 #[repr(C)]
-struct VnodeFdInfoWithPath {
-    pfi: ProcFileInfo,
-    pvip: VnodeInfoPath,
+pub(super) struct VnodeFdInfoWithPath {
+    pub(super) pfi: ProcFileInfo,
+    pub(super) pvip: VnodeInfoPath,
 }
 
 impl Default for VnodeFdInfoWithPath {

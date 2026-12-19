@@ -864,7 +864,7 @@ fn session_scenes(p: &mut Pass) {
         "reduced-mode Traffic shows the capture banner",
         has_label(
             &h,
-            "Reduced mode: byte counts from socket polling only, no packet contents.",
+            "No packet capture: earwig cannot read this app's traffic directly.",
         ),
     );
     p.check(

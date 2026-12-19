@@ -127,7 +127,8 @@ impl EarwigApp {
                 } else if !s.is_running() {
                     label.push_str(" · ended");
                 }
-                if ui.selectable_label(self.active == i, label).clicked() {
+                let (tone, why) = s.state_tone();
+                if earwig_ui::session_tab(ui, self.active == i, &label, tone, why).clicked() {
                     self.active = i;
                 }
                 if ui

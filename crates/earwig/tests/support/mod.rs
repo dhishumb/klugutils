@@ -1303,6 +1303,7 @@ pub fn logs(pid: u32, n: usize, seed: u64, source: LogSource) -> Vec<LogRecord> 
                 fields: p.fields,
                 format: p.format,
                 raw: p.raw,
+                access: None,
             }
         })
         .collect()
@@ -1370,6 +1371,7 @@ fn worker_logs(pid: u32) -> Vec<LogRecord> {
                 fields: p.fields,
                 format: p.format,
                 raw: p.raw,
+                access: None,
             }
         })
         .collect()
@@ -1410,6 +1412,9 @@ fn export(
         alloc_sites: None,
         exit: None,
         proxy: None,
+        overview: None,
+        tap: None,
+        resources: Vec::new(),
     }
 }
 

@@ -19,6 +19,37 @@ pub enum Tone {
     Bad,
     /// De-emphasised (closed, DEBUG, waiting).
     Muted,
+    /// Accent hues for categories that are neither good nor bad (HTTP
+    /// methods, directions, kinds of service, runtimes).
+    Purple,
+    Teal,
+    Pink,
+}
+
+/// Every tone, for tests and legends.
+pub const ALL_TONES: [Tone; 8] = [
+    Tone::Good,
+    Tone::Info,
+    Tone::Warn,
+    Tone::Bad,
+    Tone::Muted,
+    Tone::Purple,
+    Tone::Teal,
+    Tone::Pink,
+];
+
+/// How strongly a badge's background is tinted with its tone.
+const BADGE_ALPHA_DARK: f32 = 0.11;
+const BADGE_ALPHA_LIGHT: f32 = 0.09;
+
+/// `top` over `bottom` at `alpha`.
+fn blend(bottom: Color32, top: Color32, alpha: f32) -> Color32 {
+    let mix = |b: u8, t: u8| (f32::from(b) * (1.0 - alpha) + f32::from(t) * alpha).round() as u8;
+    Color32::from_rgb(
+        mix(bottom.r(), top.r()),
+        mix(bottom.g(), top.g()),
+        mix(bottom.b(), top.b()),
+    )
 }
 
 impl Tone {
@@ -37,6 +68,18 @@ impl Tone {
         self.color(ui.visuals())
     }
 
+    /// A badge's background: the tone faintly over `under` (the panel,
+    /// or a selected row's highlight). Text on it uses [`Tone::color`]
+    /// (or [`Tone::color_selected`] on a selected row).
+    pub fn badge_fill(self, visuals: &Visuals, under: Color32) -> Color32 {
+        let alpha = if visuals.dark_mode {
+            BADGE_ALPHA_DARK
+        } else {
+            BADGE_ALPHA_LIGHT
+        };
+        blend(under, self.color(visuals), alpha)
+    }
+
     fn shade(self, dark: bool, selected: bool) -> Color32 {
         let rgb = Color32::from_rgb;
         match (dark, selected, self) {
@@ -46,24 +89,36 @@ impl Tone {
             (true, false, Tone::Warn) => rgb(230, 160, 60),
             (true, false, Tone::Bad) => rgb(235, 95, 85),
             (true, false, Tone::Muted) => rgb(140, 140, 140),
+            (true, false, Tone::Purple) => rgb(190, 150, 245),
+            (true, false, Tone::Teal) => rgb(80, 200, 190),
+            (true, false, Tone::Pink) => rgb(240, 135, 195),
             // Dark theme, selected row (dark blue): lighter still.
             (true, true, Tone::Good) => rgb(160, 230, 160),
             (true, true, Tone::Info) => rgb(175, 210, 255),
             (true, true, Tone::Warn) => rgb(255, 200, 110),
             (true, true, Tone::Bad) => rgb(255, 150, 140),
             (true, true, Tone::Muted) => rgb(190, 190, 190),
+            (true, true, Tone::Purple) => rgb(225, 205, 255),
+            (true, true, Tone::Teal) => rgb(160, 240, 230),
+            (true, true, Tone::Pink) => rgb(255, 190, 225),
             // Light theme, white background: dark shades (contrast >= 5:1).
             (false, false, Tone::Good) => rgb(20, 120, 45),
             (false, false, Tone::Info) => rgb(25, 95, 185),
-            (false, false, Tone::Warn) => rgb(165, 90, 0),
+            (false, false, Tone::Warn) => rgb(150, 82, 0),
             (false, false, Tone::Bad) => rgb(190, 30, 30),
             (false, false, Tone::Muted) => rgb(105, 105, 105),
+            (false, false, Tone::Purple) => rgb(120, 55, 180),
+            (false, false, Tone::Teal) => rgb(0, 115, 110),
+            (false, false, Tone::Pink) => rgb(170, 35, 105),
             // Light theme, selected row (light blue): darker still.
             (false, true, Tone::Good) => rgb(10, 85, 30),
             (false, true, Tone::Info) => rgb(10, 55, 135),
             (false, true, Tone::Warn) => rgb(115, 60, 0),
             (false, true, Tone::Bad) => rgb(145, 10, 10),
             (false, true, Tone::Muted) => rgb(60, 60, 60),
+            (false, true, Tone::Purple) => rgb(75, 20, 125),
+            (false, true, Tone::Teal) => rgb(0, 75, 70),
+            (false, true, Tone::Pink) => rgb(120, 10, 70),
         }
     }
 }
@@ -106,7 +161,7 @@ mod tests {
                 over(bg.b(), f.b()),
             );
             let sel = visuals.selection.bg_fill;
-            for t in [Tone::Good, Tone::Info, Tone::Warn, Tone::Bad, Tone::Muted] {
+            for t in ALL_TONES {
                 let c = t.color(&visuals);
                 // WCAG AA for normal text is 4.5; muted text may be a little
                 // fainter on purpose.
@@ -125,6 +180,17 @@ mod tests {
                     visuals.dark_mode,
                     contrast(s, sel)
                 );
+                // Badges: the text on its tinted background, on the panel,
+                // a stripe, and a selected row.
+                for (under, text, min) in [(bg, c, min), (stripe, c, min * 0.9), (sel, s, 3.0)] {
+                    let fill = t.badge_fill(&visuals, under);
+                    assert!(
+                        contrast(text, fill) >= min,
+                        "{t:?} dark={} badge {text:?} on {fill:?}: {:.2}",
+                        visuals.dark_mode,
+                        contrast(text, fill)
+                    );
+                }
             }
         }
     }

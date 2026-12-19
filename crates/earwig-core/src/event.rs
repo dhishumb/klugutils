@@ -20,6 +20,7 @@ use crate::model::{
     AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, Millis, ProcessInfo,
     ProfileSample,
 };
+use crate::overview::ProcessOverview;
 
 /// Version of the JSON event schema. Bumped on any breaking change.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -131,10 +132,49 @@ pub enum Event {
     AllocSites(Box<AllocSites>),
     /// The HTTPS proxy's state; replaces the previous one.
     Proxy(ProxyStatus),
+    /// What the process is: executable, arguments, working directory,
+    /// where its output goes, resources, listening ports, runtime and
+    /// project. Sent at start, when something other than the resource
+    /// figures changes, and about every 10 s; replaces the previous one.
+    /// Environment values are never included (names only).
+    Overview(Box<ProcessOverview>),
+    /// The inbound tap's state (see [`crate::Session::start_tap`]); replaces the
+    /// previous one.
+    Tap(TapStatus),
+}
+
+/// State of a session's inbound tap: a port on 127.0.0.1 that forwards
+/// to the app's listening port and decodes what passes (see
+/// [`crate::Session::start_tap`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct TapStatus {
+    pub running: bool,
+    /// Where clients should send requests: `127.0.0.1:PORT`.
+    pub listen: Option<String>,
+    /// The app's address the tap forwards to: `127.0.0.1:8000`.
+    pub upstream: Option<String>,
+    /// Client connections accepted.
+    pub connections: u64,
+    /// Requests decoded.
+    pub requests: u64,
+    /// Why it is not running, when it failed or stopped.
+    pub error: Option<String>,
+}
+
+impl TapStatus {
+    /// `http://127.0.0.1:PORT`, while running.
+    pub fn url(&self) -> Option<String> {
+        self.listen
+            .as_ref()
+            .filter(|_| self.running)
+            .map(|a| format!("http://{a}"))
+    }
 }
 
 /// Every `type` tag this version knows.
-const KNOWN_TYPES: [&str; 12] = [
+const KNOWN_TYPES: [&str; 14] = [
     "started",
     "connection",
     "log",
@@ -147,6 +187,8 @@ const KNOWN_TYPES: [&str; 12] = [
     "leaks",
     "alloc_sites",
     "proxy",
+    "overview",
+    "tap",
 ];
 
 /// Deserialize an event, mapping a `type` this version does not know to
@@ -179,6 +221,8 @@ impl Event {
             Event::Leaks(_) => "leaks",
             Event::AllocSites(_) => "alloc_sites",
             Event::Proxy(_) => "proxy",
+            Event::Overview(_) => "overview",
+            Event::Tap(_) => "tap",
         }
     }
 }

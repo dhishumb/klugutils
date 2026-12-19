@@ -61,6 +61,7 @@ fn log(id: u64, level: Level, msg: &str) -> LogRecord {
         fields: BTreeMap::new(),
         format: LineFormat::Text,
         raw: msg.into(),
+        access: None,
     }
 }
 
@@ -301,6 +302,9 @@ fn profiled_session() -> Session {
         ),
         exit: None,
         proxy: None,
+        overview: None,
+        tap: None,
+        resources: Vec::new(),
     })
 }
 
@@ -537,6 +541,9 @@ fn traffic_details_show_http2_grpc_and_decryption() {
         alloc_sites: None,
         exit: None,
         proxy: None,
+        overview: None,
+        tap: None,
+        resources: Vec::new(),
     });
     let mut view = SessionView::new(s);
     view.tab = Tab::Traffic;

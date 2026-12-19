@@ -1,6 +1,7 @@
 //! Ready-made views: the listener picker and a session's tabs.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,24 +11,20 @@ use earwig_core::table::{clock, clock_secs, date_time, human_bytes, human_durati
 use earwig_core::{
     Capabilities, ConnColumn, ConnState, Connection, Envelope, Event, Feature, Flow, FlowColumn,
     FlowKind, GrpcCall, GrpcMessage, HttpMessage, Level, Listener, LogColumn, LogRecord, Mode,
-    Notice, NoticeLevel, ProxyStatus, Recorded, Session, list_listeners,
+    Notice, NoticeLevel, ProxyStatus, Recorded, Session, TapStatus, list_listeners,
 };
 use egui::{RichText, TextEdit, Ui};
 
+use crate::actions::{
+    CaptureFlow, RestartFlow, RestartOutcome, SessionAction, logs_explainer, reduced_banner,
+};
+pub use crate::badge::level_tone;
+use crate::badge::{direction_tone, method_tone, service_tone, status_tone};
+use crate::console::ConsoleView;
+use crate::overview::OverviewView;
 use crate::profile::ProfileView;
 use crate::table::{TableStyle, TableView};
 use crate::theme::Tone;
-
-/// Tone for a log level.
-pub fn level_tone(level: Level) -> Option<Tone> {
-    match level {
-        Level::Fatal | Level::Error => Some(Tone::Bad),
-        Level::Warn => Some(Tone::Warn),
-        Level::Info | Level::Notice => Some(Tone::Good),
-        Level::Debug | Level::Trace => Some(Tone::Muted),
-        Level::Unknown => None,
-    }
-}
 
 fn conn_tone(c: &Connection, col: ConnColumn) -> Option<Tone> {
     match col {
@@ -37,11 +34,7 @@ fn conn_tone(c: &Connection, col: ConnColumn) -> Option<Tone> {
             ConnState::CloseWait | ConnState::FinWait1 | ConnState::FinWait2 => Some(Tone::Warn),
             _ => None,
         },
-        ConnColumn::Service => c
-            .service
-            .as_ref()
-            .filter(|s| s.category == earwig_core::ServiceCategory::Aws)
-            .map(|_| Tone::Warn),
+        ConnColumn::Service => c.service.as_ref().and_then(service_tone),
         _ if c.state == ConnState::Closed => Some(Tone::Muted),
         _ => None,
     }
@@ -91,20 +84,26 @@ fn log_details(l: &LogRecord) -> String {
             s.push_str(&format!("  {k} = {v}\n"));
         }
     }
+    if let Some(a) = &l.access {
+        s.push_str(&format!(
+            "\nrequest (from the {} access log):\n  client  {}\n  method  {}\n  path    {}\n  status  {}\n",
+            a.format,
+            a.client.as_deref().unwrap_or("-"),
+            a.method,
+            a.path,
+            a.status.map(|x| x.to_string()).unwrap_or_else(|| "-".into()),
+        ));
+        if let Some(b) = a.bytes {
+            s.push_str(&format!("  bytes   {b}\n"));
+        }
+        if let Some(us) = a.duration_us {
+            s.push_str(&format!("  time    {:.1} ms\n", us as f64 / 1000.0));
+        }
+    }
     if l.raw.trim() != l.message.trim() {
         s.push_str(&format!("\nraw line:\n{}\n", l.raw));
     }
     s
-}
-
-fn status_tone(status: u16) -> Option<Tone> {
-    match status {
-        200..=299 => Some(Tone::Good),
-        300..=399 => Some(Tone::Info),
-        400..=499 => Some(Tone::Warn),
-        500..=599 => Some(Tone::Bad),
-        _ => None,
-    }
 }
 
 fn flow_tone(f: &Flow, col: FlowColumn) -> Option<Tone> {
@@ -123,16 +122,35 @@ fn flow_tone(f: &Flow, col: FlowColumn) -> Option<Tone> {
                 .and_then(status_tone)
                 .or_else(|| f.note.as_ref().map(|_| Tone::Warn)),
         },
-        FlowColumn::Kind => match f.kind {
-            FlowKind::Http | FlowKind::Http2 | FlowKind::Grpc => Some(Tone::Info),
-            FlowKind::Tls => Some(Tone::Good),
-            _ => None,
+        // Direction: in teal, out purple; rows from the access log muted.
+        FlowColumn::Kind if f.kind == FlowKind::AccessLog => Some(Tone::Muted),
+        FlowColumn::Kind => Some(direction_tone(f.direction)),
+        FlowColumn::Service => f.service.as_ref().and_then(service_tone),
+        _ => None,
+    }
+}
+
+/// Method and status as badges.
+fn flow_badge(f: &Flow, col: FlowColumn) -> Option<(Tone, usize)> {
+    match col {
+        FlowColumn::Request if f.kind.is_http() => {
+            let m = f.http.as_ref()?.method.as_deref()?;
+            Some((method_tone(m), m.len()))
+        }
+        FlowColumn::Status => match &f.grpc {
+            Some(g) if g.status.is_some() => Some((
+                if g.status == Some(0) {
+                    Tone::Good
+                } else {
+                    Tone::Bad
+                },
+                usize::MAX,
+            )),
+            _ => {
+                let st = f.response.as_ref()?.status?;
+                Some((status_tone(st)?, usize::MAX))
+            }
         },
-        FlowColumn::Service => f
-            .service
-            .as_ref()
-            .filter(|s| s.category == earwig_core::ServiceCategory::Aws)
-            .map(|_| Tone::Warn),
         _ => None,
     }
 }
@@ -358,6 +376,7 @@ pub fn flows_table() -> TableView<Flow> {
             streaming: true,
         },
     )
+    .with_badges(flow_badge)
 }
 
 /// A connections table with earwig's default columns and colours.
@@ -384,6 +403,12 @@ pub fn logs_table() -> TableView<LogRecord> {
             color: |l: &LogRecord, c| match c {
                 LogColumn::Level => level_tone(l.level),
                 LogColumn::Message if l.level >= Level::Error => Some(Tone::Bad),
+                // Access-log lines: coloured by their status.
+                LogColumn::Message => l
+                    .access
+                    .as_ref()
+                    .and_then(|a| a.status)
+                    .and_then(status_tone),
                 _ => None,
             },
             details: log_details,
@@ -392,6 +417,10 @@ pub fn logs_table() -> TableView<LogRecord> {
             streaming: true,
         },
     )
+    .with_badges(|l: &LogRecord, c| match c {
+        LogColumn::Level => level_tone(l.level).map(|t| (t, usize::MAX)),
+        _ => None,
+    })
 }
 
 /// A centred title and explanation, for an empty view.
@@ -713,13 +742,14 @@ impl ListenerPicker {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
+    Overview,
     Traffic,
     Connections,
     Logs,
     Profile,
 }
 
-/// One session's tabs: Traffic, Connections, Logs, Profile.
+/// One session's tabs: Overview, Traffic, Connections, Logs, Profile.
 pub struct SessionView {
     session: Session,
     events: Receiver<Envelope>,
@@ -742,6 +772,24 @@ pub struct SessionView {
     export_path: String,
     export_status: Option<(bool, String)>,
     proxy: Option<ProxyStatus>,
+    overview: OverviewView,
+    tap: Option<TapStatus>,
+    /// Logs as a console (launched programs) rather than a table.
+    pub logs_console: bool,
+    console: ConsoleView,
+    /// Reduced mode: show polled connections instead of request rows.
+    show_polled: bool,
+    /// Traffic rows that came from the app's access log.
+    access_rows: usize,
+    restart: RestartFlow,
+    capture: CaptureFlow,
+    admin: Arc<dyn earwig_core::admin::AdminRunner + Send + Sync>,
+    /// The result of the last action (tap, restart), when it failed.
+    action_error: Option<String>,
+    /// Options for a restarted program's session.
+    restart_opts: earwig_core::SessionOptions,
+    /// An overview event arrived (recordings: the export had one).
+    has_overview: bool,
 }
 
 impl SessionView {
@@ -749,18 +797,29 @@ impl SessionView {
         let events = session.subscribe();
         let info = session.info();
         let recorded = session.recorded();
+        let is_recorded = recorded.is_some();
         let mut polled = flows_table();
         // Polled sockets have no request or status.
         polled.set_hidden_columns(&[FlowColumn::Request, FlowColumn::Status]);
+        let tab = if recorded.is_some() {
+            if info.capabilities.mode == Mode::Full {
+                Tab::Traffic
+            } else {
+                Tab::Connections
+            }
+        } else if info.launched {
+            Tab::Logs
+        } else if info.process.pid == 0 {
+            // The proxy-only session watches no process.
+            Tab::Traffic
+        } else {
+            Tab::Overview
+        };
         let mut v = SessionView {
             title: format!("{} ({})", info.process.name, info.process.pid),
             session,
             events,
-            tab: if info.capabilities.mode == Mode::Full {
-                Tab::Traffic
-            } else {
-                Tab::Connections
-            },
+            tab,
             mode: info.capabilities.mode,
             connections: connections_table(),
             traffic: flows_table(),
@@ -774,6 +833,19 @@ impl SessionView {
             export_path: default_export_path(&session_file_name(&info)),
             export_status: None,
             proxy: None,
+            overview: OverviewView::default(),
+            tap: None,
+            // Live launched programs: a console; recordings: the table.
+            logs_console: info.launched && !is_recorded,
+            console: ConsoleView::default(),
+            show_polled: false,
+            access_rows: 0,
+            restart: RestartFlow::default(),
+            capture: CaptureFlow::default(),
+            admin: Arc::new(earwig_core::admin::Osascript),
+            action_error: None,
+            restart_opts: earwig_core::SessionOptions::default(),
+            has_overview: false,
         };
         if v.recorded.is_some() {
             v.set_recorded();
@@ -791,6 +863,55 @@ impl SessionView {
     /// The session's HTTPS proxy status, when it has one.
     pub fn proxy(&self) -> Option<&ProxyStatus> {
         self.proxy.as_ref()
+    }
+
+    /// The inbound tap's last status.
+    pub fn tap(&self) -> Option<&TapStatus> {
+        self.tap.as_ref()
+    }
+
+    /// Who shows macOS's administrator prompt for "Enable full capture"
+    /// (tests give a fake one).
+    pub fn set_admin_runner(&mut self, r: Arc<dyn earwig_core::admin::AdminRunner + Send + Sync>) {
+        self.admin = r;
+    }
+
+    /// Session options for the program "Restart under earwig" starts.
+    pub fn set_restart_options(&mut self, o: earwig_core::SessionOptions) {
+        self.restart_opts = o;
+    }
+
+    /// Open the restart dialog with a given plan (demos, screenshots).
+    #[doc(hidden)]
+    pub fn open_restart_dialog(&mut self, plan: earwig_core::RestartPlan, decrypt: bool) {
+        self.restart.open_with(plan, decrypt);
+    }
+
+    /// Open the enable-capture dialog.
+    pub fn open_capture_dialog(&mut self) {
+        self.capture.open();
+    }
+
+    /// A dialog (restart, enable capture) is open.
+    pub fn dialog_open(&self) -> bool {
+        self.restart.is_open() || self.capture.is_open()
+    }
+
+    /// The colour of this session's tab dot: running green, ended
+    /// muted (red when it failed), recorded blue.
+    pub fn state_tone(&self) -> (Tone, &'static str) {
+        if self.recorded.is_some() {
+            return (Tone::Info, "recorded session");
+        }
+        if !self.ended {
+            return (Tone::Good, "running");
+        }
+        match self.session.exit_info() {
+            Some(x) if x.code == Some(0) => (Tone::Muted, "exited"),
+            Some(x) if x.code.is_none() && x.signal.is_none() => (Tone::Muted, "ended"),
+            Some(_) => (Tone::Bad, "exited with an error"),
+            None => (Tone::Muted, "ended"),
+        }
     }
 
     /// The Profile tab's state (profiles, heap, leaks received so far).
@@ -856,8 +977,18 @@ impl SessionView {
                     }
                     self.connections.push(c)
                 }
-                Event::Flow(f) => self.traffic.push(*f),
-                Event::Log(l) => self.logs.push(l),
+                Event::Flow(f) => {
+                    if f.kind == FlowKind::AccessLog {
+                        self.access_rows += 1;
+                    }
+                    self.traffic.push(*f)
+                }
+                Event::Log(l) => {
+                    self.console.push(l.clone());
+                    self.logs.push(l)
+                }
+                Event::Tap(t) => self.tap = Some(t),
+                Event::Overview(_) => self.has_overview = true,
                 Event::Notice(n) => {
                     if self.notices.len() > 50 {
                         self.notices.remove(0);
@@ -995,12 +1126,148 @@ impl SessionView {
         }
     }
 
+    /// Do what a banner or dialog asked for.
+    fn act(&mut self, a: SessionAction) {
+        self.action_error = None;
+        match a {
+            SessionAction::Restart => self.restart.open(&self.session, false),
+            SessionAction::RestartDecrypting => self.restart.open(&self.session, true),
+            SessionAction::StartTap => {
+                if let Err(e) = self.session.start_tap(None, None) {
+                    self.action_error = Some(format!("tap not started: {e}"));
+                }
+            }
+            SessionAction::StopTap => self.session.stop_tap(),
+            SessionAction::EnableCapture => self.capture.open(),
+        }
+    }
+
+    /// The restarted program's session replaces this one, in place.
+    fn replace_session(&mut self, s: Session) {
+        let admin = Arc::clone(&self.admin);
+        let opts = self.restart_opts.clone();
+        *self = SessionView::new(s);
+        self.admin = admin;
+        self.restart_opts = opts;
+        self.tab = Tab::Logs;
+    }
+
+    fn logs_tab(&mut self, ui: &mut Ui, info: &earwig_core::SessionInfo, live: bool) {
+        let attached = !info.launched && self.recorded.is_none();
+        let mut action = None;
+        if attached && let Some(o) = self.overview.latest(&self.session).cloned() {
+            let mut unified = live.then(|| self.session.unified_log_running());
+            let before = unified;
+            action = logs_explainer(ui, &o, !self.logs.is_empty(), live, &mut unified);
+            if unified != before {
+                match unified {
+                    Some(true) => {
+                        if let Err(e) = self.session.start_unified_log() {
+                            self.action_error = Some(e.to_string());
+                        }
+                    }
+                    _ => self.session.stop_unified_log(),
+                }
+            }
+            let unreadable = [&o.process.stdout, &o.process.stderr].iter().any(|s| {
+                matches!(
+                    s.kind,
+                    earwig_core::StreamKind::Terminal
+                        | earwig_core::StreamKind::Pipe
+                        | earwig_core::StreamKind::Null
+                )
+            });
+            if unreadable && self.logs.is_empty() {
+                // The explanation is the content: no empty table under it.
+                if let Some(a) = action {
+                    self.act(a);
+                }
+                return;
+            }
+            ui.add_space(4.0);
+        }
+        if let Some(a) = action {
+            self.act(a);
+        }
+        if self.logs_console {
+            let mut table = false;
+            self.console.show(ui, |ui| {
+                if ui
+                    .small_button("Table")
+                    .on_hover_text("sortable, filterable table of the same lines")
+                    .clicked()
+                {
+                    table = true;
+                }
+            });
+            if table {
+                self.logs_console = false;
+            }
+        } else {
+            if ui
+                .small_button("Console view")
+                .on_hover_text("the lines as a console: newest at the bottom, requests highlighted")
+                .clicked()
+            {
+                self.logs_console = true;
+            }
+            self.logs.show(ui, "logs");
+        }
+    }
+
+    fn traffic_tab(&mut self, ui: &mut Ui, info: &earwig_core::SessionInfo, live: bool) {
+        match self.mode {
+            Mode::Full => self.traffic.show(ui, "traffic"),
+            // Without capture, the proxy's decrypted flows are the
+            // traffic.
+            Mode::Reduced if self.proxy.is_some() => {
+                ui.label(
+                    RichText::new(
+                        "Reduced mode: showing traffic through earwig's HTTPS proxy only \
+                         (no packet capture).",
+                    )
+                    .color(Tone::Warn.of(ui)),
+                );
+                self.traffic.show(ui, "traffic");
+            }
+            Mode::Reduced => {
+                if let Some(a) =
+                    reduced_banner(ui, self.access_rows, self.tap.as_ref(), info.launched, live)
+                {
+                    self.act(a);
+                }
+                ui.add_space(4.0);
+                if !self.traffic.is_empty() {
+                    ui.checkbox(&mut self.show_polled, "Show polled connections instead")
+                        .on_hover_text(
+                            "the sockets socket polling saw (addresses and byte counts), \
+                             instead of the requests",
+                        );
+                }
+                if self.traffic.is_empty() || self.show_polled {
+                    self.polled.show(ui, "traffic-polled");
+                } else {
+                    self.traffic.show(ui, "traffic");
+                }
+            }
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
         self.pump();
         let info = self.session.info();
+        let live = self.recorded.is_none() && !self.ended && info.process.pid != 0;
         self.header(ui, &info);
+        if let Some(e) = &self.action_error {
+            ui.label(RichText::new(e).color(Tone::Bad.of(ui)));
+        }
         ui.horizontal_wrapped(|ui| {
-            for (t, name) in [
+            let mut tabs = Vec::new();
+            // Recordings from before the Overview existed have none.
+            if info.process.pid != 0 && (self.recorded.is_none() || self.has_overview) {
+                tabs.push((Tab::Overview, "Overview".to_string()));
+            }
+            tabs.extend([
                 (
                     Tab::Traffic,
                     if self.mode == Mode::Full || !self.traffic.is_empty() {
@@ -1021,36 +1288,38 @@ impl SessionView {
                         n => format!("Profile ({n})"),
                     },
                 ),
-            ] {
+            ]);
+            for (t, name) in tabs {
                 ui.selectable_value(&mut self.tab, t, name);
             }
         });
         ui.separator();
         match self.tab {
-            Tab::Traffic => match self.mode {
-                Mode::Full => self.traffic.show(ui, "traffic"),
-                // Without capture, the proxy's decrypted flows are the
-                // traffic.
-                Mode::Reduced if self.proxy.is_some() => {
-                    ui.label(
-                        RichText::new(
-                            "Reduced mode: showing traffic through earwig's HTTPS proxy only \
-                             (no packet capture).",
-                        )
-                        .color(Tone::Warn.of(ui)),
-                    );
-                    self.traffic.show(ui, "traffic");
+            Tab::Overview => {
+                let reduced = self.mode == Mode::Reduced;
+                if let Some(a) = self.overview.show(
+                    ui,
+                    &self.session,
+                    live,
+                    info.launched,
+                    reduced,
+                    self.tap.as_ref(),
+                ) {
+                    self.act(a);
                 }
-                Mode::Reduced => {
-                    capture_banner(ui, &info.capabilities);
-                    ui.add_space(4.0);
-                    self.polled.show(ui, "traffic-polled");
-                }
-            },
+            }
+            Tab::Traffic => self.traffic_tab(ui, &info, live),
             Tab::Connections => self.connections.show(ui, "connections"),
-            Tab::Logs => self.logs.show(ui, "logs"),
+            Tab::Logs => self.logs_tab(ui, &info, live),
             Tab::Profile => self.profile.show(ui, &self.session),
         }
+        // Dialogs float above the tabs.
+        let opts = self.restart_opts.clone();
+        if let RestartOutcome::Restarted(s) = self.restart.show(ui, opts) {
+            self.replace_session(*s);
+        }
+        let runner = Arc::clone(&self.admin);
+        self.capture.show(ui, &runner);
     }
 }
 

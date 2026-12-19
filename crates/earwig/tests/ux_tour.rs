@@ -1,0 +1,889 @@
+//! Screenshot tour of the Overview tab, the Logs explanations, the restart
+//! and enable-capture dialogs, the launched-program console, request rows
+//! from access logs, the reduced-mode banner, the running tap and the
+//! coloured tabs and badges: the real app shell driven headlessly with
+//! egui_kittest, rendered with wgpu to PNG files.
+//!
+//! ```sh
+//! cargo test -p earwig --test ux_tour -- --nocapture
+//! ```
+//!
+//! Writes `target/ux-tour/*.png` and `assertions.txt`. The sessions are
+//! demo sessions ([`Session::open_demo`]): they look live but watch no
+//! process, and refuse every action on one (restart, tap, environment),
+//! so clicking those buttons shows the refusal. "Enable full capture" runs
+//! with a fake administrator prompt that only records the call.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use earwig::app::tour::Shell;
+use earwig_core::admin::AdminRunner;
+use earwig_core::overview::{ProcArgs, ProcBrief, ProcessOverview, ResourceSample};
+use earwig_core::{LogRecord, LogSource, RestartPlan, Session, SessionExport, TapStatus, logparse};
+use earwig_ui::{ListenerPicker, SessionView, Tab};
+use egui::accesskit::Role;
+use egui::{Theme, Vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::{AccessKitNode, NodeT, Queryable};
+use serde_json::json;
+
+type H = Harness<'static, Shell>;
+
+const BASE: u64 = support::BASE;
+
+fn out_dir() -> PathBuf {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ux-tour");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.canonicalize().unwrap();
+    for e in std::fs::read_dir(&dir).unwrap().flatten() {
+        if e.path().extension().is_some_and(|x| x == "png") {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+    }
+    dir
+}
+
+// ---------------------------------------------------------------- data
+
+/// Pids above macOS's largest (99998): no real process has them.
+const PY_PID: u32 = 100_101;
+const WEB_PID: u32 = 100_201;
+const RUST_PID: u32 = 100_301;
+const PG_PID: u32 = 100_401;
+
+fn brief(pid: u32, ppid: u32, name: &str, command: &str) -> serde_json::Value {
+    json!({"pid": pid, "ppid": ppid, "name": name, "command": command, "uid": 501, "pgid": PY_PID - 1})
+}
+
+fn history(n: u64, cpu: impl Fn(u64) -> u32, mem: impl Fn(u64) -> u64) -> Vec<ResourceSample> {
+    (0..n)
+        .map(|i| {
+            serde_json::from_value(json!({
+                "ts_ms": BASE + i * 1000,
+                "cpu_tenths": cpu(i),
+                "cpu_time_ms": 1200 + i * 9,
+                "footprint_bytes": mem(i),
+                "resident_bytes": mem(i) + 14_000_000,
+                "threads": 6, "open_files": 11, "sockets": 3,
+            }))
+            .unwrap()
+        })
+        .collect()
+}
+
+fn overview(v: serde_json::Value) -> ProcessOverview {
+    serde_json::from_value(v).expect("overview fixture")
+}
+
+fn env_names() -> serde_json::Value {
+    json!([
+        "HOME",
+        "LANG",
+        "LOGNAME",
+        "OPENAI_API_KEY",
+        "PATH",
+        "PWD",
+        "SHELL",
+        "SHLVL",
+        "TERM",
+        "TERM_PROGRAM",
+        "TMPDIR",
+        "USER",
+        "UV",
+        "VIRTUAL_ENV",
+        "XPC_FLAGS",
+        "__CF_USER_TEXT_ENCODING"
+    ])
+}
+
+/// The user's case: a FastAPI app started with `uv run server.py` in a
+/// terminal, attached in reduced mode. Output on the terminal.
+fn python_app() -> SessionExport {
+    let mut e = support::empty_session();
+    e.info.process.pid = PY_PID;
+    e.info.process.name = "python3.13".into();
+    e.info.process.command = ".venv/bin/python3 server.py".into();
+    e.info.session = format!("{PY_PID}-{BASE}");
+    let tty = json!({"kind": "terminal", "path": "/dev/ttys012"});
+    e.overview = Some(overview(json!({
+        "ts_ms": BASE + 120_000,
+        "process": {
+            "pid": PY_PID, "name": "python3.13",
+            "parent": brief(PY_PID - 1, 4100, "uv", "uv run server.py"),
+            "user": "dev", "uid": 501,
+            "executable": "/Users/dev/.local/share/uv/python/cpython-3.13.5-macos-aarch64-none/bin/python3.13",
+            "argv": [".venv/bin/python3", "server.py"],
+            "cwd": "/Users/dev/source/python/apiserver",
+            "started_ms": BASE, "state": "sleeping",
+            "stdin": tty, "stdout": tty, "stderr": tty, "tty": "/dev/ttys012",
+            "pgid": PY_PID - 1,
+            "lineage": [brief(PY_PID - 1, 4100, "uv", "uv run server.py"), brief(4100, 4000, "zsh", "-zsh")],
+        },
+        "resources": {"ts_ms": BASE + 119_000, "cpu_tenths": 3, "cpu_time_ms": 2350,
+                      "resident_bytes": 56_200_000, "footprint_bytes": 40_200_000,
+                      "threads": 6, "open_files": 11, "sockets": 3},
+        "network": {"listening": [{"port": 8000, "address": "127.0.0.1", "pid": PY_PID}],
+                    "inbound_open": 1, "outbound_open": 2,
+                    "top_remotes": [
+                        {"name": "dynamodb.us-west-2.amazonaws.com:443", "service": "AWS DynamoDB (us-west-2)", "connections": 2},
+                        {"name": "localhost:53012", "connections": 1}]},
+        "code": {
+            "runtime": {"kind": "python", "version": "3.13.5",
+                        "interpreter": "/Users/dev/.local/share/uv/python/cpython-3.13.5-macos-aarch64-none/bin/python3.13",
+                        "venv": "/Users/dev/source/python/apiserver/.venv"},
+            "frameworks": ["uvicorn", "fastapi"],
+            "project": {"root": "/Users/dev/source/python/apiserver", "name": "apiserver",
+                        "markers": ["pyproject.toml", "uv.lock"],
+                        "git": {"branch": "main", "commit": "4e1c9a2", "dirty": true,
+                                "root": "/Users/dev/source/python/apiserver"}},
+            "entry": "server.py",
+            "source_files": ["server.py", "app/routes.py", "app/models.py"],
+            "source_note": "Python: only the files it holds open are listed (modules already imported are not)",
+        },
+        "env": {"names": env_names()},
+    })));
+    // A CPU bump two thirds in, memory creeping up.
+    e.resources = history(
+        120,
+        |i| {
+            if (70..80).contains(&i) {
+                180 + (i as u32 % 5) * 40
+            } else {
+                2 + (i as u32 % 4)
+            }
+        },
+        |i| 38_000_000 + i * 18_000,
+    );
+    e
+}
+
+fn log(id: u64, pid: u32, ts: u64, line: &str, stderr: bool) -> LogRecord {
+    let p = logparse::parse_line(line);
+    // As a live session does: the message, else the whole line.
+    let access = logparse::parse_access(&p.message).or_else(|| logparse::parse_access(&p.raw));
+    LogRecord {
+        id,
+        pid,
+        ts_ms: p.ts_ms.unwrap_or(ts),
+        level: p.level,
+        source: if stderr {
+            LogSource::Stderr
+        } else {
+            LogSource::Stdout
+        },
+        target: p.target,
+        message: p.message,
+        fields: p.fields,
+        format: p.format,
+        raw: p.raw,
+        access,
+    }
+}
+
+/// A program started under earwig (reduced mode): its output is read, the
+/// uvicorn access lines become request rows, and a tap is running.
+fn launched_app() -> SessionExport {
+    let mut e = support::empty_session();
+    e.info.process.pid = WEB_PID;
+    e.info.process.name = "uvicorn".into();
+    e.info.process.command = "uv run uvicorn shop.main:app --port 8000 --reload".into();
+    e.info.launched = true;
+    e.info.session = format!("{WEB_PID}-{BASE}");
+    let lines: &[(&str, bool)] = &[
+        (
+            "INFO:     Will watch for changes in these directories: ['/Users/dev/shop']",
+            true,
+        ),
+        (
+            "INFO:     Uvicorn running on http://127.0.0.1:8000 (Press CTRL+C to quit)",
+            true,
+        ),
+        (
+            "INFO:     Started reloader process [100200] using WatchFiles",
+            true,
+        ),
+        ("INFO:     Started server process [100201]", true),
+        ("INFO:     Waiting for application startup.", true),
+        ("INFO:     Application startup complete.", true),
+        (
+            "INFO:     127.0.0.1:53012 - \"GET /api/items HTTP/1.1\" 200 OK",
+            false,
+        ),
+        (
+            "INFO:     127.0.0.1:53012 - \"GET /api/items/42 HTTP/1.1\" 200 OK",
+            false,
+        ),
+        (
+            "INFO:     127.0.0.1:53014 - \"POST /api/orders HTTP/1.1\" 201 Created",
+            false,
+        ),
+        (
+            "WARNING:  slow query: SELECT * FROM orders WHERE customer_id = $1 (412 ms)",
+            true,
+        ),
+        (
+            "INFO:     127.0.0.1:53014 - \"GET /api/orders/1042 HTTP/1.1\" 404 Not Found",
+            false,
+        ),
+        (
+            "INFO:     127.0.0.1:53016 - \"DELETE /api/cart/7 HTTP/1.1\" 204 No Content",
+            false,
+        ),
+        (
+            "INFO:     127.0.0.1:53016 - \"PATCH /api/cart/7 HTTP/1.1\" 422 Unprocessable Entity",
+            false,
+        ),
+        ("ERROR:    Exception in ASGI application", true),
+        ("Traceback (most recent call last):", true),
+        (
+            "  File \"/Users/dev/shop/shop/main.py\", line 88, in checkout",
+            true,
+        ),
+        ("KeyError: 'payment_method'", true),
+        (
+            "INFO:     127.0.0.1:53018 - \"POST /api/checkout HTTP/1.1\" 500 Internal Server Error",
+            false,
+        ),
+        (
+            "INFO:     127.0.0.1:53020 - \"GET /healthz HTTP/1.1\" 200 OK",
+            false,
+        ),
+        (
+            "INFO:     127.0.0.1:53022 - \"GET /api/items?page=2 HTTP/1.1\" 200 OK",
+            false,
+        ),
+    ];
+    e.logs = lines
+        .iter()
+        .enumerate()
+        .map(|(i, (l, err))| log(i as u64 + 1, WEB_PID, BASE + i as u64 * 1_700, l, *err))
+        .collect();
+    e.tap = Some(
+        serde_json::from_value::<TapStatus>(json!({
+            "running": true, "listen": "127.0.0.1:52811", "upstream": "127.0.0.1:8000",
+            "connections": 3, "requests": 7
+        }))
+        .unwrap(),
+    );
+    let pipe = json!({"kind": "pipe", "peer": {"pid": 77001, "ppid": 1, "name": "earwig", "command": "earwig"}});
+    e.overview = Some(overview(json!({
+        "ts_ms": BASE + 60_000,
+        "process": {
+            "pid": WEB_PID, "name": "uv", "user": "dev", "uid": 501,
+            "argv": ["uv", "run", "uvicorn", "shop.main:app", "--port", "8000", "--reload"],
+            "cwd": "/Users/dev/shop", "started_ms": BASE, "state": "sleeping",
+            "stdin": {"kind": "null", "path": "/dev/null"}, "stdout": pipe, "stderr": pipe,
+            "children": [brief(WEB_PID + 1, WEB_PID, "python3.12", "python3.12 -m uvicorn shop.main:app --port 8000 --reload")],
+        },
+        "resources": {"ts_ms": BASE + 59_000, "cpu_tenths": 12, "cpu_time_ms": 800,
+                      "resident_bytes": 18_000_000, "footprint_bytes": 9_000_000,
+                      "threads": 4, "open_files": 9, "sockets": 0},
+        "network": {"listening": [{"port": 8000, "address": "127.0.0.1", "pid": WEB_PID + 1}]},
+        "code": {"runtime": {"kind": "python", "version": "3.12.8"}, "frameworks": ["uvicorn", "fastapi"],
+                 "project": {"root": "/Users/dev/shop", "name": "shop", "markers": ["pyproject.toml"],
+                             "git": {"branch": "checkout-fix", "commit": "b81f03d", "dirty": false}},
+                 "entry": "shop.main:app"},
+        "env": {"names": env_names()},
+    })));
+    e.resources = history(60, |i| 5 + (i as u32 * 7) % 30, |i| 9_000_000 + i * 50_000);
+    e
+}
+
+/// A native Rust binary with packet capture: symbols, a project, git.
+fn rust_app() -> SessionExport {
+    let mut e = support::empty_session();
+    e.info.process.pid = RUST_PID;
+    e.info.process.name = "orders-api".into();
+    e.info.process.command = "target/debug/orders-api --config config/dev.toml".into();
+    e.info.capabilities = support::full_caps();
+    e.info.session = format!("{RUST_PID}-{BASE}");
+    let file = json!({"kind": "file", "path": "/Users/dev/shop/logs/orders-api.log"});
+    e.overview = Some(overview(json!({
+        "ts_ms": BASE + 30_000,
+        "process": {
+            "pid": RUST_PID, "name": "orders-api", "user": "dev", "uid": 501,
+            "parent": brief(4300, 4000, "cargo", "cargo watch -x run"),
+            "executable": "/Users/dev/shop/target/debug/orders-api",
+            "argv": ["target/debug/orders-api", "--config", "config/dev.toml"],
+            "cwd": "/Users/dev/shop", "started_ms": BASE, "state": "running",
+            "stdin": {"kind": "null", "path": "/dev/null"}, "stdout": file, "stderr": file,
+        },
+        "resources": {"ts_ms": BASE + 29_000, "cpu_tenths": 241, "cpu_time_ms": 15_400,
+                      "resident_bytes": 210_000_000, "footprint_bytes": 182_000_000,
+                      "threads": 18, "open_files": 41, "sockets": 22},
+        "network": {"listening": [{"port": 8080, "address": "0.0.0.0", "pid": RUST_PID},
+                                  {"port": 9100, "address": "127.0.0.1", "pid": RUST_PID}],
+                    "inbound_open": 6, "outbound_open": 14,
+                    "top_remotes": [
+                        {"name": "db.internal:5432", "service": "Postgres", "connections": 8},
+                        {"name": "s3.us-east-1.amazonaws.com:443", "service": "AWS S3 (us-east-1)", "connections": 3},
+                        {"name": "cache.internal:6379", "service": "Redis", "connections": 3}]},
+        "code": {
+            "runtime": {"kind": "rust", "version": "rustc 1.92.0"},
+            "frameworks": ["axum", "tokio"],
+            "project": {"root": "/Users/dev/shop", "name": "orders-api", "markers": ["Cargo.toml", "Cargo.lock"],
+                        "git": {"branch": "main", "commit": "9d2e6f1", "dirty": false}},
+            "symbols": {"symbols": 48211, "dwarf_in_binary": false,
+                        "dsym": "/Users/dev/shop/target/debug/orders-api.dSYM",
+                        "summary": "48211 symbols; debug info in orders-api.dSYM (file and line numbers in profiles)"},
+            "source_files": [],
+            "source_note": "compiled: source files are not open at run time (debug info names them)",
+        },
+        "env": {"names": env_names()},
+    })));
+    e.resources = history(
+        30,
+        |i| 200 + (i as u32 * 13) % 90,
+        |i| 170_000_000 + i * 400_000,
+    );
+    e
+}
+
+/// Another user's process: most sections cannot be read, and say why.
+fn other_user() -> SessionExport {
+    let mut e = support::empty_session();
+    e.info.process.pid = PG_PID;
+    e.info.session = format!("{PG_PID}-{BASE}");
+    let unknown = json!({"kind": "unknown", "note": "owned by another user"});
+    e.overview = Some(overview(json!({
+        "ts_ms": BASE + 5_000,
+        "process": {
+            "pid": PG_PID, "name": "postgres", "user": "_postgres", "uid": 216,
+            "argv_note": "not readable: the process belongs to _postgres (macOS shows a process's arguments only to its owner and root)",
+            "cwd_note": "not readable: owned by another user",
+            "started_ms": BASE, "state": "sleeping",
+            "stdin": unknown, "stdout": unknown, "stderr": unknown,
+        },
+        "resources_note": "not readable: macOS gives resource usage only for your own processes",
+        "network": {"listening": [{"port": 5432, "address": "127.0.0.1", "pid": PG_PID}],
+                    "note": "connections of other users' processes are not visible without packet capture"},
+        "code": {"runtime": {"kind": "native"},
+                 "project_note": "no working directory to start from (owned by another user)",
+                 "source_note": "not readable: owned by another user"},
+        "env": {"note": "not readable: owned by another user"},
+    })));
+    e
+}
+
+fn restart_plan() -> RestartPlan {
+    let b = |pid: u32, ppid: u32, name: &str, cmd: &str, exe: &str| {
+        let mut p = ProcBrief::default();
+        p.pid = pid;
+        p.ppid = ppid;
+        p.name = name.into();
+        p.command = cmd.into();
+        p.executable = Some(exe.into());
+        p.uid = Some(501);
+        p.pgid = Some(PY_PID - 1);
+        p.tty_dev = Some(0x1000_000c);
+        p
+    };
+    let watched = b(
+        PY_PID,
+        PY_PID - 1,
+        "python3.13",
+        ".venv/bin/python3 server.py",
+        "/Users/dev/.local/share/uv/python/cpython-3.13.5-macos-aarch64-none/bin/python3.13",
+    );
+    let uv = b(
+        PY_PID - 1,
+        4100,
+        "uv",
+        "uv run server.py",
+        "/opt/homebrew/bin/uv",
+    );
+    let mut zsh = b(4100, 4000, "zsh", "-zsh", "/bin/zsh");
+    zsh.pgid = Some(4100);
+    let args = ProcArgs {
+        exec_path: "/opt/homebrew/bin/uv".into(),
+        argv: vec!["uv".into(), "run".into(), "server.py".into()],
+        env: vec![
+            ("HOME".into(), "/Users/dev".into()),
+            ("PATH".into(), "/opt/homebrew/bin:/usr/bin:/bin".into()),
+            ("OPENAI_API_KEY".into(), "sk-not-a-real-key".into()),
+            ("TERM".into(), "xterm-256color".into()),
+        ],
+    };
+    RestartPlan::from_parts(
+        &watched,
+        &[uv, zsh],
+        args,
+        "/Users/dev/source/python/apiserver",
+        vec![8000],
+    )
+    .expect("plan")
+}
+
+/// Records what it was asked to run and answers "the user cancelled".
+/// Never runs anything.
+#[derive(Default)]
+struct FakePrompt(Mutex<Vec<(String, Vec<String>)>>);
+
+impl AdminRunner for FakePrompt {
+    fn run(&self, program: &str, args: &[String]) -> std::io::Result<(i32, String, String)> {
+        self.0.lock().unwrap().push((program.into(), args.to_vec()));
+        Ok((
+            1,
+            String::new(),
+            "execution error: User canceled. (-128)".into(),
+        ))
+    }
+}
+
+// ------------------------------------------------------------- harness
+
+struct Pass {
+    theme: Theme,
+    size: Vec2,
+    tag: String,
+    dir: PathBuf,
+    files: Vec<String>,
+    checks: Vec<String>,
+}
+
+impl Pass {
+    fn harness(&self, shell: Shell) -> H {
+        let mut h = Harness::builder()
+            .with_size(self.size)
+            .with_theme(self.theme)
+            .with_max_steps(16)
+            .wgpu()
+            .build_eframe(move |_| shell);
+        h.run_ok();
+        h
+    }
+
+    fn shot(&mut self, h: &mut H, name: &str) {
+        h.remove_cursor();
+        settle(h);
+        let img = h.render().expect("render with wgpu");
+        let file = format!("{name}-{}.png", self.tag);
+        img.save(self.dir.join(&file)).unwrap();
+        self.files.push(file);
+    }
+
+    #[track_caller]
+    fn check(&mut self, what: &str, ok: bool) {
+        assert!(ok, "[{}] FAILED: {what}", self.tag);
+        let line = format!("ok   [{}] {what}", self.tag);
+        println!("{line}");
+        self.checks.push(line);
+    }
+}
+
+fn settle(h: &mut H) {
+    h.run_ok();
+    h.run_steps(2);
+}
+
+fn text(n: &AccessKitNode<'_>) -> Option<String> {
+    if n.role() == Role::Label {
+        n.value()
+    } else {
+        n.label()
+    }
+}
+
+fn has_label(h: &H, label: &str) -> bool {
+    h.query_all_by_label(label).next().is_some()
+}
+
+fn has_text_containing(h: &H, part: &str) -> bool {
+    let part = part.to_string();
+    h.query_all_by(move |n| text(n).is_some_and(|t| t.contains(&part)))
+        .next()
+        .is_some()
+}
+
+fn has_text_starting(h: &H, prefix: &str) -> bool {
+    let prefix = prefix.to_string();
+    h.query_all_by(move |n| text(n).is_some_and(|t| t.starts_with(&prefix)))
+        .next()
+        .is_some()
+}
+
+fn click(h: &mut H, label: &str) {
+    h.get_by_label(label).click();
+    settle(h);
+}
+
+/// Scroll the widget into view, then click it.
+fn click_in_view(h: &mut H, label: &str) {
+    h.get_by_label(label).scroll_to_me();
+    settle(h);
+    click(h, label);
+}
+
+fn click_starting(h: &mut H, prefix: &str) {
+    let p = prefix.to_string();
+    h.query_all_by(move |n| text(n).is_some_and(|t| t.starts_with(&p)))
+        .next()
+        .unwrap_or_else(|| panic!("nothing labelled {prefix:?}..."))
+        .click();
+    settle(h);
+}
+
+/// Whether the node labelled `label` is inside the window.
+fn visible(h: &H, p: &Pass, label: &str) -> bool {
+    h.query_all_by_label(label).any(|n| {
+        let r = n.rect();
+        r.left() >= 0.0 && r.right() <= p.size.x + 0.5 && r.bottom() <= p.size.y + 0.5
+    })
+}
+
+fn view(e: SessionExport) -> SessionView {
+    SessionView::new(Session::open_demo(e))
+}
+
+// -------------------------------------------------------------- scenes
+
+fn scenes(p: &mut Pass) {
+    let prompt = Arc::new(FakePrompt::default());
+    let mut sessions = vec![
+        view(python_app()),
+        view(launched_app()),
+        view(rust_app()),
+        view(other_user()),
+        SessionView::new(Session::open_export(support::exited_session())),
+    ];
+    sessions[0].set_admin_runner(prompt.clone());
+    let mut h = p.harness(Shell::new(
+        ListenerPicker::with_listeners(support::listeners()),
+        support::reduced_caps(),
+        sessions,
+        0,
+    ));
+
+    // --- Overview of the user's case: a Python app attached.
+    p.check(
+        "an attached program opens on Overview",
+        h.state().sessions()[0].tab == Tab::Overview,
+    );
+    p.check("Overview is the first tab", {
+        let ov = h.get_by_label("Overview").rect();
+        let tr = h.get_by_label_contains("Traffic").rect();
+        ov.left() < tr.left()
+    });
+    p.check(
+        "the header names the runtime and the project",
+        has_label(&h, "Python 3.13.5")
+            && has_label(&h, "project apiserver")
+            && has_text_containing(&h, "main 4e1c9a2 (modified)"),
+    );
+    p.check(
+        "the command, folder, parent and where its output goes",
+        has_label(&h, ".venv/bin/python3 server.py")
+            && has_label(&h, "/Users/dev/source/python/apiserver")
+            && has_label(&h, "uv (100100)")
+            && has_label(&h, "terminal /dev/ttys012")
+            && has_label(&h, "Its output goes to terminal /dev/ttys012."),
+    );
+    p.check(
+        "resources: CPU and memory with history, threads and descriptors",
+        // The latest of the history: 0.5% and 40.1 MB (38.3 MiB).
+        has_label(&h, "0.5%")
+            && has_label(&h, "38.3 MB")
+            && has_text_starting(&h, "6 threads · 11 open files · 3 sockets"),
+    );
+    p.check(
+        "code: virtualenv, frameworks, project markers, git, source files",
+        has_label(&h, "/Users/dev/source/python/apiserver/.venv")
+            && has_label(&h, "uvicorn, fastapi")
+            && has_label(&h, "apiserver (pyproject.toml, uv.lock)")
+            && has_label(&h, "main 4e1c9a2, uncommitted changes")
+            && has_label(&h, "app/routes.py"),
+    );
+    p.check(
+        "environment: names only, values behind a button",
+        has_label(&h, "16 variables")
+            && has_label(&h, "Show values")
+            && !has_text_containing(&h, "sk-"),
+    );
+    p.check(
+        "the Overview offers restart, tap and enable capture",
+        has_label(&h, "Restart under earwig")
+            && has_label(&h, "Tap incoming requests")
+            && has_label(&h, "Enable full capture"),
+    );
+    p.shot(&mut h, "40-overview-python");
+    click_in_view(&mut h, "Show values");
+    p.check(
+        "Show values on a demo session says why there are none",
+        has_text_containing(&h, "demo session"),
+    );
+    click_in_view(&mut h, "Show values");
+
+    // --- Logs: the explanation, not an empty table.
+    click_starting(&mut h, "Logs (");
+    p.check(
+        "Logs explains that the output goes to the terminal",
+        has_label(&h, "This app prints to its terminal (/dev/ttys012).")
+            && has_label(
+                &h,
+                "macOS does not let another program read that. To see its output here, restart it under earwig.",
+            ),
+    );
+    p.check(
+        "the unified log is an explicitly secondary checkbox, off",
+        has_label(
+            &h,
+            "Also follow the macOS unified log (os_log messages, not its output)",
+        ),
+    );
+    p.check(
+        "no empty log table under the explanation",
+        !has_label(&h, "Level") && visible(&h, p, "Restart under earwig"),
+    );
+    p.shot(&mut h, "41-logs-terminal");
+
+    // The real restart button: the demo session refuses to plan.
+    click(&mut h, "Restart under earwig");
+    p.check(
+        "Restart on a session it cannot restart says why, and offers Close",
+        has_text_starting(&h, "Cannot restart it: ") && has_label(&h, "Close"),
+    );
+    click(&mut h, "Close");
+    p.check(
+        "Close closes the dialog",
+        !h.state().sessions()[0].dialog_open(),
+    );
+
+    // The confirmation, with a plan for the uv-wrapped app.
+    h.state_mut().sessions_mut()[0].open_restart_dialog(restart_plan(), false);
+    settle(&mut h);
+    p.check(
+        "the confirmation shows exactly what will run, where, and what it stops",
+        has_label(&h, "uv run server.py")
+            && has_label(&h, "/opt/homebrew/bin/uv")
+            && has_text_starting(&h, "uv (100100), python3.13 (100101) (SIGTERM")
+            && has_text_starting(&h, "the same 4 variables, plus PYTHONUNBUFFERED=1")
+            && has_label(&h, "waits for 8000 to be free first"),
+    );
+    p.check(
+        "the options: decrypt HTTPS, record allocation stacks; and Cancel",
+        has_label(&h, "Decrypt HTTPS (launch through proxy)")
+            && has_label(&h, "Record allocation stacks (slower)")
+            && has_label(&h, "Stop and restart")
+            && has_label(&h, "Cancel"),
+    );
+    p.check(
+        "secret values are not in the dialog",
+        !has_text_containing(&h, "sk-not-a-real-key"),
+    );
+    // The side panel has a checkbox of the same name: the dialog's is the
+    // one right of the side panel.
+    let in_dialog = |h: &H| {
+        h.query_all_by_label("Decrypt HTTPS (launch through proxy)")
+            .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+            .unwrap()
+            .accesskit_node()
+            .toggled()
+    };
+    p.check(
+        "the decrypt option starts off",
+        in_dialog(&h) == Some(egui::accesskit::Toggled::False),
+    );
+    h.query_all_by_label("Decrypt HTTPS (launch through proxy)")
+        .max_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
+        .unwrap()
+        .click();
+    settle(&mut h);
+    p.check(
+        "the decrypt option toggles",
+        in_dialog(&h) == Some(egui::accesskit::Toggled::True),
+    );
+    p.shot(&mut h, "42-restart-confirm");
+    click(&mut h, "Cancel");
+    p.check(
+        "Cancel closes the confirmation; nothing ran",
+        !h.state().sessions()[0].dialog_open() && h.state().sessions()[0].session().is_running(),
+    );
+
+    // --- Traffic in reduced mode: the short banner and its three actions.
+    click_starting(&mut h, "Traffic");
+    p.check(
+        "the reduced banner: what is missing, three ways to see more",
+        has_label(
+            &h,
+            "No packet capture: earwig cannot read this app's traffic directly.",
+        ) && has_label(&h, "Enable full capture")
+            && has_label(&h, "Tap incoming requests")
+            && has_label(&h, "Restart under earwig with HTTPS decryption"),
+    );
+    p.shot(&mut h, "43-traffic-reduced-banner");
+    click(&mut h, "Tap incoming requests");
+    p.check(
+        "tapping a demo session says why it did not start",
+        has_text_starting(&h, "tap not started: "),
+    );
+
+    // --- Enable full capture, with the fake prompt.
+    click(&mut h, "Enable full capture");
+    p.check(
+        "the dialog says why the password is needed and what will change",
+        has_label(&h, earwig_core::admin::WHY_PASSWORD)
+            && has_label(&h, "What it does (once, as root):")
+            && has_label(&h, "The script that runs as root")
+            && has_label(&h, "Cancel"),
+    );
+    p.shot(&mut h, "44-enable-capture");
+    click(&mut h, "Enable (macOS asks for your password)");
+    for _ in 0..20 {
+        if has_label(&h, "Cancelled: nothing was changed.") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        settle(&mut h);
+    }
+    p.check(
+        "cancelling macOS's prompt reports that nothing changed",
+        has_label(&h, "Cancelled: nothing was changed."),
+    );
+    {
+        let calls = prompt.0.lock().unwrap();
+        p.check(
+            "the prompt was asked once, through osascript, with the script as an argument",
+            calls.len() == 1
+                && calls[0].0 == "/usr/bin/osascript"
+                && calls[0]
+                    .1
+                    .iter()
+                    .any(|a| a.contains("with administrator privileges")),
+        );
+    }
+    p.shot(&mut h, "44b-enable-capture-cancelled");
+    click(&mut h, "Close");
+
+    // --- A program started under earwig: console, request rows, tap.
+    click_starting(&mut h, "uvicorn (100201)");
+    p.check(
+        "a launched program opens on its Logs, as a console",
+        h.state().sessions()[1].tab == Tab::Logs && h.state().sessions()[1].logs_console,
+    );
+    p.check(
+        "console lines: access lines as method, path and status",
+        has_label(&h, "GET")
+            && has_label(&h, "/api/orders/1042")
+            && has_label(&h, "404")
+            && has_label(&h, "500"),
+    );
+    p.check(
+        "console: follow on, raw toggle, table toggle",
+        h.get_by_label("Follow").accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+            && has_label(&h, "Raw")
+            && has_label(&h, "Table"),
+    );
+    p.shot(&mut h, "45-console");
+    click(&mut h, "Raw");
+    p.check(
+        "Raw shows the lines as printed",
+        has_text_containing(
+            &h,
+            "\"POST /api/checkout HTTP/1.1\" 500 Internal Server Error",
+        ),
+    );
+    click(&mut h, "Raw");
+    click(&mut h, "Table");
+    p.check(
+        "Table switches to the log table",
+        !h.state().sessions()[1].logs_console && has_label(&h, "Level"),
+    );
+    p.shot(&mut h, "45b-logs-table-badges");
+    click(&mut h, "Console view");
+    click_starting(&mut h, "Traffic (");
+    p.check(
+        "access-log lines are request rows in Traffic, marked as from the log",
+        has_label(&h, "GET /api/items") && has_label(&h, "from access log"),
+    );
+    p.check(
+        "the running tap: where to send requests, Copy, counts, Stop",
+        has_text_containing(&h, "send them to http://127.0.0.1:52811 instead of :8000")
+            && has_label(&h, "Copy")
+            && has_label(&h, "3 connections, 7 requests")
+            && has_label(&h, "Stop tap"),
+    );
+    p.shot(&mut h, "46-traffic-access-rows-tap");
+    click(&mut h, "Overview");
+    p.shot(&mut h, "47-overview-launched");
+
+    // --- Native binary with symbols, full capture.
+    click_starting(&mut h, "orders-api (100301)");
+    p.check(
+        "a native binary: Rust, symbols and dSYM, compiled-source note",
+        has_label(&h, "Rust rustc 1.92.0")
+            && has_text_starting(&h, "48211 symbols; debug info in orders-api.dSYM")
+            && has_text_starting(&h, "compiled: source files are not open"),
+    );
+    p.check(
+        "its output goes to a file: no restart offered",
+        has_label(&h, "file /Users/dev/shop/logs/orders-api.log")
+            && !has_label(&h, "Restart under earwig"),
+    );
+    p.shot(&mut h, "48-overview-native");
+
+    // --- Another user's process: each section says why it is empty.
+    click_starting(&mut h, "postgres (100401)");
+    p.check(
+        "unreadable sections say why",
+        has_text_starting(&h, "not readable: the process belongs to _postgres")
+            && has_text_starting(&h, "not readable: macOS gives resource usage only")
+            && has_text_starting(&h, "no working directory to start from")
+            && has_label(&h, "not readable: owned by another user"),
+    );
+    p.shot(&mut h, "49-overview-other-user");
+
+    // --- Tabs: a coloured dot per session.
+    click_starting(&mut h, "worker (90411)");
+    let tones: Vec<_> = h
+        .state()
+        .sessions()
+        .iter()
+        .map(|s| s.state_tone().1)
+        .collect();
+    p.check(
+        &format!("tab dots: running, recorded ({tones:?})"),
+        tones[..4].iter().all(|t| *t == "running") && tones[4] == "recorded session",
+    );
+    p.shot(&mut h, "50-tabs-recorded-logs");
+}
+
+#[test]
+fn ux_tour() {
+    // SAFETY: the only test in this binary; nothing else runs yet.
+    unsafe { std::env::set_var("TZ", "UTC") };
+    let dir = out_dir();
+    let mut files = Vec::new();
+    let mut checks = Vec::new();
+    for (theme, w, h) in [
+        (Theme::Dark, 1400.0, 900.0),
+        (Theme::Light, 1400.0, 900.0),
+        (Theme::Dark, 900.0, 600.0),
+        (Theme::Light, 900.0, 600.0),
+    ] {
+        let t = match theme {
+            Theme::Dark => "dark",
+            Theme::Light => "light",
+        };
+        let mut p = Pass {
+            theme,
+            size: Vec2::new(w, h),
+            tag: format!("{t}-{w}x{h}"),
+            dir: dir.clone(),
+            files: Vec::new(),
+            checks: Vec::new(),
+        };
+        scenes(&mut p);
+        files.append(&mut p.files);
+        checks.append(&mut p.checks);
+    }
+    std::fs::write(dir.join("assertions.txt"), checks.join("\n") + "\n").unwrap();
+    println!(
+        "\n{} screenshots, {} passed checks in {}",
+        files.len(),
+        checks.len(),
+        dir.display()
+    );
+}

@@ -18,6 +18,9 @@ use serde_json::json;
 
 use crate::{LaunchArgs, ProfileArgs, ProxyArgs, StreamOpts, UnifiedLogArg};
 
+mod extra;
+pub use extra::{info, restart};
+
 fn print_json(v: &serde_json::Value) -> i32 {
     match serde_json::to_string_pretty(v) {
         Ok(s) => {
@@ -443,6 +446,7 @@ pub fn proxy(a: &ProxyArgs, duration: Option<f64>, reveal: bool, json: bool) -> 
             no_children: true,
             poll_ms: 500,
             reveal_secrets: reveal,
+            tap: None,
             proxy: a.clone(),
         };
         // Ctrl-C ends the process; the OS closes the listener and
@@ -559,6 +563,8 @@ fn human(env: &Envelope, printed: &mut HashSet<u64>) -> Option<String> {
             ))
         }
         Event::Flow(f) => human_flow(f, printed),
+        Event::Overview(o) => extra::human_overview_event(o, printed),
+        Event::Tap(t) => extra::human_tap(t, printed),
         Event::Notice(n) => Some(format!("earwig: {}", n.message)),
         Event::Proxy(p) if p.running && p.connections == 0 => Some(format!(
             "earwig: HTTPS proxy on {} ({} {}); only programs given its variables are decrypted",
@@ -739,7 +745,9 @@ fn pump(session: &Session, o: &StreamOpts, json: bool) -> Option<i32> {
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
     let mut printed = HashSet::new();
+    let mut tapper = extra::Tapper::new(o);
     loop {
+        tapper.poll(session);
         let wait = match deadline {
             // Deadline passed: stop.
             Some(d) => d

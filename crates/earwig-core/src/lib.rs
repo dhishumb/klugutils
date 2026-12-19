@@ -61,7 +61,17 @@
 //! sniffed DNS. Without it the crate never links libpcap, and everything
 //! else works the same. Capture also needs read access to `/dev/bpf*`,
 //! which [`install`] sets up once (see [`capabilities`]).
+//!
+//! Without capture, a session still shows what a process is
+//! ([`Session::overview`], [`overview`]: its launch, output targets,
+//! resources, runtime and project), turns the app's access-log lines into
+//! request rows, can relay incoming requests through an inbound tap that
+//! decodes them in full ([`Session::start_tap`]), and can restart a
+//! program under earwig to read its output ([`Session::restart`],
+//! [`restart`]).
 
+mod accesslog;
+pub mod admin;
 pub mod aws_ranges;
 pub mod caps;
 // Driven by the live capture loop, which only exists with `pcap`.
@@ -72,19 +82,23 @@ mod dns;
 pub mod error;
 pub mod event;
 pub mod export;
+pub mod inspect;
 pub mod install;
 mod listeners;
 pub mod logparse;
 pub mod model;
 pub mod net;
+pub mod overview;
 pub mod parse;
 pub mod platform;
 pub mod profile;
 pub mod proxy;
 pub mod redact;
+pub mod restart;
 pub mod services;
 mod session;
 pub mod table;
+mod tap;
 
 pub use caps::{
     Capabilities, CaptureCheck, Feature, FeatureStatus, Mode, ProfileTools, capabilities,
@@ -92,13 +106,21 @@ pub use caps::{
 pub use error::{Error, Result};
 pub use event::{
     Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
+    TapStatus,
 };
 pub use export::{EXPORT_FORMAT, SessionExport};
+pub use inspect::process_overview;
 pub use listeners::list_listeners;
 pub use model::*;
+pub use overview::{
+    CodeSection, EnvVar, ProcBrief, ProcessOverview, ResourceSample, RuntimeKind, StdStream,
+    StreamKind,
+};
 pub use profile::{ProfileRequest, Runtime};
+pub use restart::{RestartOptions, RestartPlan};
 pub use session::{
     ProfileOptions, ProfileStatus, Recorded, Session, SessionOptions, UnifiedLog, is_log_like,
+    restart_plan_for, restart_process,
 };
 pub use table::{
     AllocColumn, ConnColumn, FlowColumn, FuncColumn, HeapTypeColumn, LogColumn, ModuleColumn,

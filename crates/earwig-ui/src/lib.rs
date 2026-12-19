@@ -9,16 +9,24 @@
 //! widgets draw is in egui's default fonts (`tests/glyphs.rs` checks), and
 //! colours follow the theme ([`Tone`]).
 
+pub mod actions;
+pub mod badge;
+pub mod console;
+pub mod overview;
 pub mod profile;
 pub mod table;
 pub mod theme;
 pub mod views;
 
+pub use actions::SessionAction;
+pub use badge::{badge, dot, method_tone, session_tab, status_tone};
+pub use console::ConsoleView;
+pub use overview::OverviewView;
 pub use profile::{
     FlameGraph, ProfileTab, ProfileView, alloc_sites_table, functions_table, heap_types_table,
     modules_table,
 };
-pub use table::{TableStyle, TableView, one_line};
+pub use table::{BadgeFn, TableStyle, TableView, one_line};
 pub use theme::Tone;
 pub use views::{
     ListenerPicker, PickerAction, SessionView, Tab, capabilities_line, capture_banner,

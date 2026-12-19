@@ -27,6 +27,9 @@ earwig profile <pid> [--for SECS] [--heap] [--leaks] [--alloc-sites] [--json]
                                  # where the time goes (sampled), heap growth, leaks
 earwig export <pid> [--for SECS] [-o FILE]  # record, then write one JSON file
 earwig open FILE                 # open an exported session in the window
+earwig info <pid> [--json]       # what the process is: command, folder, output, resources, runtime, project, git
+earwig info <pid> --env [--reveal-secrets]   # ... and its environment's values (secrets redacted)
+earwig restart <pid> [--dry-run] [--yes] [--proxy]   # stop it and start it again under earwig (see below)
 earwig install                   # one-time, with sudo: allow packet capture (see below)
 earwig install --status          # what is installed and whether capture works (no sudo)
 earwig install --dry-run         # print the script install would run as root
@@ -36,7 +39,7 @@ earwig uninstall [--dry-run]     # undo install
 `stream`, `run` and `export` options: `--no-connections`, `--no-capture`,
 `--no-logs`, `--unified-log auto|always|never`, `--no-children`,
 `--poll-ms N`, `--reveal-secrets` (show credentials instead of redacting
-them); `--proxy` (with `--proxy-port N`, `--proxy-passthrough HOST`,
+them), `--tap [PORT]` (see "Tap incoming requests"); `--proxy` (with `--proxy-port N`, `--proxy-passthrough HOST`,
 `--ca-dir DIR`; only `run` can use it); profiling (off by default): `--profile` (continuous
 windows of `--profile-secs N`, default 5), `--runtime auto|native|node`,
 `--heap` (every `--heap-every SECS`, default 10), and `--export FILE` to
@@ -56,8 +59,9 @@ alloc_sites, notices}`.
 
 In the window: tick processes on the left and press Open (or double-click
 one), or type a command to run (tick "Decrypt HTTPS (launch through
-proxy)" to see its HTTPS contents). Each session has Traffic, Connections, Logs
-and Profile tabs. Click a header to sort (again to reverse), type in the box
+proxy)" to see its HTTPS contents). Each session has Overview, Traffic,
+Connections, Logs and Profile tabs; the dot on its tab is green while it
+runs, grey once it ended (red if it failed) and blue for a recorded session. Click a header to sort (again to reverse), type in the box
 under a header to filter that column (`text`, `!text`, `>N`, `<=N`, `=N`),
 search across all columns, pause, clear (hides the rows so far; "Show
 cleared" brings them back), click a row for details. Tables wider than the
@@ -65,6 +69,67 @@ window scroll sideways. Export (top right of a session) writes the session
 to one JSON file; "Open an exported session" on the left (or `earwig open
 FILE`) brings it back as a recorded session, labelled with the time it was
 exported and, if the process had ended by then, how.
+
+### Overview
+
+An attached program opens on its Overview (`earwig info <pid>` prints the
+same; `--json` gives the `ProcessOverview` object):
+
+- **Process**: name, pid, user, parent, the full command line, working
+  folder, executable, start time, state, children, and where stdin, stdout
+  and stderr go (a terminal, a file, a pipe to which program, `/dev/null`).
+- **Resources**: CPU and memory with the last two minutes as sparklines,
+  threads, open files, sockets, CPU time.
+- **Network**: listening ports, open connections, the busiest remotes.
+- **Code**: runtime and version (Python with its virtualenv and
+  interpreter, Node, Go from the binary's build info, Rust, ...), framework
+  hints (uvicorn, FastAPI, Django, Flask, Express, Next.js, Rails, axum, ...), the entry
+  script, the project (nearest `pyproject.toml`, `package.json`,
+  `Cargo.toml`, `go.mod`, ... above the working folder) with its git branch,
+  commit and whether it has uncommitted changes, the project's own source
+  files the process holds open, and for native binaries whether symbols and
+  debug info (in the binary or a `.dSYM`) are there.
+- **Environment**: the variable **names** only. "Show values" reads the
+  values on request; tokens, keys, passwords and passwords inside URLs stay
+  redacted unless the session reveals secrets. Values are never put in
+  events or exports.
+
+All of it is read without privileges and without touching the process
+(libproc, `sysctl(KERN_PROCARGS2)`, the files themselves; `git status` runs
+read-only with optional locks off). A section that cannot be read (another
+user's process, say) says why.
+
+### When the logs are empty: restart under earwig
+
+macOS does not let one program read another's terminal or pipe. When the
+app prints to its terminal, the Logs tab says so and offers **Restart under
+earwig** (`earwig restart <pid>` on the command line):
+
+- It shows exactly what will run: the command, executable, folder, the same
+  environment (plus `PYTHONUNBUFFERED=1` for Python, so lines arrive as
+  they are printed), which processes stop and the ports it waits for.
+  Nothing happens until you confirm (`--yes`, or answer `y`).
+- For wrappers it restarts the whole chain: with `uv run server.py`,
+  `npm run dev` or a `--reload` reloader it restarts the top-most program
+  started from your shell (`uv`, `npm`), not the Python or Node process
+  under it. It never stops a shell, a terminal multiplexer, a supervisor in
+  another process group, another user's process, a system program or
+  earwig itself.
+- It sends SIGTERM (SIGKILL after 8 s if still running), waits for the
+  ports to be free, starts it again under earwig and replaces the tab. The
+  terminal it ran in shows that it ended; it now stops when you close the
+  tab or quit earwig.
+- Options: "Decrypt HTTPS (launch through proxy)" and "Record allocation
+  stacks".
+
+The unified log (`log stream --process`) is a separate, labelled checkbox:
+it carries what the app sends to os_log, which is rarely its output.
+
+A launched program's logs show as a console: newest at the bottom (Follow),
+levels in colour, a Raw toggle, and a Table button for the sortable table.
+Access-log lines (uvicorn/hypercorn, gunicorn and the common/combined log
+format, werkzeug, morgan, tower_http, actix) are read as client, method,
+path and status.
 
 ## Full and reduced mode
 
@@ -111,8 +176,34 @@ Always (reduced mode, no sudo):
   `earwig run`, stdout and stderr. Lines are parsed as JSON, logfmt or
   `LEVEL msg` text (tracing, env_logger, Python logging, Rails, ...);
   anything else keeps its raw text as the message.
-- **Traffic** shows the polled connections with their byte counts, and a
-  banner explaining what capture would add.
+- **Traffic**: requests from the app's access log when its output is read
+  (marked "from access log": method, path, status, size and time when
+  logged; no headers or bodies), requests through the tap (below), and the
+  polled connections with their byte counts. A short banner says what is
+  missing and offers the three ways to see more: Enable full capture, Tap
+  incoming requests, Restart under earwig with HTTPS decryption.
+
+#### Tap incoming requests
+
+"Tap incoming requests" (or `--tap [PORT]` on `stream`, `run`, `export`)
+listens on `127.0.0.1` on a free port (or the one given) and relays every
+connection to the app's port, decoding the HTTP/1.x and cleartext HTTP/2
+in between: full requests and responses, as with capture. Send the
+requests you want to see to `http://127.0.0.1:PORT` instead of the app's
+port (the window shows the address with a Copy button); everything else
+keeps going to the app directly and unchanged. No password, nothing
+system-wide; the relay stops with the session. Non-HTTP connections are
+relayed without decoding.
+
+#### Enable full capture
+
+"Enable full capture" in the window runs the same script as `earwig
+install` through macOS's own administrator prompt (`osascript ... with
+administrator privileges`). The dialog first says why a password is needed
+(the one-time change to `/dev/bpf*` permissions), lists what changes and
+shows the script; macOS asks for the password and earwig never sees it.
+Cancel changes nothing. Afterwards it reports the result, including when
+you need to log out and back in.
 
 With packet capture (full mode), on `lo0` and the default interface:
 
@@ -443,7 +534,12 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p earwig-core -p earwig-ui --no-deps
 ```
 
 Screenshot tour: `cargo test -p earwig --test ui_tour -- --nocapture` drives the real window headlessly
-(fixed data, clicks and typing checked) and writes PNGs of every screen to `target/ui-tour/`.
+(fixed data, clicks and typing checked) and writes PNGs of every screen to `target/ui-tour/`;
+`cargo test -p earwig --test ux_tour -- --nocapture` does the same for the Overview, the
+restart and enable-capture dialogs, the console, access-log rows and the tap
+(`target/ux-tour/`, both themes, two window sizes).
+`cargo test -p earwig-core --test ux_real` starts a throwaway Python server in a
+pseudo-terminal and attaches, taps, plans a restart and restarts it.
 
 Tests use no network and no privileges. The proxy is tested end to end
 in-process against local TLS servers with their own test CA; every CA a

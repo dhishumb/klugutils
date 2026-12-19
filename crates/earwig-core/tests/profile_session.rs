@@ -43,6 +43,7 @@ fn populated_export() -> SessionExport {
             fields: Default::default(),
             format: LineFormat::Text,
             raw: "INFO tick 200".into(),
+            access: None,
         }],
         notices: vec![],
         profiles: vec![{
@@ -70,6 +71,9 @@ fn populated_export() -> SessionExport {
             signal: None,
         }),
         proxy: None,
+        overview: None,
+        tap: None,
+        resources: Vec::new(),
     });
     s.export()
 }

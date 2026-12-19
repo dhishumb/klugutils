@@ -204,6 +204,7 @@ fn envelopes() -> Vec<Envelope> {
         fields,
         format: LineFormat::Logfmt,
         raw: "level=warn msg=...".into(),
+        access: None,
     };
     let request = HttpMessage {
         is_request: true,
@@ -271,6 +272,7 @@ fn envelopes() -> Vec<Envelope> {
         grpc: None,
         proxied: false,
         decrypted: false,
+        tapped: false,
     };
     let tls_flow = Flow {
         id: 2,
@@ -299,6 +301,7 @@ fn envelopes() -> Vec<Envelope> {
         grpc: None,
         proxied: true,
         decrypted: false,
+        tapped: false,
     };
     let grpc_flow = Flow {
         id: 3,
