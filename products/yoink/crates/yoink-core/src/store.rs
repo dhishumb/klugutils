@@ -156,6 +156,72 @@ impl Store {
         Ok(s)
     }
 
+    /// Open a replica's copy read-only: nothing this connection does can
+    /// change the file, and it makes no `-wal` or `-shm` (a pulled copy is
+    /// in rollback-journal mode, [`settle_copy`]), so a newer copy renamed
+    /// over it never meets an older connection's side files.
+    pub fn open_read_only(path: &Path, key: &Key) -> Result<Store> {
+        match file_kind(path)? {
+            FileKind::Missing => {
+                return Err(Error::Missing(format!("no vault at {}", path.display())));
+            }
+            FileKind::Opaque => {}
+            _ => {
+                return Err(Error::Msg(format!(
+                    "{} is not a yoink 2 vault (SQLCipher)",
+                    path.display()
+                )));
+            }
+        }
+        let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        apply_key(&conn, key)?;
+        if conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+            .is_err()
+        {
+            return Err(Error::WrongKey);
+        }
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let have: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        if have != SCHEMA_VERSION {
+            return Err(Error::Msg(format!(
+                "this copy of the vault is schema v{have} and this yoink reads v{SCHEMA_VERSION}; pull again (yoink replica pull) after updating yoink"
+            )));
+        }
+        Ok(Store {
+            conn,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Give the vault a new key (`yoink rekey`), in place. Refused while
+    /// any other connection has the vault open: leaving WAL mode needs the
+    /// only connection, so the switch is the check, and a TUI left open
+    /// can never keep writing to a file whose key changed under it.
+    pub fn rekey(&self, new: &Key) -> Result<()> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)?;
+        let mode: std::result::Result<String, _> =
+            self.conn
+                .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0));
+        let alone = matches!(&mode, Ok(m) if m.eq_ignore_ascii_case("delete"));
+        let done = if alone {
+            self.conn
+                .execute_batch(&format!(
+                    "PRAGMA rekey = {};",
+                    new.pragma_literal().as_str()
+                ))
+                .map_err(Error::from)
+        } else {
+            Err(Error::Msg(
+                "another yoink has the vault open (the TUI, or a yoink command still running); close it and run yoink rekey again; nothing was changed"
+                    .into(),
+            ))
+        };
+        let _ = self.conn.pragma_update(None, "journal_mode", "WAL");
+        self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        done
+    }
+
     fn setup(&self) -> Result<()> {
         self.conn.busy_timeout(std::time::Duration::from_secs(5))?;
         self.conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -283,6 +349,33 @@ impl Store {
             .query_row("PRAGMA cipher_version", [], |r| r.get(0))
             .ok()
     }
+}
+
+/// Make a copy at `path` (with its `-wal` beside it, if any) whole and
+/// checked, for a replica: opened with `key` (SQLite folds the log in),
+/// migrated to this build's schema, checkpointed, put in rollback-journal
+/// mode (so a replica's read-only connections make no side files) and
+/// `quick_check`ed. The number of entries. [`Error::WrongKey`] when `key`
+/// does not open it.
+pub fn settle_copy(path: &Path, key: &Key) -> Result<usize> {
+    let s = Store::open(path, key)?;
+    s.checkpoint()?;
+    let mode: String = s
+        .conn
+        .query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("delete") {
+        return Err(Error::Store(format!(
+            "the copy stayed in {mode} mode; nothing was changed"
+        )));
+    }
+    let check: String = s.conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    if check != "ok" {
+        let first = check.lines().find(|l| !l.starts_with("***")).unwrap_or("");
+        return Err(Error::Store(format!(
+            "the copy failed its check ({first}); nothing was changed"
+        )));
+    }
+    s.count()
 }
 
 /// `PRAGMA key` as the first statement, as text: a bound parameter would
@@ -521,5 +614,72 @@ mod tests {
             Err(Error::Missing(_))
         ));
         assert!(Store::create(&p, &k).is_err(), "never over a vault");
+    }
+
+    #[test]
+    fn without_the_key_sqlite_cannot_read_a_page_so_no_backup_without_it() {
+        // Why `yoink serve` copies files instead of using SQLite's backup:
+        // the backup reads the source through its pager, and a connection
+        // without the key cannot read page 1.
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("vault.db");
+        let s = Store::create(&p, &Key::generate()).unwrap();
+        s.put(&sample().entries[0]).unwrap();
+        let conn = Connection::open_with_flags(&p, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let e = conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap_err();
+        assert!(e.to_string().contains("not a database"), "{e}");
+    }
+
+    #[test]
+    fn a_settled_copy_opens_read_only_and_refuses_writes() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("vault.db");
+        let k = Key::generate();
+        let mut s = Store::create(&p, &k).unwrap();
+        s.replace_all(&sample()).unwrap();
+        drop(s);
+        assert_eq!(settle_copy(&p, &k).unwrap(), 4);
+        assert!(!fsutil::with_suffix(&p, "-wal").exists());
+        let ro = Store::open_read_only(&p, &k).unwrap();
+        assert_eq!(ro.count().unwrap(), 4);
+        assert!(ro.put(&Entry::new(Category::Login, "x")).is_err());
+        drop(ro);
+        assert!(!fsutil::with_suffix(&p, "-wal").exists(), "no side files");
+        assert!(!fsutil::with_suffix(&p, "-shm").exists(), "no side files");
+        assert!(matches!(
+            Store::open_read_only(&p, &Key::generate()),
+            Err(Error::WrongKey)
+        ));
+        assert!(matches!(
+            settle_copy(&p, &Key::generate()),
+            Err(Error::WrongKey)
+        ));
+    }
+
+    #[test]
+    fn rekey_changes_the_key_and_is_refused_while_another_connection_is_open() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("vault.db");
+        let k = Key::generate();
+        let mut s = Store::create(&p, &k).unwrap();
+        s.replace_all(&sample()).unwrap();
+        let other = Store::open(&p, &k).unwrap();
+        let k2 = Key::generate();
+        let e = s.rekey(&k2).unwrap_err();
+        assert!(
+            e.to_string().contains("another yoink has the vault open"),
+            "{e}"
+        );
+        drop(other);
+        assert!(Store::open(&p, &k).is_ok(), "still the old key");
+        s.rekey(&k2).unwrap();
+        s.put(&Entry::new(Category::Login, "after")).unwrap();
+        drop(s);
+        assert!(matches!(Store::open(&p, &k), Err(Error::WrongKey)));
+        assert_eq!(Store::open(&p, &k2).unwrap().count().unwrap(), 5);
     }
 }

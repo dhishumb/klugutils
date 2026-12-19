@@ -18,7 +18,9 @@ nothing leaves a tool that the user did not mean to send. Checked for
 | The recovery copy of the key | `<vault folder>/db-key.age` + `db-key.age.recipient`, `0600` | The key sealed (age 0.11, X25519 only, no plugins) to the recipient in `$DHISHUMB_RECOVERY_PUB`, else `~/.klugutils/recovery.pub` when it exists, else `~/.config/dhishumb/recovery.pub`, whose secret half the user keeps offline (made by `pluck recovery create`). Sealed on every open when missing or stale, and by `yoink store seal`. `yoink store recover` reads the secret from the terminal (echo off) or one stdin line, proves the sealed key opens the vault, and puts it into this machine's keystore (a key there that already opens the vault is never overwritten). |
 | The 1.x vault | `vault.yoink.pre-2.0.0` (and `vault.yoink.bak`), `0600`, where the 1.x vault was | Yoink 1.x's file, kept byte for byte by the migration: Argon2id (the master password) + XChaCha20-Poly1305. The same offline-guessing exposure as before 2.0; delete it once 2.0 is settled. |
 | The migration | | `yoink migrate` (and the installer, `store unlock`, the TUI): the master password, asked twice at a terminal (two different answers stop before anything is decrypted or written; one line with `--password-stdin` or no terminal), decrypts `vault.yoink`; `vault.db.migrating` and `vault.key.migrating` are written; the database is reopened with the key **as the keystore gives it back** and `vault.key` with the password, and every entry and setting is compared field by field (an error names the entry and the field, never a value); only then are both renamed into place and `vault.yoink` renamed to `.pre-2.0.0`. Any failure removes what the run made. The installer backs the data folder up first and restores it on any later failure. |
-| `config.toml` | the data folder, `0600` | `db_path` only (2.0); a 1.x `vault_path` is read to migrate that file, then dropped. No secrets. |
+| `config.toml` | the data folder, `0600` | `db_path`, `replica_of`, `[serve] devices`, `[serve] port`, each listed as a commented line with its default when unset; a 1.x `vault_path` is read to migrate that file, then dropped. No secrets. |
+| A replica's copy | `vault.db` (and `vault.key`) in a replica's data folder, `replica.json` beside them | The master's two files as they are, still SQLCipher and still wrapped: the same at rest as on the master. Opened **read-only** (`SQLITE_OPEN_READ_ONLY`, journal mode DELETE, so no `-wal`/`-shm` is made); every edit is refused before the vault opens. `replica.json` holds the copy's sha256, entry count and two times; no secret. A pull downloads to `replica-download` (0600, removed on any failure), checks the length and sha256 the server announced, opens the copy with this machine's key, runs `quick_check`, and only then renames it over the old copy. |
+| The server's snapshot | `serve-snapshot` in the master's data folder, `0600` | `yoink serve`'s copy of `vault.db` and its `-wal` (encrypted pages, copied as bytes: the server has no key). One at a time; replaced when the vault changes, deleted after 24 h unused, at SIGTERM / SIGINT and at the next start. |
 | Logs | none | Yoink writes no log file. Errors go to stderr as one line; a value is never in one. |
 | Clipboard | the system clipboard | `get --copy`, `y` in the TUI: the password, cleared after the clipboard timeout (15 s by default, **24 h at most** whatever the vault holds) if it is still there. Clipboard managers may keep history. Pluck copies through its own self-clearing secret path. The copy is held by a helper, `yoink serve-clipboard <secs>` (this binary, its own session, stderr to /dev/null; Linux since 2.1.0, macOS since 2.4.1, where `get --copy` exited before its clearing thread ran and **the copy was never cleared**): the password goes to it on a stdin pipe, never argv or the environment, and is read into memory that is zeroed when let go, each buffer it outgrows too (`clipboard::read_secret`; `tests/no_copies.rs` scans every freed heap block for it). On Linux an X11 copy dies with its owner, so the helper serves the selection until another program takes it or the timeout passes. On macOS it reads the pasteboard's change count (never its text) every 250 ms and exits untouched once anything else is copied. At the timeout it clears the clipboard only if nothing was copied since and it still holds the password, and exits; a watchdog thread ends it 5 s after the timeout on the wall clock whatever it is waiting on (a sleeping machine clears on waking). At most one runs: a newer copy, by yoink or anything else, ends the older one. Marked `x-kde-passwordManagerHint: secret` on Linux (arboard's `exclude_from_history`), `org.nspasteboard.ConcealedType` on macOS. Not ours to zero: arboard's copy of the text (Linux), the NSString and the pasteboard server's (macOS). Any program can read the clipboard while the copy is there, as with any copy. Debug builds only: `YOINK_TEST_CLIPBOARD=<file>` puts a file in its place, so no test touches the real clipboard; the macOS AppKit path is tested on a private pasteboard (`pasteboardWithUniqueName`, released after). |
 | The open vault (TUI) | memory | Entries and settings while unlocked. Locked after the idle timeout (5 min by default, **24 h at most** whatever the vault holds, counted on the wall clock as well, so a sleep counts), by `l`, or on quit; a lock drops the session (the key, zeroed) and the entries, whose password, notes and card fields are zeroed on drop (2.4.1; `tests/no_copies.rs`). A password half typed on the unlock screen, where there is nothing to lock, is zeroed after the idle time. Not zeroed: the TUI's other text fields (the editor's form, the generator's current password, the password-change fields) while their screen is open; they go with the screen, at the idle lock at the latest. |
@@ -26,7 +28,8 @@ nothing leaves a tool that the user did not mean to send. Checked for
 
 ## What leaves the process
 
-Nothing is sent anywhere. No network code, no telemetry, no update check.
+Nothing is sent anywhere unless the owner sets up replicas (below). No
+telemetry, no update check.
 
 | What | Where to | When | What it carries | Asked for by |
 |---|---|---|---|---|
@@ -36,6 +39,61 @@ Nothing is sent anywhere. No network code, no telemetry, no update check.
 | `store status --json` | stdout | asked | paths, the keystore account, the key's state, the entry count, the recovery shape; never a key | the caller (Pluck's `recovery status`, the installer) |
 | The keystore | the login keychain / the Secret Service | `init`, `adopt`, `migrate`, `store unlock`, `store recover` write; every open reads | the vault key | the user |
 | Clipboard | the system pasteboard or, on Linux, the X11 CLIPBOARD selection, held by the `serve-clipboard` helper | `get --copy`, `y` in the TUI | one password, cleared after the timeout (24 h at most) | the user |
+| `yoink serve` | a device listed in `[serve] devices`, over the tailnet | that device asks | `/v1/state` (a counter, sha256, size), `/v1/snapshot` (the encrypted `vault.db` and `-wal`), `/v1/vault.key` (the key wrapped with the transfer password) | the owner, by running `yoink serve` and listing the device |
+| `yoink replica join / pull`, the TUI on a replica | the master named in `replica_of`, port `[serve] port` (22863) | `join`, `pull`, the TUI at start and every 5 minutes | an HTTP `GET` for one of the three routes; no secret, no key | the user |
+
+### Replicas (`yoink serve`, `yoink replica`)
+
+One machine (the master) keeps the vault; others hold read-only copies
+it hands out. What this adds, and what it does not:
+
+- **The server has no key.** It opens no keystore (tested with a
+  keystore that records any touch), decrypts nothing and serves the
+  encrypted files as bytes. A bug in it can leak only what a stolen disk
+  would: the database and `vault.key`. (SQLite's backup cannot copy a
+  SQLCipher database without the key, so the server copies `vault.db` and
+  its `-wal` once both have been still for 150 ms and no `-journal` is
+  there, and checks they did not change during the copy; the replica
+  checks the result opens and passes `quick_check` before using it.)
+- **Where it listens:** this machine's Tailscale IPv4 address only, from
+  `tailscale ip -4`; never 0.0.0.0 or a LAN address. With no Tailscale
+  address it says so in one line and exits 0.
+- **Whom it serves:** each caller's address is looked up with `tailscale
+  whois`, and only a device whose control-given machine name (or
+  `100.x` address) is in `[serve] devices` gets an answer; an empty list
+  (the default) serves nobody. The name a device reports about itself
+  (`Hostinfo.Hostname`) is never trusted. `config.toml` is read on every
+  request, so a device taken off the list is refused at its next pull.
+  Tailscale is reached only through its CLI, each call killed after 3 s.
+- **A transferred `vault.key` gives an attacker on an allowed device an
+  offline guess at the transfer password.** Anyone who controls a listed
+  device (or the master's disk) can fetch `vault.key` and try passwords
+  against it at their own pace, with no rate limit and no record of it on
+  the master; Argon2id at 64 MiB per guess slows that, it does not stop
+  it. The transfer password is what protects every copy: make it long
+  (a passphrase of several words), and list only devices you control.
+- **A replica holds the key.** It keeps the master's key in its own
+  keystore, as an adopted copy does. Taking a device off the list stops
+  its pulls, but it keeps its last copy and the key. For a lost device:
+  change the passwords that matter, and run `yoink rekey` on the master
+  (a new database key; `vault.key` is re-wrapped with the same transfer
+  password). An old copy still opens with the old key, so what it already
+  holds stays exposed, but nothing written on the master after the rekey
+  opens with that key, and every replica must `yoink replica join` again. A replica pulling
+  after a rekey says so and keeps its old copy.
+- **Bounded:** at most 4 connections at once (more get 503), a request
+  head of 8 KiB read within 5 s, each write within 10 s and an answer
+  within 120 s, three fixed `GET` routes and nothing else; one snapshot
+  file, deleted after 24 h unused. A pull is bounded too: 2 s to resolve,
+  connect and for each read, 60 s in all, 256 MiB at most; one pull at a
+  time per data folder.
+- **Joining over a vault of its own** (a trial vault) is refused unless
+  `--replace` is given. Then `vault.db`, `vault.key` and the recovery
+  files are moved into `before-replica-<time>/` in the data folder (never
+  deleted), and the keystore item is overwritten with the master's key:
+  the old vault opens again with its own transfer password (`yoink adopt
+  before-replica-<time>/vault.db`). A vault with no `vault.key` is never
+  replaced.
 
 ### Not in argv
 
@@ -83,6 +141,16 @@ age is 0.11 (as Ermine, Kludge, Ply), not 0.12, which keeps crypto-bigint
   test keystore (`YOINK_TEST_KEY`, `YOINK_TEST_KEYSTORE`, honoured for
   scratch accounts in debug builds only): no test touches the login
   keychain.
+- `crates/yoink-desktop/tests/replica.rs` and the `replica`, `serve`
+  unit tests: a master and a replica in two scratch HOMEs on 127.0.0.1,
+  Tailscale stood in for by the debug-only `YOINK_TEST_TAILNET`: a listed
+  device joins and pulls, an unlisted one and an empty list get 403, only
+  the three routes answer, the server binds only its address and never
+  touches the keystore (`YOINK_TEST_KEYSTORE=tripwire:<file>`), its
+  snapshot is 0600 and gone at SIGTERM, every edit on a replica is
+  refused with no byte of `vault.db` changed, a cut-off, hung, altered
+  or re-keyed pull keeps the old copy, and a snapshot taken during writes
+  is never torn.
 - `scripts/migrate-test.sh`: the installer in scratch HOMEs, from a real
   1.2.0 and its vault, with a failure injected at every step.
 - `scripts/old-folder-test.sh`: a never-moved `~/.yoink` stops every

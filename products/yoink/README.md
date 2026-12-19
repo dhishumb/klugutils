@@ -19,13 +19,17 @@
 
 # Yoink
 
-A local-only password manager with a terminal UI and a scriptable CLI.
-Built in Rust. No cloud, no telemetry, one encrypted database per machine.
+A password manager that is yours only, with a terminal UI and a
+scriptable CLI. Built in Rust. No cloud, no telemetry: one encrypted
+database, and if you want it on several machines, one master and
+read-only replicas over your own tailnet.
 
 ## Why
 
-- **Local-only.** Your vault never leaves your machine. There is no sync,
-  no account, no server.
+- **Yours only.** Your vault stays on your machines. There is no account
+  and no cloud. By default nothing leaves the machine; with replicas, one
+  machine serves read-only copies to the devices you list, over
+  Tailscale only ([Replicas](#replicas)).
 - **Encrypted at rest, nothing to type day to day.** Since 2.0.0 the
   vault is a SQLCipher 4 database (`vault.db`) whose 32-byte key lives in
   your login keychain (the Secret Service on Linux), the same storage
@@ -53,7 +57,9 @@ offline against Argon2id (64 MiB, 3 passes), as they could against 1.x's
 `vault.yoink`: **a strong transfer password is what protects a copied
 vault.** The keychain protects day-to-day use on this machine. The
 recovery copy (`db-key.age`) is useless without the secret half of your
-recovery key.
+recovery key. With replicas, every device listed in `[serve] devices` can
+fetch that pair, so an attacker on one of them gets the same offline guess
+at the transfer password; a replica also holds the key itself.
 
 Yoink does **not** protect against:
 
@@ -157,6 +163,32 @@ unchanged. On a machine with no keychain (an SSH session, a Linux box
 without a Secret Service) yoink asks the transfer password each run and
 keeps the key in memory only.
 
+## Replicas
+
+One machine keeps the vault (the master); others pull read-only copies of
+it over Tailscale. On the master, list the devices in
+`~/.klugutils/data/yoink/config.toml` and serve:
+
+```toml
+[serve]
+devices = ["laptop", "work-mac"]   # tailnet machine names; empty serves nobody
+# port = 22863
+```
+
+```bash
+yoink serve                        # on the master (Linux: a systemd user unit)
+yoink replica join megabox         # on each replica: asks the transfer password once
+yoink replica pull                 # fetch the master's edits (the TUI does it by itself)
+yoink replica status               # whose copy, and as of when
+yoink rekey                        # on the master, after losing a device
+```
+
+A replica refuses every edit and says where edits happen. Its copy works
+offline, with an "as of" time. Joining a machine that has a vault of its
+own needs `--replace`, and keeps that vault aside, never deleted. See
+[USERGUIDE → Replicas](USERGUIDE.md#replicas) and
+[docs/security.md](docs/security.md#replicas-yoink-serve-yoink-replica).
+
 ## Linux
 
 Yoink runs on Linux (checked on Arch with X11 and dwm). The vault key is
@@ -184,7 +216,15 @@ status` says what is there.
 - `vault.key` — the key wrapped with your transfer password
 - `db-key.age`, `db-key.age.recipient` — the key sealed to your recovery
   key, when `~/.klugutils/recovery.pub` exists (`yoink store recover`)
-- `config.toml` — unencrypted preferences (`db_path` for an in-place vault)
+- `config.toml` — unencrypted preferences, every option listed as a
+  commented line with its default (`db_path` for an in-place vault,
+  `replica_of`, `[serve] devices`, `[serve] port`)
+- `replica.json` — on a replica: the copy's hash, entry count and when the
+  master last answered
+- `serve-snapshot` — on the master while `yoink serve` runs: the copy it
+  hands out (deleted after a day unused and when it stops)
+- `before-replica-<time>/` — a vault of its own this machine had when it
+  joined a master, kept aside
 - `vault.yoink.pre-2.0.0`, `vault.yoink.bak` — 1.x's vault and its backup,
   kept by the migration
 

@@ -34,6 +34,11 @@ chrono.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+# `yoink serve` stops cleanly on SIGTERM / SIGINT (removing its snapshot):
+# the signal-hook crossterm already brings in.
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.3"
+
 # The clipboard elsewhere (X11 on Linux, Windows); macOS goes through AppKit.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 arboard = "3.4"

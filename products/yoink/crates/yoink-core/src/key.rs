@@ -37,7 +37,9 @@
 //!   whatever the keystore holds, as Issei's `ISSEI_TEST_KEY`; and
 //!   `YOINK_TEST_KEYSTORE=<dir>` keeps one hex file per account in `dir`
 //!   instead of the keystore (`none`: no keystore at all, as over SSH or
-//!   on a Linux box without a Secret Service; `refuse`: one that refuses).
+//!   on a Linux box without a Secret Service; `refuse`: one that refuses;
+//!   `tripwire:<file>`: any read, write or delete of the key appends a line
+//!   to `<file>` and fails, so a test can show a process never asked).
 //!   `YOINK_TEST_KEYSTORE` wins over `YOINK_TEST_KEY`.
 
 use crate::crypto::{self, KdfParams};
@@ -220,6 +222,20 @@ pub enum Keystore {
     TestNone,
     /// Debug builds: `YOINK_TEST_KEYSTORE=refuse`.
     TestRefuse,
+    /// Debug builds: `YOINK_TEST_KEYSTORE=tripwire:<file>`.
+    TestTripwire(PathBuf),
+}
+
+/// A touch of a [`Keystore::TestTripwire`]: one line appended to its file.
+fn trip(file: &Path, what: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(file)
+    {
+        let _ = writeln!(f, "{what} (pid {})", std::process::id());
+    }
 }
 
 impl Keystore {
@@ -233,6 +249,9 @@ impl Keystore {
             return Ok(match v.to_str() {
                 Some("none") => Keystore::TestNone,
                 Some("refuse") => Keystore::TestRefuse,
+                Some(s) if s.starts_with("tripwire:") => {
+                    Keystore::TestTripwire(PathBuf::from(&s["tripwire:".len()..]))
+                }
                 _ => Keystore::TestDir(PathBuf::from(v)),
             });
         }
@@ -253,6 +272,7 @@ impl Keystore {
             Keystore::TestDir(_) => "test-dir",
             Keystore::TestNone => "test-none",
             Keystore::TestRefuse => "test-refuse",
+            Keystore::TestTripwire(_) => "test-tripwire",
         }
     }
 
@@ -331,6 +351,10 @@ impl Keyring {
             Keystore::TestRefuse => Found::Refused(Refused::NotAllowed {
                 account: self.account.clone(),
             }),
+            Keystore::TestTripwire(f) => {
+                trip(f, "read");
+                Found::Unavailable("the test tripwire keystore was read".into())
+            }
         }
     }
 
@@ -368,6 +392,12 @@ impl Keyring {
                         account: self.account.clone(),
                     }
                     .to_string(),
+                ));
+            }
+            Keystore::TestTripwire(f) => {
+                trip(f, "write");
+                return Err(Error::Locked(
+                    "the test tripwire keystore was written".into(),
                 ));
             }
         }
@@ -411,6 +441,10 @@ impl Keyring {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e.into()),
             },
+            Keystore::TestTripwire(f) => {
+                trip(f, "delete");
+                Ok(false)
+            }
             _ => Ok(false),
         }
     }

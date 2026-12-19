@@ -16,7 +16,8 @@ CLI command.
 
 1. [First-time setup](#first-time-setup)
 2. [Another computer](#another-computer)
-3. [The TUI](#the-tui)
+3. [Replicas](#replicas)
+4. [The TUI](#the-tui)
    - [First-run screen](#first-run-screen)
    - [Unlock screen](#unlock-screen)
    - [List view](#list-view)
@@ -25,15 +26,15 @@ CLI command.
    - [Edit screen — INSERT and NORMAL modes](#edit-screen--insert-and-normal-modes)
    - [Generator screen](#generator-screen)
    - [Settings screen](#settings-screen)
-4. [Mobile (preview)](#mobile-preview)
-5. [CLI reference](#cli-reference)
-6. [Importing from Google Password Manager / Chrome](#importing-from-google-password-manager--chrome)
-7. [Categories](#categories)
-8. [Generator formats](#generator-formats)
-9. [The files, and how a save works](#the-files-and-how-a-save-works)
-10. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
-11. [Troubleshooting](#troubleshooting)
-12. [Keymap cheat sheet](#keymap-cheat-sheet)
+5. [Mobile (preview)](#mobile-preview)
+6. [CLI reference](#cli-reference)
+7. [Importing from Google Password Manager / Chrome](#importing-from-google-password-manager--chrome)
+8. [Categories](#categories)
+9. [Generator formats](#generator-formats)
+10. [The files, and how a save works](#the-files-and-how-a-save-works)
+11. [Migrating from older yoink builds](#migrating-from-older-yoink-builds)
+12. [Troubleshooting](#troubleshooting)
+13. [Keymap cheat sheet](#keymap-cheat-sheet)
 
 ---
 
@@ -103,6 +104,129 @@ another computer:
   `yoink store unlock` asks the transfer password and puts the key back;
   `yoink store recover` does the same from your recovery key
   (`db-key.age`).
+
+---
+
+## Replicas
+
+To have **one** vault on several computers: one machine is the master
+(it keeps the vault and takes every edit); the others are read-only
+replicas that pull copies of it over your Tailscale tailnet. Nothing goes
+over the open internet or the LAN, and only devices you list are served.
+
+### On the master
+
+1. Make the vault there (`yoink init`) if it has none.
+2. List the devices that may pull, by their tailnet machine name (as
+   `tailscale status` shows it), in `config.toml` in the data folder
+   (`yoink path` names it). Every option is already there as a commented
+   line:
+
+   ```toml
+   # replica_of = ""
+
+   [serve]
+   devices = ["laptop", "work-mac"]
+   # port = 22863
+   ```
+
+   An empty list (the default) serves nobody. The file is read on every
+   request: a device taken off the list is refused at its next pull, with
+   no restart.
+3. Run `yoink serve`. It listens on this machine's Tailscale address only,
+   port 22863, and says:
+
+   ```
+   yoink serve: serving /home/you/.klugutils/data/yoink/vault.db read-only on 100.64.0.1:22863 to laptop, work-mac
+   ```
+
+   With no Tailscale address (Tailscale not installed, stopped, logged
+   out) it says this in one line and exits 0, serving nothing:
+
+   ```
+   yoink serve: no Tailscale address here (…); serving nothing
+   ```
+
+   On Linux, `scripts/yoink-serve.service` runs it as a systemd user
+   service (copy it to `~/.config/systemd/user/`, then `systemctl --user
+   enable --now yoink-serve`; the file says more).
+
+`yoink serve` holds no key and opens no keychain: it hands out the
+encrypted `vault.db` and `vault.key` as they are. Edits on the master
+(the TUI, `yoink add`) are served at the next pull.
+
+### On each replica
+
+```bash
+yoink replica join megabox       # or megabox:<port>; asks the transfer password once
+```
+
+```
+Joined megabox: a read-only replica, 42 entries at /Users/you/.klugutils/data/yoink/vault.db.
+The key is in this machine's login keychain (account db-key). Edits happen on megabox; yoink replica pull fetches them (the TUI does at start and every 5 minutes).
+```
+
+From then on the TUI, `yoink ls/get/reveal` and Pluck read the copy,
+offline too. The TUI pulls at start and every 5 minutes in the
+background (2 s per step, never blocking the screen), and its list title
+says whose copy it is and when the master last answered:
+`entries (42) · replica of megabox · as of 2026-12-19 17:05`.
+
+| Command | What it does |
+|---|---|
+| `yoink replica pull [--json]` | Fetches the master's current copy, if it changed: `up to date with megabox (as of …)` or `pulled: 43 entries from megabox (as of …)`. On any failure (master off, device not listed, a cut-off download) the copy here is kept, and the line says so with its time. |
+| `yoink replica status [--json]` | `replica of megabox: read-only; edits happen on megabox`, the copy's path, and `as of … (when megabox last answered); last change pulled …, 43 entries`. On a master it says whom `yoink serve` serves. |
+| `yoink replica leave` | Deletes the copy and its `vault.key` and stops being a replica (the keychain item stays until `yoink init` or another join replaces it). |
+
+**Edits are refused on a replica**, in the CLI and the TUI, before the
+vault is opened:
+
+```
+yoink: add refused: this machine is a read-only replica of megabox; edits happen on megabox (ssh megabox yoink), and reach this copy at the next pull
+```
+
+(exit 2). The same goes for `rm`, `gen --save`, `import` (a `--dry-run`
+is fine), `password change`, `migrate`, `adopt`, `rekey` and `init`.
+
+**A device not on the master's list** gets:
+
+```
+yoink: megabox does not serve this device: add this machine's tailnet name to [serve] devices in megabox's yoink config.toml (megabox said: laptop refused: it is not in [serve] devices here)
+```
+
+### A machine that already has a vault
+
+If the machine has a vault of its own (a trial one), `join` stops and
+says what would happen:
+
+```
+yoink: this machine has a vault of its own at …/vault.db. Joining megabox replaces it: its vault.db and vault.key are kept aside in …/before-replica-<time>/ (never deleted), and the key in this machine's login keychain (account db-key) is replaced by megabox's; the old vault opens again with its own transfer password (yoink adopt <that folder>/vault.db). Run again with --replace to go ahead; nothing was changed.
+```
+
+`yoink replica join megabox --replace` then moves the old files into
+`before-replica-<time>/` and joins. Nothing is deleted. A vault with no
+`vault.key` beside it (whose key is only in the keychain) is never
+replaced, even with `--replace`, since joining would lose its key: move
+that vault elsewhere yourself first.
+
+### Losing a device, and `yoink rekey`
+
+Taking a device off `[serve] devices` stops its pulls, but it keeps its
+last copy and the key. For a lost or stolen device:
+
+1. Change the passwords that matter, on the master.
+2. Run `yoink rekey` on the master (close its TUI first; it is refused
+   while another yoink has the vault open). It asks the transfer password,
+   gives the database a new key, and re-wraps `vault.key` with the same
+   password.
+3. Join every remaining replica again: `yoink replica join megabox`.
+   Until then their pulls say `the vault on megabox no longer opens with
+   this machine's key (it was rekeyed there); join again: …`, and keep
+   their copy.
+
+Anyone with a listed device can fetch `vault.key` and guess the transfer
+password offline, at their own pace. Make the transfer password long, and
+list only devices you control.
 
 ---
 
@@ -462,6 +586,23 @@ Re-wrap the key under a new transfer password (current, then new twice).
 
 Print where the vault is (`vault.db`, or a 1.x `vault.yoink` not yet
 migrated) and check it is a yoink vault, without a key.
+
+### `yoink serve`
+
+On the master: serve the vault, read-only, to the devices in `[serve]
+devices`, on this machine's Tailscale address. See [Replicas](#replicas).
+
+### `yoink replica join <host[:port]> [--replace] | pull [--json] | status [--json] | leave`
+
+Make this machine a read-only replica of `<host>`, fetch its edits, say
+whose copy this is and as of when, or stop being one. See
+[Replicas](#replicas).
+
+### `yoink rekey`
+
+On the master: a new database key, `vault.key` re-wrapped with the same
+transfer password. Every replica must join again. Refused while another
+yoink has the vault open, and on a replica.
 
 ### `yoink keys [--json|--tsv] [query]`
 

@@ -97,6 +97,24 @@ impl Layout {
         }
     }
 
+    /// The master this machine is a read-only replica of (`replica_of`).
+    pub fn replica_of(&self) -> Option<&str> {
+        self.config
+            .replica_of
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+    }
+
+    /// Ok on a vault of its own; on a replica, the one line saying edits
+    /// happen on the master (exit 2), before anything is opened or asked.
+    pub fn refuse_if_replica(&self, what: &str) -> Result<()> {
+        match self.replica_of() {
+            Some(host) => Err(Error::Usage(replica_refusal(host, what))),
+            None => Ok(()),
+        }
+    }
+
     /// Ok when there is a 2.0 vault; else what to do, as an error with
     /// the right exit code (1 none, 3 a 1.x vault to migrate).
     pub fn require_vault(&self) -> Result<()> {
@@ -112,6 +130,15 @@ impl Layout {
             ))),
         }
     }
+}
+
+/// The line a replica answers an edit with (CLI and TUI): `what` is the
+/// thing refused (`add`, `this edit`).
+pub fn replica_refusal(host: &str, what: &str) -> String {
+    let name = host.split(':').next().unwrap_or(host);
+    format!(
+        "{what} refused: this machine is a read-only replica of {name}; edits happen on {name} (ssh {name} yoink), and reach this copy at the next pull"
+    )
 }
 
 /// `$YOINK_DIR`, else `~/.klugutils/data/yoink/` (`$KLUG_HOME/data/yoink`
@@ -231,7 +258,7 @@ mod tests {
         fs::write(&drive, b"YOINKv01").unwrap();
         AppConfig {
             vault_path: Some(drive.clone()),
-            db_path: None,
+            ..AppConfig::default()
         }
         .save(&dir)
         .unwrap();
@@ -240,8 +267,8 @@ mod tests {
         // An in-place vault.db: the key file sits beside it.
         let elsewhere = home.path().join("Sync/vault.db");
         AppConfig {
-            vault_path: None,
             db_path: Some(elsewhere.clone()),
+            ..AppConfig::default()
         }
         .save(&dir)
         .unwrap();

@@ -1,0 +1,23 @@
+# yoink serve as a systemd user service, on the master (Linux).
+# Not installed by install.sh. To use it:
+#   cp scripts/yoink-serve.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now yoink-serve
+# It serves nobody until [serve] devices in yoink's config.toml lists a
+# device. With no Tailscale address it exits 0 and stays stopped; start
+# Tailscale, then: systemctl --user restart yoink-serve
+[Unit]
+Description=Yoink: the vault, read-only, to the tailnet devices listed in [serve] devices
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/yoink serve
+Restart=on-failure
+RestartSec=30
+# A small server: a few connections, one snapshot file.
+MemoryMax=256M
+TasksMax=32
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

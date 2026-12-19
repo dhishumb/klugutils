@@ -83,6 +83,19 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: PasswordCmd,
     },
+    /// Serve this vault, read-only, to the tailnet devices in config.toml's
+    /// [serve] devices, on this machine's Tailscale address only (for a
+    /// systemd user service; holds no key).
+    Serve,
+    /// This machine as a read-only replica of the vault another tailnet
+    /// machine serves (yoink serve there).
+    Replica {
+        #[command(subcommand)]
+        cmd: ReplicaCmd,
+    },
+    /// Give the vault a new database key (asks the transfer password, which
+    /// stays the same). Every replica must join again.
+    Rekey,
     /// The TUI's keys, from the table its help and footers are built from
     /// (reads no vault and no key).
     Keys(KeysArgs),
@@ -126,6 +139,33 @@ pub enum StoreCmd {
     /// `name: value` a line. Reads no key.
     #[command(hide = true)]
     Where,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReplicaCmd {
+    /// Become a replica of HOST's vault (its tailnet name, or name:port):
+    /// pulls it, asks its transfer password once and keeps its key in this
+    /// machine's keystore.
+    Join {
+        host: String,
+        /// Replace this machine's own vault (kept aside, never deleted).
+        #[arg(long)]
+        replace: bool,
+    },
+    /// Fetch the master's vault when it changed.
+    Pull {
+        /// `{"pulled": bool, "entries", "replica_of", "as_of", …}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Whose replica this is and as of when (asks the network nothing).
+    Status {
+        /// `{"replica_of","as_of","pulled_at","entries_pulled"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop being a replica: the copy here and its vault.key are deleted.
+    Leave,
 }
 
 #[derive(Debug, Subcommand)]
@@ -314,9 +354,150 @@ pub fn run(cmd: Cmd, password_stdin: bool) -> Result<()> {
         Cmd::Password {
             cmd: PasswordCmd::Change,
         } => change_password(),
+        Cmd::Serve => crate::serve::serve(&Layout::discover()?, crate::serve::tailnet()),
+        Cmd::Replica { cmd } => replica_cmd(cmd, password_stdin),
+        Cmd::Rekey => rekey(password_stdin),
         Cmd::Keys(a) => keys(a),
         Cmd::ServeClipboard { secs } => clipboard::serve(secs),
     }
+}
+
+fn replica_cmd(cmd: ReplicaCmd, password_stdin: bool) -> Result<()> {
+    use crate::replica::{self, Pulled};
+    let l = Layout::discover()?;
+    match cmd {
+        ReplicaCmd::Join { host, replace } => {
+            let mut ask = |p: &str| read_secret(p);
+            let j = replica::join(&l, &host, replace, &mut ask)?;
+            if let Some(aside) = &j.kept_aside {
+                println!(
+                    "This machine's own vault is kept aside in {} (vault.db, vault.key; open it again with its own transfer password).",
+                    aside.display()
+                );
+            }
+            if let Some(p) = &j.left_in_place {
+                println!(
+                    "The vault this machine used in place, {}, is left where it is.",
+                    p.display()
+                );
+            }
+            println!(
+                "Joined {}: a read-only replica, {} entries at {}.",
+                j.host,
+                j.entries,
+                l.dir.join(crate::storage::DB_FILE).display()
+            );
+            match j.via {
+                session::Via::Keystore => println!(
+                    "The key is in this machine's {} (account {}). Edits happen on {}; yoink replica pull fetches them (the TUI does at start and every 5 minutes).",
+                    l.keyring.store.noun(),
+                    l.keyring.account,
+                    j.host
+                ),
+                session::Via::Password => println!(
+                    "No keystore here: the transfer password unlocks the copy each run. Edits happen on {}; yoink replica pull fetches them.",
+                    j.host
+                ),
+            }
+            Ok(())
+        }
+        ReplicaCmd::Pull { json } => {
+            if l.replica_of().is_none() {
+                return Err(Error::Usage(
+                    "this machine is not a replica (yoink replica join <host>)".into(),
+                ));
+            }
+            let (l, s) = Ctx::new(json, password_stdin).open()?;
+            let host = l.replica_of().unwrap_or_default().to_string();
+            let name = host.split(':').next().unwrap_or(&host).to_string();
+            let pulled = replica::pull(&l, &s.key)?;
+            let mem = replica::Remembered::load(&l.dir);
+            if json {
+                let mut v = replica::status_json(&l);
+                v["pulled"] = serde_json::json!(matches!(pulled, Pulled::Updated { .. }));
+                println!("{v}");
+                return Ok(());
+            }
+            match pulled {
+                Pulled::Current => println!(
+                    "up to date with {name} (as of {})",
+                    replica::shown(mem.checked_at)
+                ),
+                Pulled::Updated { entries } => println!(
+                    "pulled: {entries} entries from {name} (as of {})",
+                    replica::shown(mem.checked_at)
+                ),
+            }
+            Ok(())
+        }
+        ReplicaCmd::Status { json } => {
+            if json {
+                println!("{}", replica::status_json(&l));
+                return Ok(());
+            }
+            match l.replica_of() {
+                Some(host) => {
+                    let mem = replica::Remembered::load(&l.dir);
+                    let name = host.split(':').next().unwrap_or(host);
+                    println!("replica of {host}: read-only; edits happen on {name}");
+                    println!("copy: {}", l.db.display());
+                    println!(
+                        "as of {} (when {name} last answered); last change pulled {}{}",
+                        replica::shown(mem.checked_at),
+                        replica::shown(mem.pulled_at),
+                        mem.entries
+                            .map(|n| format!(", {n} entries"))
+                            .unwrap_or_default()
+                    );
+                }
+                None => {
+                    println!("not a replica: this machine's vault is its own");
+                    let d = &l.config.serve.devices;
+                    println!(
+                        "yoink serve here serves {} on port {}",
+                        if d.is_empty() {
+                            "nobody ([serve] devices is empty)".to_string()
+                        } else {
+                            d.join(", ")
+                        },
+                        l.config.serve.port()
+                    );
+                }
+            }
+            Ok(())
+        }
+        ReplicaCmd::Leave => {
+            let host = replica::leave(&l)?;
+            println!(
+                "Left {host}: the copy and its vault.key are deleted, and this machine is not a replica any more. The key stays in this machine's {} (account {}) until yoink init or yoink replica join replaces it.",
+                l.keyring.store.noun(),
+                l.keyring.account
+            );
+            Ok(())
+        }
+    }
+}
+
+fn rekey(password_stdin: bool) -> Result<()> {
+    let l = Layout::discover()?;
+    l.refuse_if_replica("rekey")?;
+    let (l, s) = Ctx::new(false, password_stdin).open()?;
+    let pw = read_secret("Transfer password: ")?;
+    let via = crate::replica::rekey(&l, &s, &pw)?;
+    println!(
+        "Rekeyed: the vault has a new key; vault.key is re-wrapped with the same transfer password."
+    );
+    if via == session::Via::Keystore {
+        println!(
+            "The new key is in this machine's {} (account {}).",
+            l.keyring.store.noun(),
+            l.keyring.account
+        );
+    }
+    println!(
+        "Every replica must join again (yoink replica join <this machine>); their old copies do not open with the new key."
+    );
+    Ok(())
 }
 
 /// A secret, never from argv or env: from the terminal with echo off when
@@ -394,6 +575,8 @@ fn path() -> Result<()> {
 
 fn init() -> Result<()> {
     let l = Layout::discover()?;
+    // Before the password is asked.
+    ops::refuse_init_on_replica(&l)?;
     let pw = new_password(
         "Choose a transfer password: ",
         "Confirm the transfer password: ",
@@ -415,6 +598,7 @@ fn init() -> Result<()> {
 
 fn adopt(args: AdoptArgs) -> Result<()> {
     let l = Layout::discover()?;
+    l.refuse_if_replica("adopt")?;
     let src = expand_tilde(&args.path);
     let pw = read_secret("Transfer password of that vault: ")?;
     let s = ops::adopt(&l, &src, args.in_place, &pw)?;
@@ -437,6 +621,7 @@ fn adopt(args: AdoptArgs) -> Result<()> {
 
 fn migrate(password_stdin: bool) -> Result<()> {
     let l = Layout::discover()?;
+    l.refuse_if_replica("migrate")?;
     if l.legacy().is_none() {
         if l.state() == crate::storage::State::Ready {
             println!(
@@ -472,6 +657,7 @@ fn migrate(password_stdin: bool) -> Result<()> {
 
 fn change_password() -> Result<()> {
     let l = Layout::discover()?;
+    l.refuse_if_replica("password change")?;
     let current = read_secret("Current transfer password: ")?;
     let new = new_password(
         "New transfer password: ",
@@ -530,6 +716,9 @@ fn store_cmd(cmd: StoreCmd, password_stdin: bool) -> Result<()> {
                     " (none yet)"
                 };
                 println!("vault: {}{none_yet}", s("store"));
+                if let Some(line) = crate::replica::as_of_line(&l) {
+                    println!("{line} (read-only; yoink replica status says more)");
+                }
                 if let Some(c) = v["cipher"].as_str() {
                     println!("cipher: SQLCipher {c}");
                 }
@@ -838,7 +1027,13 @@ fn test_hold() {
     }
 }
 
+/// A replica refuses every edit before anything is opened or asked.
+fn refuse_on_replica(what: &str) -> Result<()> {
+    Layout::discover()?.refuse_if_replica(what)
+}
+
 fn add(args: AddArgs, password_stdin: bool) -> Result<()> {
+    refuse_on_replica("add")?;
     let (_, s) = Ctx::new(false, password_stdin).open()?;
     let category = parse_category(&args.category);
     let title = prompt("Title: ")?;
@@ -877,6 +1072,7 @@ fn add(args: AddArgs, password_stdin: bool) -> Result<()> {
 }
 
 fn rm(args: RmArgs, password_stdin: bool) -> Result<()> {
+    refuse_on_replica("rm")?;
     let (_, s) = Ctx::new(false, password_stdin).open()?;
     let entries = s.store.entries()?;
     let target = find_by_id(&entries, &args.id)?.id;
@@ -886,6 +1082,9 @@ fn rm(args: RmArgs, password_stdin: bool) -> Result<()> {
 }
 
 fn generate(args: GenArgs, password_stdin: bool) -> Result<()> {
+    if args.save.is_some() {
+        refuse_on_replica("gen --save")?;
+    }
     let format = generator::Format::parse(&args.format)
         .ok_or_else(|| Error::Usage(format!("unknown format: {}", args.format)))?;
     if args.length == 0 || args.length > 1024 {
@@ -939,6 +1138,9 @@ fn import(args: ImportArgs, password_stdin: bool) -> Result<()> {
     use std::fs;
     use yoink_core::import::{self, ImportOptions};
 
+    if !args.dry_run {
+        refuse_on_replica("import")?;
+    }
     let path = expand_tilde(&args.file);
     if !path.is_file() {
         return Err(Error::Missing(format!("no file at {}", path.display())));
