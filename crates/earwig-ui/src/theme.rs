@@ -68,6 +68,127 @@ impl Tone {
     }
 }
 
+/// `over` mixed into `base` by `t` (0 = base, 1 = over), opaque.
+fn mix(base: Color32, over: Color32, t: f32) -> Color32 {
+    let m = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+    Color32::from_rgb(
+        m(base.r(), over.r()),
+        m(base.g(), over.g()),
+        m(base.b(), over.b()),
+    )
+}
+
+/// Relative luminance (WCAG).
+fn luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.039_28 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let (x, y) = (luminance(a), luminance(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
+}
+
+/// The panel tinted with `text`, as strongly as text in that colour still
+/// reads on it (4.5:1, WCAG AA).
+fn chip_fill(visuals: &Visuals, text: Color32) -> Color32 {
+    let bg = visuals.panel_fill;
+    let mut t: f32 = if visuals.dark_mode { 0.2 } else { 0.14 };
+    loop {
+        let fill = mix(bg, text, t);
+        if t <= 0.04 || contrast_ratio(text, fill) >= 4.6 {
+            return fill;
+        }
+        t -= 0.02;
+    }
+}
+
+impl Tone {
+    /// A faint background in this tone for a chip or highlighted row,
+    /// under text drawn in [`Tone::color`].
+    pub fn fill(self, visuals: &Visuals) -> Color32 {
+        chip_fill(visuals, self.color(visuals))
+    }
+
+    /// [`Tone::fill`] for `ui`'s theme.
+    pub fn fill_of(self, ui: &Ui) -> Color32 {
+        self.fill(ui.visuals())
+    }
+}
+
+/// A small categorical palette (runtime badges, group accents): colours
+/// that only need to differ from each other, each readable on the panel
+/// and on its own [`Hue::fill`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Hue {
+    Blue,
+    Green,
+    Amber,
+    Red,
+    Purple,
+    Teal,
+    Pink,
+    Gray,
+}
+
+impl Hue {
+    pub const ALL: [Hue; 8] = [
+        Hue::Blue,
+        Hue::Green,
+        Hue::Amber,
+        Hue::Red,
+        Hue::Purple,
+        Hue::Teal,
+        Hue::Pink,
+        Hue::Gray,
+    ];
+
+    /// Text colour on the theme's panel.
+    pub fn color(self, visuals: &Visuals) -> Color32 {
+        let rgb = Color32::from_rgb;
+        match (visuals.dark_mode, self) {
+            (true, Hue::Blue) => rgb(125, 175, 245),
+            (true, Hue::Green) => rgb(115, 200, 125),
+            (true, Hue::Amber) => rgb(230, 170, 75),
+            (true, Hue::Red) => rgb(240, 125, 115),
+            (true, Hue::Purple) => rgb(190, 155, 245),
+            (true, Hue::Teal) => rgb(95, 200, 195),
+            (true, Hue::Pink) => rgb(240, 135, 190),
+            (true, Hue::Gray) => rgb(165, 165, 165),
+            (false, Hue::Blue) => rgb(25, 90, 180),
+            (false, Hue::Green) => rgb(20, 112, 45),
+            (false, Hue::Amber) => rgb(145, 80, 0),
+            (false, Hue::Red) => rgb(175, 35, 35),
+            (false, Hue::Purple) => rgb(110, 60, 180),
+            (false, Hue::Teal) => rgb(0, 105, 105),
+            (false, Hue::Pink) => rgb(165, 35, 105),
+            (false, Hue::Gray) => rgb(90, 90, 90),
+        }
+    }
+
+    /// A faint background for a badge in this hue.
+    pub fn fill(self, visuals: &Visuals) -> Color32 {
+        chip_fill(visuals, self.color(visuals))
+    }
+
+    /// [`Hue::color`] for `ui`'s theme.
+    pub fn of(self, ui: &Ui) -> Color32 {
+        self.color(ui.visuals())
+    }
+
+    /// [`Hue::fill`] for `ui`'s theme.
+    pub fn fill_of(self, ui: &Ui) -> Color32 {
+        self.fill(ui.visuals())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +245,37 @@ mod tests {
                     "{t:?} dark={} selected {s:?} on {sel:?}: {:.2}",
                     visuals.dark_mode,
                     contrast(s, sel)
+                );
+            }
+        }
+    }
+
+    /// Chips and badges: text on its own fill, and the fill against the
+    /// panel (so a chip still reads as a chip).
+    #[test]
+    fn chips_and_badges_contrast() {
+        for visuals in [Visuals::dark(), Visuals::light()] {
+            let bg = visuals.panel_fill;
+            let pairs = Hue::ALL
+                .iter()
+                .map(|h| (format!("{h:?}"), h.color(&visuals), h.fill(&visuals)))
+                .chain(
+                    [Tone::Good, Tone::Info, Tone::Warn, Tone::Bad]
+                        .iter()
+                        .map(|t| (format!("{t:?}"), t.color(&visuals), t.fill(&visuals))),
+                );
+            for (name, text, fill) in pairs {
+                assert!(
+                    contrast(text, fill) >= 4.5 && contrast(text, bg) >= 4.5,
+                    "{name} dark={}: {:.2} on its fill {fill:?}, {:.2} on panel",
+                    visuals.dark_mode,
+                    contrast(text, fill),
+                    contrast(text, bg)
+                );
+                assert!(
+                    fill != bg,
+                    "{name} dark={}: fill is the panel colour",
+                    visuals.dark_mode
                 );
             }
         }

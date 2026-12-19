@@ -38,6 +38,8 @@ impl Shell {
                 Some("/bin/zsh".into()),
                 "earwig".into(),
             ),
+            tool_open: None,
+            prefs: Default::default(),
         })
     }
 
@@ -101,6 +103,19 @@ impl Shell {
 
     pub fn picker(&self) -> &ListenerPicker {
         &self.0.picker
+    }
+}
+
+/// The side panel (listener picker, tool sections).
+impl Shell {
+    pub fn picker_mut(&mut self) -> &mut ListenerPicker {
+        &mut self.0.picker
+    }
+
+    /// The title of the open tool section at the bottom of the side
+    /// panel ("Run a command", ...), if one is open.
+    pub fn tool_open(&self) -> Option<&'static str> {
+        self.0.tool_open.map(|t| t.title())
     }
 }
 

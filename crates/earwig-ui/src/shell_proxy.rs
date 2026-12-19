@@ -68,6 +68,38 @@ pub struct ShellProxyPanel<'a> {
     pub setup_open: bool,
 }
 
+/// The proxy's state in one coloured line, for when the panel is folded
+/// (`None` when it is off and there is nothing to say).
+pub fn shell_proxy_status(state: &ShellProxyState) -> Option<(Tone, String)> {
+    match state {
+        ShellProxyState::Off { .. } => None,
+        ShellProxyState::Running {
+            address,
+            connections,
+            decrypted,
+        } => Some((
+            Tone::Good,
+            format!("on \u{B7} {address} \u{B7} {connections} connections, {decrypted} decrypted"),
+        )),
+        ShellProxyState::Elsewhere {
+            address,
+            pid,
+            owner,
+            ..
+        } => Some((
+            Tone::Info,
+            format!(
+                "on in {} \u{B7} {address}",
+                if owner.is_empty() {
+                    format!("pid {pid}")
+                } else {
+                    format!("{owner} (pid {pid})")
+                }
+            ),
+        )),
+    }
+}
+
 /// Draw the panel; returns what the user clicked.
 pub fn shell_proxy_panel(ui: &mut Ui, p: &ShellProxyPanel<'_>) -> Option<ShellProxyAction> {
     let mut action = None;

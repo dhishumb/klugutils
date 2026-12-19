@@ -7,6 +7,8 @@ use earwig_core::{Session, SessionOptions, capabilities};
 use earwig_ui::{ListenerPicker, PickerAction, SessionView, Tone, capabilities_line, expand_tilde};
 use egui::{RichText, Ui};
 
+use side::SideTool;
+
 const TITLE: &str = "earwig";
 
 struct EarwigApp {
@@ -20,6 +22,10 @@ struct EarwigApp {
     side_open: bool,
     /// "HTTPS proxy for my shells".
     shells: shells::ShellProxy,
+    /// The side panel's open tool section (run, open export, shells).
+    tool_open: Option<SideTool>,
+    /// Where the side panel's state is remembered (none in tests).
+    prefs: side::Prefs,
 }
 
 impl EarwigApp {
@@ -33,7 +39,11 @@ impl EarwigApp {
             open_path: open.clone().unwrap_or_default(),
             side_open: true,
             shells: shells::ShellProxy::new(),
+            tool_open: None,
+            prefs: side::Prefs::default(),
         };
+        app.prefs = side::Prefs::at(earwig_core::proxy::shared::state_dir().join("window.json"));
+        app.load_prefs();
         if let Some(p) = open {
             app.open_export(&p);
         }
@@ -57,21 +67,6 @@ impl EarwigApp {
             }
             Err(e) => self.error = Some(format!("{path}: {e}")),
         }
-    }
-
-    fn open_panel(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.open_path)
-                    .hint_text("path to earwig-….json")
-                    .desired_width((ui.available_width() - 60.0).max(60.0)),
-            );
-            if ui.button("Open").clicked() {
-                let p = self.open_path.trim().to_string();
-                self.open_export(&p);
-            }
-        });
-        ui.separator();
     }
 
     fn handle(&mut self, action: PickerAction) {
@@ -164,28 +159,7 @@ impl eframe::App for EarwigApp {
                 .resizable(true)
                 .default_size(side)
                 .size_range(200.0..=(width * 0.5).max(240.0))
-                .show(root, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Open an exported session").strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            // ⏴: in egui's default fonts.
-                            if ui
-                                .small_button("\u{23F4} Hide")
-                                .on_hover_text("hide this panel (more room for the tables)")
-                                .clicked()
-                            {
-                                self.side_open = false;
-                            }
-                        });
-                    });
-                    self.open_panel(ui);
-                    self.picker.set_reserve_below(self.shells.height + 12.0);
-                    if let Some(a) = self.picker.show(ui) {
-                        self.handle(a);
-                    }
-                    ui.separator();
-                    self.shells.show(ui, &mut self.sessions, &mut self.active);
-                });
+                .show(root, |ui| self.side_panel(ui));
         }
         egui::CentralPanel::default().show(root, |ui| {
             if !self.side_open
@@ -209,7 +183,9 @@ impl eframe::App for EarwigApp {
                 ui.add_space(24.0);
                 ui.vertical_centered(|ui| {
                     ui.heading("earwig");
-                    ui.label("Pick one or more listening processes on the left and press Open,");
+                    ui.label(
+                        "Click an app on the left to watch its traffic, connections and logs,",
+                    );
                     ui.label("or run a command under earwig to capture its output too.");
                     ui.add_space(16.0);
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -268,5 +244,6 @@ pub fn run(open: Option<String>) -> i32 {
 }
 
 mod shells;
+mod side;
 #[doc(hidden)]
 pub mod tour;

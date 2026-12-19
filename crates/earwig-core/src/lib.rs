@@ -94,7 +94,9 @@ pub use event::{
     Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
 };
 pub use export::{EXPORT_FORMAT, SessionExport};
-pub use listeners::list_listeners;
+pub use listeners::{
+    AppCategory, AppInfo, AppRuntime, ListenerScanner, ProcessFacts, list_listeners,
+};
 pub use model::*;
 pub use profile::{ProfileRequest, Runtime};
 pub use session::{

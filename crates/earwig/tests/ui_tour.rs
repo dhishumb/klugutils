@@ -21,7 +21,7 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use earwig::app::tour::Shell;
-use earwig_core::{Session, SessionExport};
+use earwig_core::{AppCategory, Session, SessionExport};
 use earwig_ui::shell_proxy::TOGGLE_LABEL;
 use earwig_ui::{ListenerPicker, ProfileTab, SessionView, ShellProxyState, Tab};
 use egui::accesskit::Role;
@@ -83,7 +83,13 @@ const SMALL: &[&str] = &[
     "26-empty-traffic",
     "32-shells-off",
     "33-shells-running",
+    "33c-shells-running-folded",
     "34-shells-elsewhere",
+    "40-side-default",
+    "41-side-group-expanded",
+    "43-side-filter",
+    "45-side-session-open",
+    "47-side-only-system",
 ];
 
 impl Pass {
@@ -432,7 +438,7 @@ fn sessions() -> Vec<SessionView> {
 // ------------------------------------------------------------- scenes
 
 /// The shell with nothing open: no listeners, then listeners, filtering,
-/// selection, the open-export box (error, then a real file).
+/// selection, the run box, the open-export box (error, then a real file).
 fn shell_scenes(p: &mut Pass) {
     let mut h = p.harness(Shell::new(
         ListenerPicker::with_listeners(vec![]),
@@ -441,12 +447,12 @@ fn shell_scenes(p: &mut Pass) {
         0,
     ));
     p.check(
-        "empty shell: no-listeners placeholder shown",
-        has_label(&h, "No listening processes found yet."),
+        "empty shell: nothing-listening placeholder shown",
+        has_label(&h, "Nothing is listening on a local TCP port."),
     );
     p.check(
-        "empty shell: Open disabled with nothing ticked",
-        !is_enabled(&h, "Open 0 processes"),
+        "empty shell: no Open button until something is selected",
+        !has_label_starting(&h, "Open 0") && !has_label_starting(&h, "Open 1"),
     );
     p.shot(&mut h, "01-shell-empty");
     h.get_by_label_contains("reduced mode: no packet capture")
@@ -458,64 +464,57 @@ fn shell_scenes(p: &mut Pass) {
     );
     p.shot_hover(&mut h, "01b-shell-empty-caps-tooltip");
 
-    let listeners = support::listeners();
-    let n = listeners.len();
+    let specs = support::listener_specs();
+    let n = specs.len();
     let mut h = p.harness(Shell::new(
-        ListenerPicker::with_listeners(listeners),
+        ListenerPicker::with_listeners(support::listeners()),
         support::reduced_caps(),
         vec![],
         0,
     ));
-    let rows = |h: &H| {
-        h.query_all_by_role(Role::CheckBox)
-            .filter(|c| label_of(c).starts_with(':'))
-            .count()
-    };
+    let counts: usize = ["Your projects", "Developer tools", "Apps", "System"]
+        .iter()
+        .map(|g| group_count(&h, g))
+        .sum();
     p.check(
-        &format!("listener list shows all {n} listeners"),
-        rows(&h) == n,
-    );
-    let ticked = |h: &H, label: &str| {
-        h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
-    };
-    click(&mut h, ":8080  orders-api  (pid 81189)");
-    p.check(
-        "ticking a listener enables 'Open 1 process'",
-        is_enabled(&h, "Open 1 process"),
+        &format!("the groups' counts add up to all {n} processes"),
+        counts == n,
     );
     p.check(
-        "rows tick one by one: :9100 of the same process stays unticked",
-        ticked(&h, ":8080  orders-api  (pid 81189)")
-            && !ticked(&h, ":9100  orders-api  (pid 81189)"),
+        "a process with two ports is one card with both",
+        has_label(&h, "orders-api :8080 :9100"),
+    );
+    cmd_click(&mut h, "orders-api :8080 :9100");
+    p.check(
+        "\u{2318}-clicking a card selects it: 'Open 1 process' appears, nothing opens",
+        has_label(&h, "Open 1 process") && h.state().sessions().is_empty(),
     );
     p.shot(&mut h, "02-shell-listeners");
-    click(&mut h, ":9100  orders-api  (pid 81189)");
-    p.check(
-        "two ports of one process: still 'Open 1 process', and the note says why",
-        has_label(&h, "Open 1 process") && has_label_containing(&h, "2 ports ticked, 1 process"),
-    );
-    click(&mut h, ":9100  orders-api  (pid 81189)");
     type_into(&mut h, |h| input_below(h, "Listening").rect(), "node");
-    let shown = rows(&h);
+    let shown = cards_shown(&h);
     p.check(
-        &format!("typing 'node' in the listener filter leaves {shown} of {n} rows"),
+        &format!("typing 'node' in the filter leaves {shown} cards"),
         shown > 0 && shown < n,
     );
-    click(&mut h, ":3000  node  (pid 5151)");
+    cmd_click(&mut h, "web :5173");
     p.check(
-        "selection survives filtering: 'Open 2 processes', one ticked row hidden",
-        is_enabled(&h, "Open 2 processes")
-            && has_label_containing(&h, "1 ticked row hidden by the filter"),
+        "selection survives filtering: 'Open 2 processes', one hidden by the filter",
+        has_label(&h, "Open 2 processes") && has_label_containing(&h, "1 hidden by the filter"),
     );
     p.shot(&mut h, "03-shell-listeners-filtered");
     click_beside(&mut h, "Clear", "Open 2 processes");
     p.check(
         "Clear empties the selection",
-        has_label(&h, "Open 0 processes"),
+        !has_label_starting(&h, "Open 2") && h.state().picker().selected_pids().is_empty(),
     );
     type_into(&mut h, |h| input_below(h, "Listening").rect(), "");
 
     // The run box with "Decrypt HTTPS" ticked.
+    p.check(
+        "the run box starts folded",
+        !has_label(&h, "Run") && h.state().tool_open().is_none(),
+    );
+    click(&mut h, "Run a command");
     type_into(
         &mut h,
         |h| input_left_of(h, "Run").rect(),
@@ -531,6 +530,11 @@ fn shell_scenes(p: &mut Pass) {
     type_into(&mut h, |h| input_left_of(h, "Run").rect(), "");
 
     // Open an exported session: a bad path, then a real export file.
+    click(&mut h, "Open an exported session");
+    p.check(
+        "one tool section open at a time: opening the export box folds the run box",
+        h.state().tool_open() == Some("Open an exported session") && !has_label(&h, "Run"),
+    );
     let missing = p.dir.join("data/no-such-file.json");
     type_into(
         &mut h,
@@ -599,6 +603,11 @@ fn shell_proxy_scenes(p: &mut Pass) {
         .with_shell_proxy(state.clone(), ca.clone(), Some(login.to_string()))
     };
     let mut h = p.harness(shell("/bin/zsh"));
+    p.check(
+        "shells: the section starts folded, with no status while off",
+        !has_label(&h, TOGGLE_LABEL),
+    );
+    click(&mut h, "Shell proxy");
     if p.small {
         p.check(
             "shells: in a short window the setup starts folded",
@@ -624,8 +633,11 @@ fn shell_proxy_scenes(p: &mut Pass) {
     p.reachable(&h, TOGGLE_LABEL);
     p.reachable(&h, "Copy");
     p.check(
-        "shells: the run box is still above the panel",
-        h.get_by_label("Run").rect().bottom() <= h.get_by_label(TOGGLE_LABEL).rect().top(),
+        "shells: the run and export sections are still above it",
+        h.get_by_label("Run a command").rect().bottom()
+            <= h.get_by_label("Shell proxy").rect().top()
+            && h.get_by_label("Open an exported session").rect().bottom()
+                <= h.get_by_label(TOGGLE_LABEL).rect().top(),
     );
     p.shot(&mut h, "32-shells-off");
     click(&mut h, "Copy");
@@ -652,6 +664,14 @@ fn shell_proxy_scenes(p: &mut Pass) {
         has_label(&h, "Process"),
     );
     p.shot(&mut h, "33-shells-running");
+    click(&mut h, "Shell proxy");
+    p.check(
+        "shells: folded while running, the proxy keeps running (status line under the header)",
+        h.state().tool_open().is_none()
+            && matches!(h.state().shell_proxy(), ShellProxyState::Running { .. }),
+    );
+    p.shot(&mut h, "33c-shells-running-folded");
+    click(&mut h, "Shell proxy");
 
     click(&mut h, TOGGLE_LABEL);
     p.check(
@@ -704,6 +724,7 @@ fn shell_proxy_scenes(p: &mut Pass) {
     )
     .unwrap();
     let mut h = p.harness(shell("/bin/zsh"));
+    click(&mut h, "Shell proxy");
     p.check(
         "shells: a proxy run elsewhere is shown, not touched",
         matches!(h.state().shell_proxy(), ShellProxyState::Elsewhere { pid, .. } if *pid == other.id())
@@ -727,6 +748,7 @@ fn shell_proxy_scenes(p: &mut Pass) {
     }
     // A login shell earwig cannot set up.
     let mut h = p.harness(shell("/opt/homebrew/bin/fish"));
+    click(&mut h, "Shell proxy");
     p.check(
         "shells: an unsupported login shell is named, with zsh's line",
         has_label(
@@ -735,7 +757,8 @@ fn shell_proxy_scenes(p: &mut Pass) {
         ),
     );
     p.shot(&mut h, "35-shells-fish");
-    let h = p.harness(shell("/bin/bash"));
+    let mut h = p.harness(shell("/bin/bash"));
+    click(&mut h, "Shell proxy");
     p.check(
         "shells: bash gets the ~/.bashrc line",
         has_label(&h, "eval \"$(earwig shell-init bash)\"")
@@ -753,7 +776,6 @@ fn session_scenes(p: &mut Pass) {
         sessions(),
         0,
     ));
-    click(&mut h, ":8080  orders-api  (pid 81189)");
 
     // --- Traffic (full mode)
     p.check(
@@ -1217,6 +1239,7 @@ fn ui_tour() {
     ] {
         let mut p = Pass::new(theme, w, h, small);
         shell_scenes(&mut p);
+        side_panel_scenes(&mut p);
         shell_proxy_scenes(&mut p);
         session_scenes(&mut p);
         all_files.append(&mut p.files);
@@ -1233,4 +1256,339 @@ fn ui_tour() {
         all_findings.len(),
         dir.display()
     );
+}
+
+// ------------------------------------------------- side panel (listeners)
+
+/// The count in a group's header, "Developer tools (11)".
+fn group_count(h: &H, group: &str) -> usize {
+    let prefix = format!("{group} (");
+    h.query_all_by(move |n| text(n).is_some_and(|t| t.starts_with(&prefix)))
+        .next()
+        .map(|n| label_of(&n))
+        .and_then(|l| {
+            l.rsplit('(')
+                .next()
+                .and_then(|x| x.trim_end_matches(')').parse().ok())
+        })
+        .unwrap_or_else(|| panic!("no header for {group:?}"))
+}
+
+/// A card's accessible name is its title and ports ("apiserver :8000").
+fn is_card_label(l: &str) -> bool {
+    l.split(' ')
+        .any(|w| w.len() > 1 && w.starts_with(':') && w[1..].parse::<u16>().is_ok())
+        && !l.starts_with("select ")
+}
+
+/// Cards on screen.
+fn cards_shown(h: &H) -> usize {
+    h.query_all_by(|n| n.role() == Role::Button && n.label().is_some_and(|l| is_card_label(&l)))
+        .count()
+}
+
+/// ⌘-click the widget labelled `label` (scrolled into view first).
+fn cmd_click(h: &mut H, label: &str) {
+    h.get_by_label(label).scroll_to_me();
+    settle(h);
+    h.get_by_label(label).click_modifiers(Modifiers::COMMAND);
+    settle(h);
+}
+
+fn top_of(h: &H, label: &str) -> f32 {
+    h.get_by_label(label).rect().top()
+}
+
+/// Children posing as listening processes of a project, so clicking their
+/// cards attaches real sessions. Killed on drop (with the harness first).
+struct Workers(Vec<std::process::Child>);
+
+impl Workers {
+    fn spawn(n: usize) -> Workers {
+        Workers(
+            (0..n)
+                .map(|_| {
+                    std::process::Command::new("/bin/sleep")
+                        .arg("120")
+                        .spawn()
+                        .unwrap()
+                })
+                .collect(),
+        )
+    }
+
+    fn listeners(&self) -> Vec<earwig_core::Listener> {
+        self.0
+            .iter()
+            .enumerate()
+            .flat_map(|(i, c)| {
+                let bin = format!("worker-{}", (b'a' + i as u8) as char);
+                support::Spec::new(
+                    c.id(),
+                    &[18_001 + i as u16],
+                    "worker",
+                    &format!("target/debug/{bin} --queue jobs"),
+                )
+                .exe(&format!("/Users/dev/shop/worker/target/debug/{bin}"))
+                .cwd("/Users/dev/shop/worker")
+                .started(1 + i as u64)
+                .listeners()
+            })
+            .collect()
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        for c in &mut self.0 {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+/// The side panel: groups, folding, tooltip, filter, selection, sessions
+/// already open, new listeners, empty states, a long list, a narrow panel.
+fn side_panel_scenes(p: &mut Pass) {
+    let shell = |l: Vec<earwig_core::Listener>| {
+        Shell::new(
+            ListenerPicker::with_listeners(l),
+            support::reduced_caps(),
+            vec![],
+            0,
+        )
+    };
+    let mut h = p.harness(shell(support::listeners()));
+    p.check(
+        "your projects come first, unfolded",
+        has_label(&h, "apiserver :8000")
+            && top_of(&h, "Your projects (6)") < top_of(&h, "Developer tools (11)"),
+    );
+    p.check(
+        "the apiserver venv python is the project 'apiserver'; Rust binaries are theirs",
+        has_label(&h, "apiserver :8000")
+            && has_label(&h, "signalsreport :7880")
+            && has_label(&h, "stocks :7890"),
+    );
+    p.check(
+        "your projects: most recently started on top",
+        top_of(&h, "apiserver :8000") < top_of(&h, "web :5173")
+            && top_of(&h, "web :5173") < top_of(&h, "orders-api :8080 :9100")
+            && top_of(&h, "orders-api :8080 :9100") < top_of(&h, "stocks :7890"),
+    );
+    p.check(
+        "tools, apps and system start folded, with counts",
+        !has_label(&h, "ollama :11434")
+            && group_count(&h, "Developer tools") == 11
+            && group_count(&h, "Apps") == 2
+            && group_count(&h, "System") == 2,
+    );
+    p.check(
+        "no command lines in the list (they are in the tooltip)",
+        !has_label_containing(&h, "--log-format") && !has_label_containing(&h, "-mtu 1500"),
+    );
+    let side_w = h.get_by_label("Your projects (6)").rect().right();
+    p.check(
+        "a very long project name stays inside its card",
+        h.query_all_by(|n| {
+            n.label()
+                .is_some_and(|l| l.starts_with("customer-onboarding"))
+        })
+        .all(|n| n.rect().right() <= side_w + 1.0),
+    );
+    p.shot(&mut h, "40-side-default");
+
+    // Unfold the tools; the four claude processes are one row.
+    click(&mut h, "Developer tools (11)");
+    p.check(
+        "clicking a group's header unfolds it",
+        has_label(&h, "ollama :11434") && has_label(&h, "gvproxy :8888 :59401"),
+    );
+    p.check(
+        "four identical claude processes are one row",
+        has_label(&h, "claude \u{D7}4") && !has_label(&h, "claude :49483"),
+    );
+    click(&mut h, "claude \u{D7}4");
+    p.check(
+        "the claude row unfolds into its four processes",
+        [
+            "claude :49483",
+            "claude :51461",
+            "claude :54818",
+            "claude :65192",
+        ]
+        .iter()
+        .all(|l| has_label(&h, l)),
+    );
+    p.check(
+        "the unfolded group is remembered as such",
+        !h.state()
+            .picker()
+            .collapsed_groups()
+            .contains(&AppCategory::Tool),
+    );
+    p.shot(&mut h, "41-side-group-expanded");
+    click(&mut h, "claude \u{D7}4");
+    click(&mut h, "Developer tools (11)");
+    p.check(
+        "clicking the header again folds it",
+        !has_label(&h, "ollama :11434")
+            && h.state()
+                .picker()
+                .collapsed_groups()
+                .contains(&AppCategory::Tool),
+    );
+
+    // The tooltip has what the card leaves out.
+    h.get_by_label("apiserver :8000").hover();
+    h.run_steps(30);
+    p.check(
+        "hovering a card shows its command line, project and pid",
+        has_label_containing(&h, ".venv/bin/python3 server.py")
+            && has_label_containing(&h, "source/python/apiserver")
+            && has_label_starting(&h, "75435"),
+    );
+    p.shot_hover(&mut h, "42-side-hover-tooltip");
+    h.remove_cursor();
+    settle(&mut h);
+
+    // Filtering unfolds the groups and hides what does not match.
+    type_into(&mut h, |h| input_below(h, "Listening").rect(), "podman");
+    p.check(
+        "filtering 'podman' shows gvproxy, vfkit and Podman Desktop from the folded tools",
+        has_label(&h, "gvproxy :8888 :59401")
+            && has_label(&h, "vfkit :62541")
+            && has_label(&h, "Podman Desktop :44000")
+            && !has_label(&h, "apiserver :8000")
+            && cards_shown(&h) == 3,
+    );
+    p.shot(&mut h, "43-side-filter");
+    type_into(&mut h, |h| input_below(h, "Listening").rect(), "claude");
+    p.check(
+        "while filtering, siblings show one by one",
+        cards_shown(&h) == 4 && has_label(&h, "claude :49483"),
+    );
+    type_into(&mut h, |h| input_below(h, "Listening").rect(), "zzz");
+    p.check(
+        "no match says so",
+        has_label_containing(&h, "Nothing matches") && cards_shown(&h) == 0,
+    );
+    p.shot(&mut h, "43b-side-filter-no-match");
+    click(&mut h, "\u{D7}");
+    p.check(
+        "the filter's \u{D7} clears it",
+        h.state().picker().filter().is_empty() && has_label(&h, "apiserver :8000"),
+    );
+
+    // Selecting several.
+    cmd_click(&mut h, "apiserver :8000");
+    cmd_click(&mut h, "web :5173");
+    p.check(
+        "\u{2318}-clicking two cards offers 'Open 2 processes'",
+        has_label(&h, "Open 2 processes") && h.state().sessions().is_empty(),
+    );
+    p.shot(&mut h, "44-side-multiselect");
+    cmd_click(&mut h, "web :5173");
+    p.check(
+        "\u{2318}-clicking again unselects",
+        has_label(&h, "Open 1 process"),
+    );
+    click_beside(&mut h, "Clear", "Open 1 process");
+    drop(h);
+
+    // A listener that appears while the window is open.
+    let all = support::listeners();
+    let without_web: Vec<_> = all.iter().filter(|l| l.port != 5173).cloned().collect();
+    let mut h = p.harness(shell(without_web));
+    h.state_mut().picker_mut().set_listeners(all);
+    settle(&mut h);
+    p.check(
+        "a listener that appears is marked new (and only it)",
+        h.state().picker().is_new(9020) && !h.state().picker().is_new(75435),
+    );
+    p.shot(&mut h, "46-side-new");
+    drop(h);
+
+    // Only macOS and an app listen.
+    let mut h = p.harness(shell(support::system_only_listeners()));
+    p.check(
+        "none of your projects: the panel says so and how to start one",
+        has_label(&h, "No projects of yours are listening.")
+            && has_label(&h, "Start your app, or run one below.")
+            && group_count(&h, "System") == 2,
+    );
+    p.shot(&mut h, "47-side-only-system");
+    drop(h);
+
+    // A long list scrolls and stays quick.
+    let mut h = p.harness(shell(support::many_listeners(48)));
+    let t = std::time::Instant::now();
+    h.run_steps(10);
+    let per_frame = t.elapsed() / 10;
+    p.check(
+        &format!("66 processes: a frame takes {per_frame:?} (under 50 ms)"),
+        per_frame < std::time::Duration::from_millis(50),
+    );
+    cmd_click(&mut h, "svc-00 :10000");
+    p.check(
+        "the bottom of a long list is reachable by scrolling",
+        has_label(&h, "Open 1 process"),
+    );
+    p.shot(&mut h, "49-side-many");
+    drop(h);
+
+    // Real sessions: single click opens and shows; a second click shows
+    // the same tab; ⌘-click several and Open N.
+    let workers = Workers::spawn(3);
+    let mut l = support::listeners();
+    l.extend(workers.listeners());
+    let mut h = p.harness(shell(l));
+    cmd_click(&mut h, "worker :18002");
+    cmd_click(&mut h, "worker :18003");
+    click(&mut h, "Open 2 processes");
+    p.check(
+        "Open 2 processes opens two sessions",
+        h.state().sessions().len() == 2 && h.state().picker().selected_pids().is_empty(),
+    );
+    click(&mut h, "worker :18001");
+    let pid1 = workers.0[0].id();
+    p.check(
+        "a single click on a card opens its session and shows it",
+        h.state().sessions().len() == 3
+            && h.state().sessions()[h.state().active()].session().pid() == pid1,
+    );
+    h.state_mut().set_active(0);
+    settle(&mut h);
+    click(&mut h, "worker :18001");
+    p.check(
+        "clicking a listener that is open already shows its tab, no duplicate",
+        h.state().sessions().len() == 3
+            && h.state().sessions()[h.state().active()].session().pid() == pid1,
+    );
+    p.shot(&mut h, "45-side-session-open");
+    drop(h);
+    drop(workers);
+
+    // The narrowest side panel (220 px).
+    if !p.small {
+        let size = Vec2::new(846.0, 600.0);
+        let mut h = Harness::builder()
+            .with_size(size)
+            .with_theme(p.theme)
+            .with_max_steps(16)
+            .wgpu()
+            .build_eframe(|_| shell(support::listeners()));
+        h.run_ok();
+        let w = h.get_by_label("Your projects (6)").rect().right();
+        p.check(
+            &format!("narrow panel: the list is {w:.0} px wide and every card fits"),
+            w <= 222.0
+                && h.query_all_by(|n| {
+                    n.role() == Role::Button && n.label().is_some_and(|l| is_card_label(&l))
+                })
+                .all(|n| n.rect().right() <= w + 1.0),
+        );
+        click(&mut h, "Developer tools (11)");
+        p.shot(&mut h, "50-side-narrow-220");
+    }
 }

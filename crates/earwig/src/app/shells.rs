@@ -10,7 +10,8 @@ use earwig_core::proxy::shared::{SharedProxyStatus, shared_status, state_dir};
 use earwig_core::proxy::shell::{Shell, setup_line};
 use earwig_core::{Error, Session, SharedProxyOptions};
 use earwig_ui::{
-    SessionView, ShellProxyAction, ShellProxyPanel, ShellProxyState, shell_proxy_panel,
+    SessionView, ShellProxyAction, ShellProxyPanel, ShellProxyState, Tone, shell_proxy_panel,
+    shell_proxy_status,
 };
 use egui::Ui;
 
@@ -33,8 +34,6 @@ pub(crate) struct ShellProxy {
     checked: Option<Instant>,
     error: Option<String>,
     copied: Option<Instant>,
-    /// Height of the panel last frame, kept free under the picker.
-    pub(crate) height: f32,
 }
 
 impl ShellProxy {
@@ -64,7 +63,6 @@ impl ShellProxy {
             checked: None,
             error: None,
             copied: None,
-            height: 0.0,
         }
     }
 
@@ -152,12 +150,8 @@ impl ShellProxy {
         self.refresh(sessions);
     }
 
-    pub(crate) fn show(
-        &mut self,
-        ui: &mut Ui,
-        sessions: &mut Vec<SessionView>,
-        active: &mut usize,
-    ) {
+    /// Keep the state current; call every frame, shown or folded.
+    pub(crate) fn tick(&mut self, sessions: &[SessionView], ctx: &egui::Context) {
         // Our tab closed (its session dropped and stopped) or ended.
         if self.ours.is_some() && self.our_running(sessions).is_none() {
             self.ours = None;
@@ -174,6 +168,29 @@ impl ShellProxy {
         {
             self.copied = None;
         }
+        // Another process may start or stop the shared proxy any time.
+        ctx.request_repaint_after(if self.copied.is_some() {
+            Duration::from_millis(500)
+        } else {
+            CHECK_EVERY
+        });
+    }
+
+    /// One coloured line for the folded section: running, elsewhere, or
+    /// the last start failure.
+    pub(crate) fn status(&self) -> Option<(Tone, String)> {
+        match &self.error {
+            Some(e) => Some((Tone::Bad, e.clone())),
+            None => shell_proxy_status(&self.state),
+        }
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        ui: &mut Ui,
+        sessions: &mut Vec<SessionView>,
+        active: &mut usize,
+    ) {
         let shell = self.login_shell.as_deref().and_then(Shell::parse);
         let for_shell = shell.unwrap_or(Shell::Zsh);
         let line = setup_line(for_shell, &self.earwig);
@@ -191,12 +208,10 @@ impl ShellProxy {
             shell_supported: shell.is_some(),
             error: self.error.as_deref(),
             copied: self.copied.is_some(),
-            // Open when there is room for it and the listeners.
-            setup_open: ui.max_rect().height() >= 760.0,
+            // Open when the window has room for it and the list.
+            setup_open: ui.ctx().content_rect().height() >= 760.0,
         };
-        let top = ui.cursor().top();
         let action = shell_proxy_panel(ui, &panel);
-        self.height = ui.cursor().top() - top;
         match action {
             Some(ShellProxyAction::Start) => self.start(sessions, active),
             Some(ShellProxyAction::Stop) => self.stop(sessions),
@@ -211,11 +226,5 @@ impl ShellProxy {
             }
             _ => {}
         }
-        // Another process may start or stop the shared proxy any time.
-        ui.ctx().request_repaint_after(if self.copied.is_some() {
-            Duration::from_millis(500)
-        } else {
-            CHECK_EVERY
-        });
     }
 }

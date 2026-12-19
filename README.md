@@ -54,15 +54,26 @@ their module and source line, modules, heap snapshots and growth; `--json`
 prints one object `{schema, pid, profile, heap, heap_growth, leaks,
 alloc_sites, notices}`.
 
-In the window: tick processes on the left and press Open (or double-click
-one), or type a command to run (tick "Decrypt HTTPS (launch through
-proxy)" to see its HTTPS contents). Each session has Traffic, Connections, Logs
+In the window, the left panel lists what is listening by app, not by
+process: **Your projects** first (named after the project directory, so
+`.venv/bin/python3 server.py` in `~/src/apiserver` is `apiserver`; a binary
+under `target/` is its project's), each with its ports, runtime and a short
+label (`server.py`, `vite`, `uvicorn app:app`); then **Developer tools**
+(databases, podman, ollama, AI CLIs, ...), **Apps** and **System**, folded
+with a count (folding is remembered). Identical processes fold into one row
+(`claude ×4`). Click an app to open its session (or show it, when open
+already; open ones are marked); ⌘- or shift-click to select several, then
+"Open N". Hover for the full command line, directory and executable. The
+filter matches project, name, port, pid, command and directory. At the
+bottom, folded: "Run a command" (with "Decrypt HTTPS (launch through
+proxy)" to see its HTTPS contents), "Open an exported session" and the
+shell proxy. Each session has Traffic, Connections, Logs
 and Profile tabs. Click a header to sort (again to reverse), type in the box
 under a header to filter that column (`text`, `!text`, `>N`, `<=N`, `=N`),
 search across all columns, pause, clear (hides the rows so far; "Show
 cleared" brings them back), click a row for details. Tables wider than the
 window scroll sideways. Export (top right of a session) writes the session
-to one JSON file; "Open an exported session" on the left (or `earwig open
+to one JSON file; "Open an exported session" at the bottom left (or `earwig open
 FILE`) brings it back as a recorded session, labelled with the time it was
 exported and, if the process had ended by then, how.
 
@@ -205,8 +216,9 @@ eval "$(earwig shell-init zsh)"
 `earwig` is not on your `PATH`, `earwig shell-init zsh` prints the line
 with its full path.) Then:
 
-- start the shared proxy: tick **HTTPS proxy for my shells** in the
-  window's side panel (it opens a tab with the traffic, and a Process
+- start the shared proxy: tick **HTTPS proxy for my shells** under "Shell
+  proxy" at the bottom of the window's side panel (folded, it still shows
+  whether the proxy is on; it opens a tab with the traffic, and a Process
   column naming each client, e.g. `curl (4242)`), or run `earwig proxy`;
 - in a shell, `earwig-proxy on`. Commands started from that shell while
   the proxy runs get the proxy and CA variables listed above; when the
@@ -329,8 +341,12 @@ Three crates:
 - `earwig-core`: the SDK. No UI, no async runtime, no global state; each
   session owns its threads. Cargo feature `pcap` (off by default) adds
   packet capture through libpcap, and `proxy` (off by default) the HTTPS
-  proxy (rustls, rcgen), so consumers can build without either. The
-  protocol parsers (`net::{packet, reasm, http, h2, hpack, grpc, protobuf,
+  proxy (rustls, rcgen), so consumers can build without either. Each
+  `Listener` from `list_listeners` carries an `app` (`AppInfo`: `category`
+  `project`/`tool`/`app`/`system`, `title`, `label`, `runtime`, `project`,
+  `cwd`, `exe`, `started_ms`; also in `earwig list --json`);
+  `ListenerScanner` lists repeatedly and caches it per (pid, start time).
+  The protocol parsers (`net::{packet, reasm, http, h2, hpack, grpc, protobuf,
   dns, tls}`), redaction (`redact`), the proxy's options and helpers
   (`proxy::{ProxyOptions, env_vars, ca_dir, trust_instructions,
   remove_ca}`), the shared proxy's state (`proxy::shared`:
@@ -348,7 +364,7 @@ Three crates:
 ```rust
 use earwig_core::{list_listeners, Session, Event, Query, LogColumn, SortDir};
 
-let listeners = list_listeners()?;                 // Vec<Listener>: port, pid, name, command
+let listeners = list_listeners()?;                 // Vec<Listener>: port, pid, name, command, app
 let session = Session::attach(listeners[0].pid)?;  // or Session::launch(&["cargo", "run"])
 println!("{}", session.capabilities().summary);    // "reduced mode: no packet capture, ..."
 

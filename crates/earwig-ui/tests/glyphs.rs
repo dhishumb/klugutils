@@ -185,7 +185,8 @@ fn every_drawn_glyph_is_in_eguis_default_fonts() {
     rust_files(&root.join("earwig-ui/src"), &mut files);
     rust_files(&root.join("earwig-core/src"), &mut files);
     files.push(root.join("earwig/src/app.rs"));
-    files.push(root.join("earwig/src/app/tour.rs"));
+    // The app shell's modules (side panel, shell proxy, tour).
+    rust_files(&root.join("earwig/src/app"), &mut files);
     let mut seen: BTreeMap<char, String> = BTreeMap::new();
     let mut missing = Vec::new();
     for f in &files {

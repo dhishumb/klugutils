@@ -7,7 +7,6 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use earwig_core::aws_ranges::AwsRanges;
@@ -18,10 +17,10 @@ use earwig_core::net::{dns, grpc, tls};
 use earwig_core::platform::BpfProbe;
 use earwig_core::profile::{heap, node, sample};
 use earwig_core::{
-    Capabilities, ConnState, Connection, Direction, EXPORT_FORMAT, ExitInfo, Flow, FlowKind,
-    GrpcCall, HostSource, HttpMessage, Listener, LogRecord, LogSource, Notice, NoticeLevel,
-    ProcessInfo, Protocol, ProxyStatus, SCHEMA_VERSION, SessionExport, SessionInfo, logparse,
-    parse, redact, services,
+    AppInfo, Capabilities, ConnState, Connection, Direction, EXPORT_FORMAT, ExitInfo, Flow,
+    FlowKind, GrpcCall, HostSource, HttpMessage, Listener, LogRecord, LogSource, Notice,
+    NoticeLevel, ProcessFacts, ProcessInfo, Protocol, ProxyStatus, SCHEMA_VERSION, SessionExport,
+    SessionInfo, logparse, parse, redact, services,
 };
 
 /// 2026-12-18 09:41:00 UTC. Every timestamp is an offset from this.
@@ -114,93 +113,270 @@ pub fn full_caps() -> Capabilities {
 
 // ----------------------------------------------------------- listeners
 
-/// The `lsof` fixture's listeners (python on 8000, node on 3000, postgres
-/// on 5432), grouped per (pid, port) as `list_listeners` does, plus a few
-/// more so the list has a realistic length, a long command line and one
-/// whose command line is unreadable.
+/// Listeners shaped like a real developer's Mac: a few of your own apps
+/// (a Python venv server, Rust binaries under `target/`, a vite dev server,
+/// one with a very long project name) among developer tools (ollama,
+/// podman's gvproxy and vfkit with long command lines, four identical
+/// `claude` processes, databases), apps and macOS services. Each one's
+/// [`AppInfo`] comes from earwig's own classifier over a fake home folder
+/// (see [`listener_specs`]).
 pub fn listeners() -> Vec<Listener> {
-    let procs = parse::parse_lsof(fixture!("lsof_listen.txt"));
-    let mut by_key: BTreeMap<(u16, u32), Listener> = BTreeMap::new();
-    let command_of = |name: &str| match name {
-        "python3.12" => "python3.12 -m uvicorn shop.main:app --host 0.0.0.0 --port 8000 --reload",
-        "node" => "node --inspect=127.0.0.1:9229 server.js",
-        "postgres" => {
-            "/opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16"
-        }
-        _ => "",
-    };
-    for l in parse::lsof_listeners(&procs) {
-        let e = by_key.entry((l.port, l.pid)).or_insert_with(|| Listener {
-            port: l.port,
-            pid: l.pid,
-            name: l.command.clone(),
-            command: command_of(&l.command).to_string(),
-            addresses: Vec::new(),
-        });
-        if !e.addresses.contains(&l.addr) {
-            e.addresses.push(l.addr);
+    listener_specs().iter().flat_map(Spec::listeners).collect()
+}
+
+/// One fixture process.
+#[derive(Clone, Debug)]
+pub struct Spec {
+    pub pid: u32,
+    pub ports: Vec<u16>,
+    pub name: &'static str,
+    pub command: String,
+    pub exe: Option<String>,
+    pub cwd: Option<String>,
+    /// Minutes before [`BASE`] it started.
+    pub started_min_ago: Option<u64>,
+    pub addresses: Vec<IpAddr>,
+}
+
+/// The fake home folder of the fixtures.
+pub const HOME: &str = "/Users/dev";
+
+/// Project markers in the fake home folder.
+const MARKERS: &[&str] = &[
+    "/Users/dev/source/python/apiserver/pyproject.toml",
+    "/Users/dev/source/poc/signalsreport/Cargo.toml",
+    "/Users/dev/source/poc/signalsreport/.git",
+    "/Users/dev/source/poc/stocks/Cargo.toml",
+    "/Users/dev/shop/orders-api/Cargo.toml",
+    "/Users/dev/shop/web/package.json",
+    "/Users/dev/source/rust/klugutils/Cargo.toml",
+    "/Users/dev/work/customer-onboarding-workflow-orchestration-service/package.json",
+    "/Users/dev/shop/worker/Cargo.toml",
+];
+
+impl Spec {
+    pub fn new(pid: u32, ports: &[u16], name: &'static str, command: &str) -> Spec {
+        Spec {
+            pid,
+            ports: ports.to_vec(),
+            name,
+            command: command.to_string(),
+            exe: None,
+            cwd: None,
+            started_min_ago: None,
+            addresses: vec!["127.0.0.1".parse().unwrap()],
         }
     }
-    let any4: IpAddr = "0.0.0.0".parse().unwrap();
-    let lo4: IpAddr = "127.0.0.1".parse().unwrap();
-    let any6: IpAddr = "::".parse().unwrap();
-    for (port, pid, name, command, addrs) in [
-        (
-            8080,
+
+    pub fn exe(mut self, e: &str) -> Spec {
+        self.exe = Some(e.to_string());
+        self
+    }
+
+    pub fn cwd(mut self, c: &str) -> Spec {
+        self.cwd = Some(c.to_string());
+        self
+    }
+
+    pub fn started(mut self, min_ago: u64) -> Spec {
+        self.started_min_ago = Some(min_ago);
+        self
+    }
+
+    pub fn on(mut self, addrs: &[&str]) -> Spec {
+        self.addresses = addrs.iter().map(|a| a.parse().unwrap()).collect();
+        self
+    }
+
+    /// What earwig's classifier makes of it.
+    pub fn app(&self) -> AppInfo {
+        let exists = |p: &std::path::Path| MARKERS.iter().any(|m| std::path::Path::new(m) == p);
+        let mut app = AppInfo::classify(
+            &ProcessFacts {
+                name: self.name,
+                command: &self.command,
+                exe: self.exe.as_deref(),
+                cwd: self.cwd.as_deref(),
+                home: Some(HOME),
+            },
+            &exists,
+        );
+        app.started_ms = self.started_min_ago.map(|m| BASE - m * 60_000);
+        app
+    }
+
+    pub fn listeners(&self) -> Vec<Listener> {
+        let app = self.app();
+        self.ports
+            .iter()
+            .map(|&port| Listener {
+                port,
+                pid: self.pid,
+                name: self.name.into(),
+                command: self.command.clone(),
+                addresses: self.addresses.clone(),
+                app: Some(app.clone()),
+            })
+            .collect()
+    }
+}
+
+/// The processes of [`listeners`].
+pub fn listener_specs() -> Vec<Spec> {
+    let any = ["0.0.0.0", "::"];
+    let podman = "/opt/homebrew/Cellar/podman/6.1.4/libexec/podman";
+    let mut v = vec![
+        // Your projects.
+        Spec::new(
+            75435,
+            &[8000],
+            "python3.13",
+            "/Users/dev/source/python/apiserver/.venv/bin/python3 server.py",
+        )
+        .exe("/opt/homebrew/Cellar/python@3.13/3.13.5/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python")
+        .cwd("/Users/dev/source/python/apiserver")
+        .started(12),
+        Spec::new(
             81189,
+            &[8080, 9100],
             "orders-api",
             "target/debug/orders-api --config config/dev.toml --listen 0.0.0.0:8080 --log-format json --metrics-listen 127.0.0.1:9100 --otlp-endpoint http://localhost:4317",
-            vec![any4],
-        ),
-        (
-            9100,
-            81189,
-            "orders-api",
-            "target/debug/orders-api --config config/dev.toml --listen 0.0.0.0:8080 --log-format json --metrics-listen 127.0.0.1:9100 --otlp-endpoint http://localhost:4317",
-            vec![lo4],
-        ),
-        (
-            6379,
-            7311,
-            "redis-server",
-            "redis-server *:6379",
-            vec![any4, any6],
-        ),
-        (
-            5173,
+        )
+        .exe("/Users/dev/shop/orders-api/target/debug/orders-api")
+        .cwd("/Users/dev/shop/orders-api")
+        .started(45)
+        .on(&["0.0.0.0"]),
+        Spec::new(
             9020,
+            &[5173],
             "node",
             "node /Users/dev/shop/web/node_modules/.bin/vite --port 5173",
-            vec![lo4],
-        ),
-        (
-            7000,
-            611,
+        )
+        .cwd("/Users/dev/shop/web")
+        .started(40),
+        Spec::new(92655, &[7890], "stock-portal", "./target/release/stock-portal")
+            .exe("/Users/dev/source/poc/stocks/target/release/stock-portal")
+            .cwd("/Users/dev/source/poc/stocks")
+            .started(180),
+        Spec::new(
+            44120,
+            &[3001],
+            "node",
+            "node --enable-source-maps dist/server.js",
+        )
+        .cwd("/Users/dev/work/customer-onboarding-workflow-orchestration-service")
+        .started(600),
+        Spec::new(
+            1269,
+            &[7880],
+            "signals-portal",
+            "/Users/dev/source/poc/signalsreport/target/release/signals-portal",
+        )
+        .exe("/Users/dev/source/poc/signalsreport/target/release/signals-portal")
+        .cwd("/")
+        .started(4_000),
+        // Developer tools and services.
+        Spec::new(1266, &[11434], "ollama", "/opt/homebrew/opt/ollama/bin/ollama serve")
+            .exe("/opt/homebrew/Cellar/ollama/0.13.0/bin/ollama")
+            .cwd("/opt/homebrew/var"),
+        Spec::new(1276, &[11435], "aalpaca", "/Users/dev/.aalpaca/bin/aalpaca serve")
+            .exe("/Users/dev/.aalpaca/bin/aalpaca")
+            .cwd("/Users/dev/.aalpaca"),
+        Spec::new(
+            1519,
+            &[8888, 59401],
+            "gvproxy",
+            &format!("{podman}/gvproxy -mtu 1500 -ssh-port 59401 -listen-vfkit unixgram:///var/folders/fq/zpkg70ld3wzcy3qx5tr11cmw0000gn/T/podman/podman-machine-default-gvproxy.sock -forward-sock /Users/dev/.local/share/containers/podman/machine/podman.sock -forward-dest /run/podman/podman.sock -forward-user root -forward-identity /Users/dev/.local/share/containers/podman/machine/machine -pid-file /var/folders/fq/zpkg70ld3wzcy3qx5tr11cmw0000gn/T/podman/gvproxy.pid"),
+        )
+        .exe(&format!("{podman}/gvproxy"))
+        .on(&any),
+        Spec::new(
+            1648,
+            &[62541],
+            "vfkit",
+            &format!("{podman}/vfkit --cpus 4 --memory 8192 --bootloader efi,variable-store=/Users/dev/.local/share/containers/podman/machine/applehv/efi-bl-podman-machine-default,create --device virtio-blk,path=/Users/dev/.local/share/containers/podman/machine/applehv/podman-machine-default-arm64.raw --device virtio-rng --device virtio-vsock,port=1025,socketURL=/var/folders/fq/T/podman/podman-machine-default.sock,listen --restful-uri tcp://localhost:62541"),
+        )
+        .exe(&format!("{podman}/vfkit")),
+        Spec::new(
+            7917,
+            &[44000],
+            "Podman Desktop",
+            "/Applications/Podman Desktop.app/Contents/MacOS/Podman Desktop",
+        )
+        .exe("/Applications/Podman Desktop.app/Contents/MacOS/Podman Desktop")
+        .cwd("/"),
+        Spec::new(
+            6262,
+            &[5432],
+            "postgres",
+            "/opt/homebrew/opt/postgresql@16/bin/postgres -D /opt/homebrew/var/postgresql@16",
+        )
+        .on(&any),
+        Spec::new(7311, &[6379], "redis-server", "redis-server *:6379").on(&any),
+        // Apps.
+        Spec::new(
+            36530,
+            &[7679],
+            "Google Drive",
+            "/Applications/Google Drive.app/Contents/MacOS/Google Drive --auto_restart_count=1 --first_auto_restart_timestamp=1997680 --single_process --parent_version=135.0.1.0",
+        )
+        .exe("/Applications/Google Drive.app/Contents/MacOS/Google Drive")
+        .cwd("/"),
+        Spec::new(4410, &[57621], "Spotify", "/Applications/Spotify.app/Contents/MacOS/Spotify")
+            .exe("/Applications/Spotify.app/Contents/MacOS/Spotify")
+            .on(&any),
+        // macOS.
+        Spec::new(
+            710,
+            &[5000, 7000],
             "ControlCenter",
             "/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter",
-            vec![any4, any6],
-        ),
-        (49152, 588, "rapportd", "", vec![any4, any6]),
-        (
-            4317,
-            12001,
-            "otelcol-contrib",
-            "otelcol-contrib --config otel.yaml",
-            vec![lo4],
-        ),
+        )
+        .exe("/System/Library/CoreServices/ControlCenter.app/Contents/MacOS/ControlCenter")
+        .on(&any),
+        Spec::new(588, &[49152], "rapportd", "").on(&any),
+    ];
+    // Four identical AI CLI sessions, each working in another project.
+    for (pid, port, cwd) in [
+        (3002, 49483, "/Users/dev/source/poc/signalsreport"),
+        (82500, 51461, "/Users/dev/source/poc/stocks"),
+        (73408, 54818, "/Users/dev/source/rust/klugutils"),
+        (54068, 65192, "/Users/dev/source/rust"),
     ] {
-        by_key.insert(
-            (port, pid),
-            Listener {
-                port,
-                pid,
-                name: name.into(),
-                command: command.into(),
-                addresses: addrs,
-            },
+        v.push(
+            Spec::new(pid, &[port], "claude", "claude")
+                .exe("/Users/dev/.local/share/claude/versions/2.1.3")
+                .cwd(cwd),
         );
     }
-    by_key.into_values().collect()
+    v
+}
+
+/// Only macOS and an app listen: none of your projects.
+pub fn system_only_listeners() -> Vec<Listener> {
+    listener_specs()
+        .iter()
+        .filter(|s| matches!(s.name, "ControlCenter" | "rapportd" | "Google Drive"))
+        .flat_map(Spec::listeners)
+        .collect()
+}
+
+/// The fixture plus `n` more of your projects (a long list that
+/// scrolls).
+pub fn many_listeners(n: u32) -> Vec<Listener> {
+    let mut v = listeners();
+    for i in 0..n {
+        let s = Spec::new(
+            20_000 + i,
+            &[(10_000 + i) as u16],
+            "node",
+            &format!("node /Users/dev/svc/svc-{i:02}/server.js"),
+        )
+        .cwd(&format!("/Users/dev/svc/svc-{i:02}"))
+        .started(u64::from(1000 + i));
+        v.extend(s.listeners());
+    }
+    v
 }
 
 // --------------------------------------------------------- connections

@@ -28,7 +28,7 @@ pub struct ProcessInfo {
 }
 
 /// A process listening on a local TCP port.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Listener {
     pub port: u16,
     pub pid: u32,
@@ -36,6 +36,9 @@ pub struct Listener {
     pub command: String,
     /// Addresses the port is bound on (`0.0.0.0`, `::`, `127.0.0.1`, ...).
     pub addresses: Vec<IpAddr>,
+    /// What app the process is (project, runtime, category), when known.
+    #[serde(default)]
+    pub app: Option<crate::listeners::AppInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

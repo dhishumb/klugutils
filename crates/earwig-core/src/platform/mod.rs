@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 
 use crate::parse::NettopSocket;
 
+pub(crate) mod app_facts;
+
 pub const NETTOP: &str = "/usr/bin/nettop";
 pub const LOG: &str = "/usr/bin/log";
 pub const LSOF: &str = "/usr/sbin/lsof";
