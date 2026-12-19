@@ -35,7 +35,7 @@ use crate::event::{
 use crate::export::{EXPORT_FORMAT, SessionExport};
 use crate::model::{
     AllocSites, Connection, Flow, FunctionTime, HeapSnapshot, LeakReport, LogRecord, LogSource,
-    ProcessInfo, ProfileSample, now_ms,
+    Millis, ProcessInfo, ProfileSample, now_ms,
 };
 use crate::platform;
 use crate::profile::{HeapGrowth, ProfileRequest, heap_growth};
@@ -708,8 +708,21 @@ impl Session {
             heap: g.heap.clone(),
             leaks: g.leaks.clone(),
             alloc_sites: g.alloc_sites.clone(),
-            exit: g.exited.clone(),
+            // A reopened export keeps its own ending: the `exited` event
+            // it replays for a process that was still running is not one.
+            exit: match &g.recorded {
+                Some(r) => r.exit.clone(),
+                None => g.exited.clone(),
+            },
+            proxy: g.proxy.clone(),
         }
+    }
+
+    /// For a session reopened from an export ([`Session::open_export`],
+    /// [`Session::load`]): when it was exported and how the process had
+    /// ended by then. `None` for live sessions.
+    pub fn recorded(&self) -> Option<Recorded> {
+        self.hub.lock().recorded.clone()
     }
 
     /// Write [`Session::export`] to `path`.
@@ -719,7 +732,10 @@ impl Session {
 
     /// Reopen an export: a session that runs nothing, whose queries and
     /// [`Session::subscribe`] give the exported data. Profiling and other
-    /// live actions return [`Error::Unavailable`].
+    /// live actions return [`Error::Unavailable`]. Subscribers get an
+    /// `exited` event last, also when the process was still running at
+    /// export time (then with neither code nor signal);
+    /// [`Session::recorded`] tells the two apart.
     pub fn open_export(export: SessionExport) -> Session {
         let opts = SessionOptions::default();
         let hub = Arc::new(Hub::new(
@@ -730,6 +746,10 @@ impl Session {
         ));
         // Stop first: nothing runs, live actions are refused.
         hub.stop();
+        hub.lock().recorded = Some(Recorded {
+            exported_ms: export.exported_ms,
+            exit: export.exit.clone(),
+        });
         let mut events = export.events();
         if export.exit.is_none() {
             events.push(Event::Exited(ExitInfo {
@@ -747,6 +767,17 @@ impl Session {
     pub fn load(path: impl AsRef<std::path::Path>) -> Result<Session> {
         Ok(Session::open_export(SessionExport::load(path)?))
     }
+}
+
+/// Where a reopened session's data came from (see [`Session::recorded`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Recorded {
+    /// When the export was written.
+    pub exported_ms: Millis,
+    /// How the process had ended when it was exported; `None` when it was
+    /// still running then.
+    pub exit: Option<ExitInfo>,
 }
 
 impl Drop for Session {

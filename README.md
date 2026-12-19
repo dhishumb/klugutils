@@ -59,10 +59,12 @@ one), or type a command to run (tick "Decrypt HTTPS (launch through
 proxy)" to see its HTTPS contents). Each session has Traffic, Connections, Logs
 and Profile tabs. Click a header to sort (again to reverse), type in the box
 under a header to filter that column (`text`, `!text`, `>N`, `<=N`, `=N`),
-search across all columns, pause, clear, click a row for details. Export
-(top right of a session) writes the session to one JSON file; "Open an
-exported session" on the left (or `earwig open FILE`) brings it back as a
-finished session.
+search across all columns, pause, clear (hides the rows so far; "Show
+cleared" brings them back), click a row for details. Tables wider than the
+window scroll sideways. Export (top right of a session) writes the session
+to one JSON file; "Open an exported session" on the left (or `earwig open
+FILE`) brings it back as a recorded session, labelled with the time it was
+exported and, if the process had ended by then, how.
 
 ## Full and reduced mode
 
@@ -417,8 +419,10 @@ Event types:
 
 An export file (`earwig export`, the window's Export) is one object:
 `{"format":"earwig-session","schema":1,"exported_ms",info,connections,
-flows,logs,notices,profiles,heap,leaks,alloc_sites,exit}` using the same
-types.
+flows,logs,notices,profiles,heap,leaks,alloc_sites,exit,proxy}` using the
+same types. `exit` is null when the process was still running at export;
+`proxy` (the HTTPS proxy's last status, may be absent) was added later and
+older files without it still open.
 
 `seq` counts a stream's lines from 0 with no gaps. Within one `schema`
 version fields are only added; consumers should skip unknown `type`s (the

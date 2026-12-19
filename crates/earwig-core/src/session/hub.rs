@@ -53,6 +53,8 @@ pub(crate) struct Inner {
     pub(crate) alloc_sites: Option<AllocSites>,
     /// The HTTPS proxy's last status, for sessions with one.
     pub(crate) proxy: Option<ProxyStatus>,
+    /// Set when the session was reopened from an export.
+    pub(crate) recorded: Option<super::Recorded>,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
 }
@@ -102,6 +104,7 @@ impl Hub {
                 leaks: None,
                 alloc_sites: None,
                 proxy: None,
+                recorded: None,
                 subscribers: Vec::new(),
             }),
             stop: AtomicBool::new(false),

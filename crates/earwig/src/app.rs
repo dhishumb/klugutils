@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use earwig_core::{Session, SessionOptions, capabilities};
-use earwig_ui::{ListenerPicker, PickerAction, SessionView, capabilities_line};
+use earwig_ui::{ListenerPicker, PickerAction, SessionView, Tone, capabilities_line, expand_tilde};
 use egui::{RichText, Ui};
 
 const TITLE: &str = "earwig";
@@ -16,6 +16,8 @@ struct EarwigApp {
     error: Option<String>,
     caps: earwig_core::Capabilities,
     open_path: String,
+    /// The side panel (listeners, run box) is shown.
+    side_open: bool,
 }
 
 impl EarwigApp {
@@ -27,6 +29,7 @@ impl EarwigApp {
             error: None,
             caps: capabilities(),
             open_path: open.clone().unwrap_or_default(),
+            side_open: true,
         };
         if let Some(p) = open {
             app.open_export(&p);
@@ -36,7 +39,7 @@ impl EarwigApp {
 
     /// Reopen an exported session as a (finished) tab.
     fn open_export(&mut self, path: &str) {
-        match Session::load(path) {
+        match Session::load(expand_tilde(path)) {
             Ok(s) => {
                 let mut view = SessionView::new(s);
                 // Recorded profiling is the usual reason to open one.
@@ -54,12 +57,11 @@ impl EarwigApp {
     }
 
     fn open_panel(&mut self, ui: &mut Ui) {
-        ui.label(RichText::new("Open an exported session").strong());
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.open_path)
                     .hint_text("path to earwig-….json")
-                    .desired_width(ui.available_width() - 60.0),
+                    .desired_width((ui.available_width() - 60.0).max(60.0)),
             );
             if ui.button("Open").clicked() {
                 let p = self.open_path.trim().to_string();
@@ -120,7 +122,9 @@ impl EarwigApp {
         ui.horizontal_wrapped(|ui| {
             for (i, s) in self.sessions.iter().enumerate() {
                 let mut label = s.title().to_string();
-                if !s.is_running() {
+                if s.recorded().is_some() {
+                    label.push_str(" · recorded");
+                } else if !s.is_running() {
                     label.push_str(" · ended");
                 }
                 if ui.selectable_label(self.active == i, label).clicked() {
@@ -148,18 +152,46 @@ impl EarwigApp {
 impl eframe::App for EarwigApp {
     fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
-        egui::Panel::left("listeners")
-            .resizable(true)
-            .default_size(340.0)
-            .show(root, |ui| {
-                self.open_panel(ui);
-                if let Some(a) = self.picker.show(ui) {
-                    self.handle(a);
-                }
-            });
+        // About a quarter of the window, within reason; the user can drag
+        // it wider or hide it.
+        let width = root.available_width();
+        let side = (width * 0.26).clamp(220.0, 340.0);
+        if self.side_open {
+            egui::Panel::left("listeners")
+                .resizable(true)
+                .default_size(side)
+                .size_range(200.0..=(width * 0.5).max(240.0))
+                .show(root, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Open an exported session").strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            // ⏴: in egui's default fonts.
+                            if ui
+                                .small_button("\u{23F4} Hide")
+                                .on_hover_text("hide this panel (more room for the tables)")
+                                .clicked()
+                            {
+                                self.side_open = false;
+                            }
+                        });
+                    });
+                    self.open_panel(ui);
+                    if let Some(a) = self.picker.show(ui) {
+                        self.handle(a);
+                    }
+                });
+        }
         egui::CentralPanel::default().show(root, |ui| {
+            if !self.side_open
+                && ui
+                    .small_button("\u{23F5} Processes")
+                    .on_hover_text("show the listening processes and the run box")
+                    .clicked()
+            {
+                self.side_open = true;
+            }
             if let Some(e) = &self.error {
-                ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
+                ui.colored_label(Tone::Bad.of(ui), e);
             }
             // Keep background sessions' channels drained.
             for (i, s) in self.sessions.iter_mut().enumerate() {
@@ -173,13 +205,17 @@ impl eframe::App for EarwigApp {
                     ui.heading("earwig");
                     ui.label("Pick one or more listening processes on the left and press Open,");
                     ui.label("or run a command under earwig to capture its output too.");
-                    ui.add_space(8.0);
-                    capabilities_line(ui, &self.caps);
-                    ui.label(
-                        RichText::new("Hover the line above for what each mode can see.")
-                            .weak()
-                            .small(),
-                    );
+                    ui.add_space(16.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.vertical_centered(|ui| {
+                            capabilities_line(ui, &self.caps);
+                            ui.label(
+                                RichText::new("Hover the line above for what each mode can see.")
+                                    .weak(),
+                            );
+                        });
+                    });
                 });
                 return;
             }

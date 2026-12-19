@@ -8,7 +8,7 @@
 //! {"format":"earwig-session","schema":1,"exported_ms":1734567890123,
 //!  "info":{...SessionInfo...},"connections":[...],"flows":[...],"logs":[...],
 //!  "notices":[...],"profiles":[...],"heap":[...],"leaks":null,"alloc_sites":null,
-//!  "exit":{"code":0,"signal":null}}
+//!  "exit":{"code":0,"signal":null},"proxy":null}
 //! ```
 //!
 //! Every part uses the same types as the event stream ([`crate::event`]),
@@ -20,7 +20,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::event::{Event, ExitInfo, Notice, SCHEMA_VERSION, SessionInfo};
+use crate::event::{Event, ExitInfo, Notice, ProxyStatus, SCHEMA_VERSION, SessionInfo};
 use crate::model::{
     AllocSites, Connection, Flow, HeapSnapshot, LeakReport, LogRecord, Millis, ProfileSample,
 };
@@ -58,6 +58,10 @@ pub struct SessionExport {
     /// How the process ended, if it had when exported.
     #[serde(default)]
     pub exit: Option<ExitInfo>,
+    /// The HTTPS proxy's last status, for sessions started with one
+    /// (added within schema 1: older files have none).
+    #[serde(default)]
+    pub proxy: Option<ProxyStatus>,
 }
 
 impl SessionExport {
@@ -122,6 +126,9 @@ impl SessionExport {
         }
         if let Some(a) = &self.alloc_sites {
             out.push(Event::AllocSites(Box::new(a.clone())));
+        }
+        if let Some(p) = &self.proxy {
+            out.push(Event::Proxy(p.clone()));
         }
         if let Some(x) = &self.exit {
             out.push(Event::Exited(x.clone()));

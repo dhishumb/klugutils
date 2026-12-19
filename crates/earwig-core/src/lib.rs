@@ -98,7 +98,7 @@ pub use listeners::list_listeners;
 pub use model::*;
 pub use profile::{ProfileRequest, Runtime};
 pub use session::{
-    ProfileOptions, ProfileStatus, Session, SessionOptions, UnifiedLog, is_log_like,
+    ProfileOptions, ProfileStatus, Recorded, Session, SessionOptions, UnifiedLog, is_log_like,
 };
 pub use table::{
     AllocColumn, ConnColumn, FlowColumn, FuncColumn, HeapTypeColumn, LogColumn, ModuleColumn,

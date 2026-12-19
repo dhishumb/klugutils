@@ -6,48 +6,43 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use earwig_core::net::protobuf;
-use earwig_core::table::{clock, human_bytes, human_duration};
+use earwig_core::table::{clock, clock_secs, date_time, human_bytes, human_duration};
 use earwig_core::{
     Capabilities, ConnColumn, ConnState, Connection, Envelope, Event, Feature, Flow, FlowColumn,
     FlowKind, GrpcCall, GrpcMessage, HttpMessage, Level, Listener, LogColumn, LogRecord, Mode,
-    Notice, NoticeLevel, ProxyStatus, Session, list_listeners,
+    Notice, NoticeLevel, ProxyStatus, Recorded, Session, list_listeners,
 };
-use egui::{Color32, RichText, TextEdit, Ui};
+use egui::{RichText, TextEdit, Ui};
 
 use crate::profile::ProfileView;
 use crate::table::{TableStyle, TableView};
+use crate::theme::Tone;
 
-const RED: Color32 = Color32::from_rgb(230, 90, 80);
-const ORANGE: Color32 = Color32::from_rgb(230, 160, 60);
-const GREEN: Color32 = Color32::from_rgb(110, 190, 110);
-const BLUE: Color32 = Color32::from_rgb(110, 160, 230);
-const GREY: Color32 = Color32::from_rgb(140, 140, 140);
-
-/// Colour for a log level.
-pub fn level_color(level: Level) -> Option<Color32> {
+/// Tone for a log level.
+pub fn level_tone(level: Level) -> Option<Tone> {
     match level {
-        Level::Fatal | Level::Error => Some(RED),
-        Level::Warn => Some(ORANGE),
-        Level::Info | Level::Notice => Some(GREEN),
-        Level::Debug | Level::Trace => Some(GREY),
+        Level::Fatal | Level::Error => Some(Tone::Bad),
+        Level::Warn => Some(Tone::Warn),
+        Level::Info | Level::Notice => Some(Tone::Good),
+        Level::Debug | Level::Trace => Some(Tone::Muted),
         Level::Unknown => None,
     }
 }
 
-fn conn_color(c: &Connection, col: ConnColumn) -> Option<Color32> {
+fn conn_tone(c: &Connection, col: ConnColumn) -> Option<Tone> {
     match col {
         ConnColumn::State => match c.state {
-            ConnState::Established | ConnState::Open => Some(GREEN),
-            ConnState::Closed | ConnState::TimeWait => Some(GREY),
-            ConnState::CloseWait | ConnState::FinWait1 | ConnState::FinWait2 => Some(ORANGE),
+            ConnState::Established | ConnState::Open => Some(Tone::Good),
+            ConnState::Closed | ConnState::TimeWait => Some(Tone::Muted),
+            ConnState::CloseWait | ConnState::FinWait1 | ConnState::FinWait2 => Some(Tone::Warn),
             _ => None,
         },
         ConnColumn::Service => c
             .service
             .as_ref()
             .filter(|s| s.category == earwig_core::ServiceCategory::Aws)
-            .map(|_| ORANGE),
-        _ if c.state == ConnState::Closed => Some(GREY),
+            .map(|_| Tone::Warn),
+        _ if c.state == ConnState::Closed => Some(Tone::Muted),
         _ => None,
     }
 }
@@ -82,48 +77,62 @@ fn conn_details(c: &Connection) -> String {
 
 fn log_details(l: &LogRecord) -> String {
     let mut s = format!(
-        "{} {} [{}] via {} ({:?})\n{}",
+        "{} {} [{}] via {} ({:?})\n\n{}\n",
         clock(l.ts_ms),
         l.level.as_str(),
         l.target.as_deref().unwrap_or("-"),
         l.source.short(),
         l.format,
-        l.raw
+        l.message.trim_end()
     );
-    for (k, v) in &l.fields {
-        s.push_str(&format!("\n  {k} = {v}"));
+    if !l.fields.is_empty() {
+        s.push_str("\nfields:\n");
+        for (k, v) in &l.fields {
+            s.push_str(&format!("  {k} = {v}\n"));
+        }
+    }
+    if l.raw.trim() != l.message.trim() {
+        s.push_str(&format!("\nraw line:\n{}\n", l.raw));
     }
     s
 }
 
-fn status_color(status: u16) -> Option<Color32> {
+fn status_tone(status: u16) -> Option<Tone> {
     match status {
-        200..=299 => Some(GREEN),
-        300..=399 => Some(BLUE),
-        400..=499 => Some(ORANGE),
-        500..=599 => Some(RED),
+        200..=299 => Some(Tone::Good),
+        300..=399 => Some(Tone::Info),
+        400..=499 => Some(Tone::Warn),
+        500..=599 => Some(Tone::Bad),
         _ => None,
     }
 }
 
-fn flow_color(f: &Flow, col: FlowColumn) -> Option<Color32> {
+fn flow_tone(f: &Flow, col: FlowColumn) -> Option<Tone> {
     match col {
-        FlowColumn::Status => f
-            .response
-            .as_ref()
-            .and_then(|r| r.status)
-            .and_then(status_color)
-            .or_else(|| f.note.as_ref().map(|_| ORANGE)),
+        FlowColumn::Status => match &f.grpc {
+            // gRPC: OK is good, anything else is an error.
+            Some(g) if g.status.is_some() => Some(if g.status == Some(0) {
+                Tone::Good
+            } else {
+                Tone::Bad
+            }),
+            _ => f
+                .response
+                .as_ref()
+                .and_then(|r| r.status)
+                .and_then(status_tone)
+                .or_else(|| f.note.as_ref().map(|_| Tone::Warn)),
+        },
         FlowColumn::Kind => match f.kind {
-            FlowKind::Http | FlowKind::Http2 | FlowKind::Grpc => Some(BLUE),
-            FlowKind::Tls => Some(GREEN),
+            FlowKind::Http | FlowKind::Http2 | FlowKind::Grpc => Some(Tone::Info),
+            FlowKind::Tls => Some(Tone::Good),
             _ => None,
         },
         FlowColumn::Service => f
             .service
             .as_ref()
             .filter(|s| s.category == earwig_core::ServiceCategory::Aws)
-            .map(|_| ORANGE),
+            .map(|_| Tone::Warn),
         _ => None,
     }
 }
@@ -341,11 +350,12 @@ pub fn flows_table() -> TableView<Flow> {
     TableView::new(
         20_000,
         TableStyle {
-            widths: vec![95.0, 70.0, 230.0, 260.0, 50.0, 150.0, 75.0, 75.0],
-            color: flow_color,
+            widths: vec![95.0, 100.0, 230.0, 260.0, 90.0, 150.0, 75.0, 75.0, 70.0],
+            color: flow_tone,
             details: flow_details,
             details_height: 260.0,
             noun: "flows",
+            streaming: true,
         },
     )
 }
@@ -356,10 +366,11 @@ pub fn connections_table() -> TableView<Connection> {
         10_000,
         TableStyle {
             widths: vec![95.0, 260.0, 55.0, 50.0, 170.0, 95.0, 80.0, 80.0, 70.0],
-            color: conn_color,
+            color: conn_tone,
             details: conn_details,
             details_height: 110.0,
             noun: "connections",
+            streaming: true,
         },
     )
 }
@@ -369,15 +380,16 @@ pub fn logs_table() -> TableView<LogRecord> {
     TableView::new(
         50_000,
         TableStyle {
-            widths: vec![95.0, 60.0, 170.0],
+            widths: vec![95.0, 60.0, 170.0, 250.0],
             color: |l: &LogRecord, c| match c {
-                LogColumn::Level => level_color(l.level),
-                LogColumn::Message if l.level >= Level::Error => Some(RED),
+                LogColumn::Level => level_tone(l.level),
+                LogColumn::Message if l.level >= Level::Error => Some(Tone::Bad),
                 _ => None,
             },
             details: log_details,
-            details_height: 110.0,
+            details_height: 200.0,
             noun: "log lines",
+            streaming: true,
         },
     )
 }
@@ -399,48 +411,50 @@ pub fn capture_banner(ui: &mut Ui, caps: &Capabilities) {
         .iter()
         .find(|f| f.feature == Feature::PacketCapture);
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.colored_label(
-            ORANGE,
-            "Reduced mode: byte counts from socket polling only, no packet contents.",
-        );
         ui.label(
             RichText::new(
-                "Packet capture adds HTTP/1.x requests and responses, TLS and DNS hostnames, \
-                 and connections shorter than the poll interval.",
+                "Reduced mode: byte counts from socket polling only, no packet contents.",
             )
-            .small(),
+            .color(Tone::Warn.of(ui))
+            .strong(),
+        );
+        ui.label(
+            "Packet capture adds HTTP/1.x and HTTP/2 requests and responses, TLS and DNS \
+             hostnames, and connections shorter than the poll interval.",
         );
         if let Some(pc) = pc {
-            ui.label(RichText::new(format!("Why it is off: {}", pc.detail)).small());
+            ui.label(format!("Why it is off: {}", pc.detail));
             if let Some(fix) = &pc.fix {
-                ui.label(
-                    RichText::new(format!("To turn it on: {fix}"))
-                        .small()
-                        .strong(),
-                );
+                ui.label(RichText::new(format!("To turn it on: {fix}")).strong());
             }
         }
     });
 }
 
-/// One line saying which mode is active and what is missing; the full
-/// list on hover.
-pub fn capabilities_line(ui: &mut Ui, caps: &Capabilities) {
-    let color = match caps.mode {
-        Mode::Full => GREEN,
-        Mode::Reduced => ORANGE,
-    };
+/// The capability list for a tooltip: one line per feature.
+fn capabilities_text(caps: &Capabilities) -> String {
     let mut details = String::new();
     for f in &caps.features {
+        // ✔ and × are in egui's default fonts (✘ is not).
         details.push_str(&format!(
             "{} {}: {}\n",
-            if f.available { "✔" } else { "✘" },
+            if f.available { "\u{2714}" } else { "\u{D7}" },
             f.feature.label(),
             f.detail
         ));
     }
-    ui.label(RichText::new(&caps.summary).color(color).small())
-        .on_hover_text(details.trim_end());
+    details.trim_end().to_string()
+}
+
+/// One line saying which mode is active and what is missing; the full
+/// list on hover. Normal text size: it is the most important status.
+pub fn capabilities_line(ui: &mut Ui, caps: &Capabilities) -> egui::Response {
+    let tone = match caps.mode {
+        Mode::Full => Tone::Good,
+        Mode::Reduced => Tone::Warn,
+    };
+    ui.add(egui::Label::new(RichText::new(&caps.summary).color(tone.of(ui))).wrap())
+        .on_hover_text(capabilities_text(caps))
 }
 
 /// What the user asked the picker to do.
@@ -452,13 +466,15 @@ pub enum PickerAction {
     Launch(String),
 }
 
-/// The list of listening processes, refreshed in the background, with
-/// multi-selection by pid.
+/// The list of listening processes, refreshed in the background. Rows
+/// (a port of a process) are ticked one by one; Open starts one session
+/// per ticked process.
 pub struct ListenerPicker {
     listeners: Vec<Listener>,
     error: Option<String>,
     rx: Receiver<Result<Vec<Listener>, String>>,
-    selected: BTreeSet<u32>,
+    /// Ticked rows: (pid, port).
+    selected: BTreeSet<(u32, u16)>,
     filter: String,
     command: String,
     decrypt_https: bool,
@@ -499,8 +515,14 @@ impl ListenerPicker {
         &self.listeners
     }
 
-    pub fn selected(&self) -> &BTreeSet<u32> {
+    /// Ticked rows, as (pid, port).
+    pub fn selected_rows(&self) -> &BTreeSet<(u32, u16)> {
         &self.selected
+    }
+
+    /// The processes Open would start sessions for.
+    pub fn selected_pids(&self) -> BTreeSet<u32> {
+        self.selected.iter().map(|&(pid, _)| pid).collect()
     }
 
     /// The run box's "Decrypt HTTPS" option: launch the command through
@@ -521,13 +543,22 @@ impl ListenerPicker {
                     self.listeners = l;
                     self.error = None;
                     self.updated = Some(Instant::now());
-                    let alive: BTreeSet<u32> = self.listeners.iter().map(|l| l.pid).collect();
-                    self.selected.retain(|p| alive.contains(p));
+                    let alive: BTreeSet<(u32, u16)> =
+                        self.listeners.iter().map(|l| (l.pid, l.port)).collect();
+                    self.selected.retain(|k| alive.contains(k));
                 }
                 Ok(Err(e)) => self.error = Some(e),
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
+    }
+
+    fn matches(l: &Listener, f: &str) -> bool {
+        f.is_empty()
+            || l.port.to_string().contains(f)
+            || l.name.to_lowercase().contains(f)
+            || l.command.to_lowercase().contains(f)
+            || l.pid.to_string() == f
     }
 
     pub fn show(&mut self, ui: &mut Ui) -> Option<PickerAction> {
@@ -549,35 +580,40 @@ impl ListenerPicker {
                 .desired_width(f32::INFINITY),
         );
         if let Some(e) = &self.error {
-            ui.colored_label(RED, e);
+            ui.colored_label(Tone::Bad.of(ui), e);
         }
         let f = self.filter.to_lowercase();
         let rows: Vec<&Listener> = self
             .listeners
             .iter()
-            .filter(|l| {
-                f.is_empty()
-                    || l.port.to_string().contains(&f)
-                    || l.name.to_lowercase().contains(&f)
-                    || l.command.to_lowercase().contains(&f)
-                    || l.pid.to_string() == f
-            })
+            .filter(|l| Self::matches(l, &f))
             .collect();
-        let bottom = 135.0;
+        let hidden = self
+            .selected
+            .iter()
+            .filter(|k| !rows.iter().any(|l| (l.pid, l.port) == **k))
+            .count();
+        let bottom = 150.0;
         egui::ScrollArea::vertical()
             .id_salt("listeners")
             .max_height((ui.available_height() - bottom).max(100.0))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if rows.is_empty() {
-                    ui.label(RichText::new("No listening processes found yet.").weak());
+                    let text = if self.listeners.is_empty() {
+                        "No listening processes found yet."
+                    } else {
+                        "No listening process matches the filter."
+                    };
+                    ui.label(RichText::new(text).weak());
                 }
                 for l in rows {
-                    let mut on = self.selected.contains(&l.pid);
+                    let key = (l.pid, l.port);
+                    let mut on = self.selected.contains(&key);
                     let label = format!(":{}  {}  (pid {})", l.port, l.name, l.pid);
                     let r = ui.checkbox(&mut on, label);
                     let r = r.on_hover_text(format!(
-                        "{}\nbound on {}",
+                        "{}\nbound on {}\nDouble-click to open.",
                         if l.command.is_empty() {
                             "(command line not readable)"
                         } else {
@@ -591,9 +627,9 @@ impl ListenerPicker {
                     ));
                     if r.changed() {
                         if on {
-                            self.selected.insert(l.pid);
+                            self.selected.insert(key);
                         } else {
-                            self.selected.remove(&l.pid);
+                            self.selected.remove(&key);
                         }
                     }
                     if r.double_clicked() {
@@ -605,24 +641,55 @@ impl ListenerPicker {
                 }
             });
         ui.separator();
-        ui.horizontal(|ui| {
-            let n = self.selected.len();
+        let pids = self.selected_pids();
+        let n = pids.len();
+        ui.horizontal_wrapped(|ui| {
+            let label = match n {
+                1 => "Open 1 process".to_string(),
+                n => format!("Open {n} processes"),
+            };
             if ui
-                .add_enabled(n > 0, egui::Button::new(format!("Open {n} selected")))
+                .add_enabled(n > 0, egui::Button::new(label))
+                .on_hover_text("one session per process, with all its ports")
                 .clicked()
             {
-                action = Some(PickerAction::Open(self.selected.iter().copied().collect()));
+                action = Some(PickerAction::Open(pids.iter().copied().collect()));
             }
-            if ui.add_enabled(n > 0, egui::Button::new("Clear")).clicked() {
+            if ui
+                .add_enabled(!self.selected.is_empty(), egui::Button::new("Clear"))
+                .on_hover_text("untick every row")
+                .clicked()
+            {
                 self.selected.clear();
             }
         });
-        ui.label(RichText::new("Run a command under earwig (captures stdout/stderr):").small());
+        // Say what Open will do when the ticks alone do not show it.
+        let mut notes = Vec::new();
+        let plural =
+            |k: usize, one: &str, many: &str| format!("{k} {}", if k == 1 { one } else { many });
+        if self.selected.len() > n {
+            notes.push(format!(
+                "{} ticked, {}",
+                plural(self.selected.len(), "port", "ports"),
+                plural(n, "process", "processes")
+            ));
+        }
+        if hidden > 0 {
+            notes.push(format!(
+                "{} hidden by the filter",
+                plural(hidden, "ticked row", "ticked rows")
+            ));
+        }
+        if !notes.is_empty() {
+            ui.label(RichText::new(notes.join("; ")).weak());
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Run a command under earwig (captures its output):").weak());
         ui.horizontal(|ui| {
             let r = ui.add(
                 TextEdit::singleline(&mut self.command)
                     .hint_text("e.g. cargo run --bin server")
-                    .desired_width(ui.available_width() - 50.0),
+                    .desired_width((ui.available_width() - 50.0).max(60.0)),
             );
             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (ui.button("Run").clicked() || enter) && !self.command.trim().is_empty() {
@@ -665,7 +732,12 @@ pub struct SessionView {
     logs: TableView<LogRecord>,
     notices: Vec<Notice>,
     title: String,
+    /// How the process ended (real exits only).
     exited: Option<String>,
+    /// Nothing more will arrive: the process ended, or this is a
+    /// reopened export.
+    ended: bool,
+    recorded: Option<Recorded>,
     profile: ProfileView,
     export_path: String,
     export_status: Option<(bool, String)>,
@@ -676,7 +748,11 @@ impl SessionView {
     pub fn new(session: Session) -> Self {
         let events = session.subscribe();
         let info = session.info();
-        SessionView {
+        let recorded = session.recorded();
+        let mut polled = flows_table();
+        // Polled sockets have no request or status.
+        polled.set_hidden_columns(&[FlowColumn::Request, FlowColumn::Status]);
+        let mut v = SessionView {
             title: format!("{} ({})", info.process.name, info.process.pid),
             session,
             events,
@@ -688,15 +764,28 @@ impl SessionView {
             mode: info.capabilities.mode,
             connections: connections_table(),
             traffic: flows_table(),
-            polled: flows_table(),
+            polled,
             logs: logs_table(),
             notices: Vec::new(),
             exited: None,
+            ended: false,
+            recorded,
             profile: ProfileView::new(),
             export_path: default_export_path(&session_file_name(&info)),
             export_status: None,
             proxy: None,
+        };
+        if v.recorded.is_some() {
+            v.set_recorded();
         }
+        v
+    }
+
+    fn set_recorded(&mut self) {
+        self.connections.set_recorded(true);
+        self.traffic.set_recorded(true);
+        self.polled.set_recorded(true);
+        self.logs.set_recorded(true);
     }
 
     /// The session's HTTPS proxy status, when it has one.
@@ -714,9 +803,9 @@ impl SessionView {
     }
 
     /// Write the session to `path` as one JSON file (see
-    /// `earwig_core::SessionExport`).
+    /// `earwig_core::SessionExport`). A leading `~/` is the home folder.
     pub fn export_to(&self, path: &str) -> earwig_core::Result<()> {
-        self.session.export_to(path)
+        self.session.export_to(expand_tilde(path))
     }
 
     pub fn session(&self) -> &Session {
@@ -727,8 +816,30 @@ impl SessionView {
         &self.title
     }
 
+    /// Still watching a running process (false once it ended, and for a
+    /// reopened export).
     pub fn is_running(&self) -> bool {
-        self.exited.is_none()
+        !self.ended
+    }
+
+    /// Set for a session reopened from an export.
+    pub fn recorded(&self) -> Option<&Recorded> {
+        self.recorded.as_ref()
+    }
+
+    /// How the session ended, for its header and tab ("exited with code
+    /// 1", "recorded session (exported 09:56)").
+    pub fn state_line(&self) -> Option<String> {
+        match (&self.recorded, &self.exited) {
+            (Some(r), x) => Some(format!(
+                "recorded session (exported {}){}",
+                hh_mm(r.exported_ms),
+                x.as_deref().map(|x| format!(" · {x}")).unwrap_or_default()
+            )),
+            (None, Some(x)) => Some(x.clone()),
+            (None, None) if self.ended => Some("process exited".into()),
+            (None, None) => None,
+        }
     }
 
     /// Move pending events into the tables. Call every frame.
@@ -759,23 +870,31 @@ impl SessionView {
                 Event::AllocSites(a) => self.profile.set_alloc_sites(*a),
                 Event::Proxy(p) => self.proxy = Some(p),
                 Event::Exited(x) => {
-                    self.exited = Some(match (x.code, x.signal) {
-                        (Some(c), _) => format!("exited with code {c}"),
-                        (None, Some(s)) => format!("killed by signal {s}"),
-                        _ => "process exited".into(),
-                    })
+                    self.ended = true;
+                    self.set_recorded();
+                    // A reopened export replays an `exited` also when the
+                    // process was still running at export time.
+                    let real = match &self.recorded {
+                        Some(r) => r.exit.is_some(),
+                        None => true,
+                    };
+                    if real {
+                        self.exited = Some(match (x.code, x.signal) {
+                            (Some(c), _) => format!("exited with code {c}"),
+                            (None, Some(s)) => format!("killed by signal {s}"),
+                            _ => "process exited".into(),
+                        });
+                    }
                 }
                 _ => {}
             }
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
-        self.pump();
-        let info = self.session.info();
+    /// Title, command and export on one line; mode, proxy, state and the
+    /// latest notice (wrapping) on the next; the export result under them.
+    fn header(&mut self, ui: &mut Ui, info: &earwig_core::SessionInfo) {
         ui.horizontal(|ui| {
-            ui.strong(&self.title);
-            ui.label(RichText::new(&info.process.command).weak().small());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Export")
@@ -786,56 +905,101 @@ impl SessionView {
                     .clicked()
                 {
                     let path = self.export_path.trim().to_string();
-                    self.export_status = Some(match self.session.export_to(&path) {
-                        Ok(()) => (true, format!("saved {path}")),
+                    self.export_status = Some(match self.export_to(&path) {
+                        Ok(()) => (true, format!("saved {}", expand_tilde(&path).display())),
                         Err(e) => (false, format!("export failed: {e}")),
                     });
                 }
+                let w = (ui.available_width() * 0.4).clamp(180.0, 440.0);
                 ui.add(
                     TextEdit::singleline(&mut self.export_path)
-                        .desired_width(280.0)
+                        .desired_width(w)
                         .hint_text("export file"),
-                );
-                if let Some((ok, msg)) = &self.export_status {
-                    ui.colored_label(if *ok { GREEN } else { RED }, msg);
-                }
+                )
+                .on_hover_text(expand_tilde(&self.export_path).display().to_string());
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.strong(&self.title);
+                    ui.add(
+                        egui::Label::new(RichText::new(&info.process.command).weak().small())
+                            .truncate(),
+                    );
+                });
             });
         });
-        ui.horizontal(|ui| {
+        // One status per line, so none breaks in the middle of another:
+        // the mode (wraps: it is the most important), how the session
+        // ended, the proxy, the latest notice (the others on hover).
+        ui.horizontal_wrapped(|ui| {
             capabilities_line(ui, &info.capabilities);
-            if let Some(p) = &self.proxy {
-                let c = if p.running { GREEN } else { GREY };
-                ui.label(RichText::new(proxy_line(p)).color(c).small())
-                    .on_hover_text(format!(
-                        "Only processes started with the proxy's variables are decrypted.\nCA certificate: {}\nPassthrough: {}",
-                        p.ca_cert.as_deref().unwrap_or("-"),
-                        if p.passthrough.is_empty() {
-                            "-".to_string()
-                        } else {
-                            p.passthrough.join(", ")
+            if let Some(state) = self.state_line() {
+                let tone = if self.recorded.is_some() {
+                    Tone::Info
+                } else {
+                    Tone::Warn
+                };
+                let r = ui.label(RichText::new(state).color(tone.of(ui)));
+                if let Some(rec) = &self.recorded {
+                    r.on_hover_text(format!(
+                        "Opened from an export written {}{}. Nothing new arrives; \
+                         profiling and heap polling are off.",
+                        date_time(rec.exported_ms),
+                        match &rec.exit {
+                            Some(_) => ", after the process ended",
+                            None => ", while the process was still running",
                         }
                     ));
-            }
-            if let Some(x) = &self.exited {
-                ui.colored_label(ORANGE, x);
-            }
-            if let Some(n) = self.notices.last() {
-                let c = match n.level {
-                    NoticeLevel::Info => BLUE,
-                    NoticeLevel::Warn => ORANGE,
-                    NoticeLevel::Error => RED,
-                };
-                let all = self
-                    .notices
-                    .iter()
-                    .map(|n| n.message.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                ui.label(RichText::new(&n.message).color(c).small())
-                    .on_hover_text(all);
+                }
             }
         });
-        ui.horizontal(|ui| {
+        if let Some(p) = &self.proxy {
+            let tone = if p.running { Tone::Good } else { Tone::Muted };
+            let mut line = proxy_line(p);
+            if self.recorded.is_some() {
+                line.push_str(" (at export)");
+            }
+            ui.add(egui::Label::new(RichText::new(&line).color(tone.of(ui))).truncate())
+                .on_hover_text(format!(
+                    "{line}\nOnly processes started with the proxy's variables are decrypted.\nCA certificate: {}\nPassthrough: {}",
+                    p.ca_cert.as_deref().unwrap_or("-"),
+                    if p.passthrough.is_empty() {
+                        "-".to_string()
+                    } else {
+                        p.passthrough.join(", ")
+                    }
+                ));
+        }
+        if let Some(n) = self.notices.last() {
+            let tone = match n.level {
+                NoticeLevel::Info => Tone::Info,
+                NoticeLevel::Warn => Tone::Warn,
+                NoticeLevel::Error => Tone::Bad,
+            };
+            let all = self
+                .notices
+                .iter()
+                .map(|n| n.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let text = if self.notices.len() > 1 {
+                format!("{}  (+{} earlier)", n.message, self.notices.len() - 1)
+            } else {
+                n.message.clone()
+            };
+            ui.add(egui::Label::new(RichText::new(text).color(tone.of(ui))).truncate())
+                .on_hover_text(all);
+        }
+        if let Some((ok, msg)) = &self.export_status {
+            let tone = if *ok { Tone::Good } else { Tone::Bad };
+            ui.add(egui::Label::new(RichText::new(msg).color(tone.of(ui))).truncate())
+                .on_hover_text(msg);
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        self.pump();
+        let info = self.session.info();
+        self.header(ui, &info);
+        ui.horizontal_wrapped(|ui| {
             for (t, name) in [
                 (
                     Tab::Traffic,
@@ -873,8 +1037,7 @@ impl SessionView {
                             "Reduced mode: showing traffic through earwig's HTTPS proxy only \
                              (no packet capture).",
                         )
-                        .small()
-                        .color(ORANGE),
+                        .color(Tone::Warn.of(ui)),
                     );
                     self.traffic.show(ui, "traffic");
                 }
@@ -889,6 +1052,12 @@ impl SessionView {
             Tab::Profile => self.profile.show(ui, &self.session),
         }
     }
+}
+
+/// `HH:MM` in local time.
+fn hh_mm(ms: earwig_core::Millis) -> String {
+    let t = clock_secs(ms);
+    t.get(..5).unwrap_or(&t).to_string()
 }
 
 fn session_file_name(info: &earwig_core::SessionInfo) -> String {
@@ -907,13 +1076,22 @@ fn session_file_name(info: &earwig_core::SessionInfo) -> String {
     format!("earwig-{name}-{}.json", info.process.pid)
 }
 
+/// `~/x` as `$HOME/x`; anything else unchanged.
+pub fn expand_tilde(path: &str) -> std::path::PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => std::path::PathBuf::from(home).join(rest),
+        _ => std::path::PathBuf::from(path),
+    }
+}
+
 /// `~/Downloads/<name>` when there is one, else the current directory.
+/// Written with `~` so the box shows the part that matters.
 fn default_export_path(name: &str) -> String {
     std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .map(|h| h.join("Downloads"))
         .filter(|d| d.is_dir())
-        .map(|d| d.join(name).to_string_lossy().into_owned())
+        .map(|_| format!("~/Downloads/{name}"))
         .unwrap_or_else(|| name.to_string())
 }
 

@@ -11,7 +11,7 @@ use std::time::Duration;
 use earwig_core::profile::{
     FlameRect, HeapGrowth, busy_only, flame_layout, flame_rows, heap_growth, subtree,
 };
-use earwig_core::table::{SortDir, clock, human_bytes, human_duration, human_us};
+use earwig_core::table::{SortDir, clock, clock_secs, human_bytes, human_duration, human_us};
 use earwig_core::{
     AllocColumn, AllocSite, AllocSites, CallNode, Frame, FuncColumn, FunctionTime, HeapSnapshot,
     HeapTypeColumn, HeapTypeStat, LeakReport, ModuleColumn, ModuleTime, ProfileRequest,
@@ -20,12 +20,7 @@ use earwig_core::{
 use egui::{Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2};
 
 use crate::table::{TableStyle, TableView};
-
-const RED: Color32 = Color32::from_rgb(230, 90, 80);
-const ORANGE: Color32 = Color32::from_rgb(230, 160, 60);
-const GREEN: Color32 = Color32::from_rgb(110, 190, 110);
-const BLUE: Color32 = Color32::from_rgb(110, 160, 230);
-const GREY: Color32 = Color32::from_rgb(140, 140, 140);
+use crate::theme::Tone;
 
 /// Profiles and heap snapshots kept by the view (the session keeps its own).
 const KEEP_PROFILES: usize = 50;
@@ -40,14 +35,14 @@ pub enum ProfileTab {
     Heap,
 }
 
-fn func_color(f: &FunctionTime, col: FuncColumn) -> Option<Color32> {
+fn func_tone(f: &FunctionTime, col: FuncColumn) -> Option<Tone> {
     if f.waiting {
-        return Some(GREY);
+        return Some(Tone::Muted);
     }
     match col {
-        FuncColumn::Function if f.missing_symbols => Some(ORANGE),
-        FuncColumn::SelfPct if f.self_pct() >= 10.0 => Some(RED),
-        FuncColumn::SelfPct if f.self_pct() >= 2.0 => Some(ORANGE),
+        FuncColumn::Function if f.missing_symbols => Some(Tone::Warn),
+        FuncColumn::SelfPct if f.self_pct() >= 10.0 => Some(Tone::Bad),
+        FuncColumn::SelfPct if f.self_pct() >= 2.0 => Some(Tone::Warn),
         _ => None,
     }
 }
@@ -138,11 +133,12 @@ pub fn functions_table() -> TableView<FunctionTime> {
     let mut t = TableView::new(
         100_000,
         TableStyle {
-            widths: vec![420.0, 220.0, 80.0, 60.0, 80.0],
-            color: func_color,
+            widths: vec![420.0, 220.0, 80.0, 60.0, 80.0, 60.0],
+            color: func_tone,
             details: func_details,
             details_height: 150.0,
             noun: "functions",
+            streaming: false,
         },
     );
     t.query_mut().sort = Some((FuncColumn::SelfTime, SortDir::Desc));
@@ -154,14 +150,15 @@ pub fn modules_table() -> TableView<ModuleTime> {
     let mut t = TableView::new(
         20_000,
         TableStyle {
-            widths: vec![360.0, 80.0, 80.0, 60.0, 80.0],
+            widths: vec![360.0, 80.0, 80.0, 60.0, 80.0, 60.0],
             color: |m: &ModuleTime, c| match c {
-                ModuleColumn::TotalPct if m.total_pct() >= 10.0 => Some(ORANGE),
+                ModuleColumn::TotalPct if m.total_pct() >= 10.0 => Some(Tone::Warn),
                 _ => None,
             },
             details: module_details,
             details_height: 110.0,
             noun: "modules",
+            streaming: false,
         },
     );
     t.query_mut().sort = Some((ModuleColumn::TotalTime, SortDir::Desc));
@@ -173,7 +170,7 @@ pub fn heap_types_table() -> TableView<HeapTypeStat> {
     let mut t = TableView::new(
         50_000,
         TableStyle {
-            widths: vec![420.0, 70.0, 200.0, 80.0, 90.0],
+            widths: vec![420.0, 70.0, 200.0, 80.0, 90.0, 70.0],
             color: |_: &HeapTypeStat, _| None,
             details: |h: &HeapTypeStat| {
                 format!(
@@ -190,6 +187,7 @@ pub fn heap_types_table() -> TableView<HeapTypeStat> {
             },
             details_height: 80.0,
             noun: "types",
+            streaming: false,
         },
     );
     t.query_mut().sort = Some((HeapTypeColumn::Bytes, SortDir::Desc));
@@ -201,11 +199,12 @@ pub fn alloc_sites_table() -> TableView<AllocSite> {
     let mut t = TableView::new(
         50_000,
         TableStyle {
-            widths: vec![380.0, 200.0, 160.0, 90.0],
+            widths: vec![380.0, 200.0, 160.0, 90.0, 80.0],
             color: |_: &AllocSite, _| None,
             details: alloc_details,
             details_height: 220.0,
             noun: "allocation sites",
+            streaming: false,
         },
     );
     t.query_mut().sort = Some((AllocColumn::Bytes, SortDir::Desc));
@@ -213,12 +212,16 @@ pub fn alloc_sites_table() -> TableView<AllocSite> {
 }
 
 /// A stable colour per module, warm for code and grey for waiting.
+/// Thread rows (slate) and waiting frames (grey) are dark: white text.
+const THREAD_FILL: Color32 = Color32::from_rgb(70, 85, 110);
+const WAITING_FILL: Color32 = Color32::from_rgb(100, 100, 100);
+
 fn module_color(module: &str, waiting: bool, thread: bool) -> Color32 {
     if waiting {
-        return Color32::from_rgb(120, 120, 120);
+        return WAITING_FILL;
     }
     if thread {
-        return Color32::from_rgb(90, 105, 130);
+        return THREAD_FILL;
     }
     let mut h = DefaultHasher::new();
     module.hash(&mut h);
@@ -264,7 +267,7 @@ impl FlameGraph {
                 base
             }
         };
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(!self.zoom.is_empty(), egui::Button::new("Zoom out"))
                 .clicked()
@@ -279,14 +282,11 @@ impl FlameGraph {
             }
             ui.checkbox(&mut self.hide_waiting, "Hide waiting")
                 .on_hover_text("leave out time threads spent blocked (sleep, I/O, locks)");
-            ui.label(
-                RichText::new(format!(
-                    "{}  ·  {} samples  ·  click a box to zoom, width = share of samples",
-                    node.function, node.samples
-                ))
-                .weak()
-                .small(),
+            ui.add(
+                egui::Label::new(format!("{}  ·  {} samples", node.function, node.samples))
+                    .truncate(),
             );
+            ui.add(egui::Label::new("click a box to zoom, width = share of samples").extend());
         });
         let width = ui.available_width().max(100.0);
         let px = width.round() as u32;
@@ -315,13 +315,14 @@ impl FlameGraph {
                     }
                     let y0 = rect.top() + r.depth as f32 * ROW_H;
                     let b = Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(w, ROW_H - 1.0));
-                    painter.rect_filled(b, 1.0, module_color(&r.module, r.waiting, r.thread));
+                    let fill = module_color(&r.module, r.waiting, r.thread);
+                    painter.rect_filled(b, 1.0, fill);
                     if hover.is_some_and(|p| b.contains(p)) {
                         hovered = Some(r);
                         painter.rect_stroke(
                             b,
                             1.0,
-                            Stroke::new(1.5, Color32::WHITE),
+                            Stroke::new(1.5, ui.visuals().strong_text_color()),
                             StrokeKind::Inside,
                         );
                     }
@@ -343,7 +344,11 @@ impl FlameGraph {
                             Align2::LEFT_CENTER,
                             label,
                             font.clone(),
-                            Color32::BLACK,
+                            if fill == THREAD_FILL || fill == WAITING_FILL {
+                                Color32::WHITE
+                            } else {
+                                Color32::BLACK
+                            },
                         );
                     }
                 }
@@ -375,6 +380,15 @@ impl FlameGraph {
     }
 }
 
+/// A call-tree row without children: indented like the text of a
+/// collapsing row beside it, on one line (the tree scrolls sideways).
+fn leaf_row(ui: &mut Ui, text: RichText) {
+    ui.horizontal(|ui| {
+        ui.add_space(ui.spacing().icon_width + ui.spacing().icon_spacing);
+        ui.add(egui::Label::new(text).extend());
+    });
+}
+
 /// Draw the call tree, children busiest first, collapsing small branches.
 fn call_tree(ui: &mut Ui, root: &CallNode, total: u64, hide_waiting: bool) {
     fn node(
@@ -388,16 +402,18 @@ fn call_tree(ui: &mut Ui, root: &CallNode, total: u64, hide_waiting: bool) {
         let min = (total / 1000).max(1);
         for (i, c) in n.children.iter().enumerate() {
             if *budget == 0 {
-                ui.label(RichText::new("… more (tree truncated)").weak());
+                leaf_row(ui, RichText::new("… more (tree truncated)").weak());
                 return;
             }
             if c.samples < min {
                 let rest: u64 = n.children[i..].iter().map(|c| c.samples).sum();
-                ui.label(
+                let calls = n.children.len() - i;
+                leaf_row(
+                    ui,
                     RichText::new(format!(
-                        "… {} smaller calls, {} samples",
-                        n.children.len() - i,
-                        rest
+                        "… {calls} smaller call{}, {rest} sample{}",
+                        if calls == 1 { "" } else { "s" },
+                        if rest == 1 { "" } else { "s" }
                     ))
                     .weak(),
                 );
@@ -418,12 +434,12 @@ fn call_tree(ui: &mut Ui, root: &CallNode, total: u64, hide_waiting: bool) {
             ))
             .monospace();
             if c.waiting {
-                text = text.color(GREY);
+                text = text.color(Tone::Muted.of(ui));
             } else if c.missing_symbols {
-                text = text.color(ORANGE);
+                text = text.color(Tone::Warn.of(ui));
             }
             if c.children.is_empty() {
-                ui.label(text);
+                leaf_row(ui, text);
             } else {
                 egui::CollapsingHeader::new(text)
                     .id_salt(("calltree", path.clone()))
@@ -456,14 +472,15 @@ fn heap_chart(ui: &mut Ui, growth: &HeapGrowth) {
     let (rect, resp) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_stroke(rect, 2.0, Stroke::new(1.0, GREY), StrokeKind::Inside);
+    let grey = Tone::Muted.of(ui);
+    painter.rect_stroke(rect, 2.0, Stroke::new(1.0, grey), StrokeKind::Inside);
     if pts.len() < 2 {
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             "growth appears after two snapshots",
             FontId::proportional(12.0),
-            GREY,
+            grey,
         );
         return;
     }
@@ -471,9 +488,9 @@ fn heap_chart(ui: &mut Ui, growth: &HeapGrowth) {
     let t1 = pts[pts.len() - 1].ts_ms.max(t0 + 1);
     type Get = fn(&earwig_core::profile::HeapPoint) -> Option<u64>;
     let series: [(&str, Color32, Get); 3] = [
-        ("footprint", ORANGE, |p| p.footprint),
-        ("malloc", BLUE, |p| p.malloc_bytes),
-        ("JS heap", GREEN, |p| p.js_heap_used),
+        ("footprint", Tone::Warn.of(ui), |p| p.footprint),
+        ("malloc", Tone::Info.of(ui), |p| p.malloc_bytes),
+        ("JS heap", Tone::Good.of(ui), |p| p.js_heap_used),
     ];
     let max = pts
         .iter()
@@ -502,7 +519,7 @@ fn heap_chart(ui: &mut Ui, growth: &HeapGrowth) {
             Pos2::new(legend_x, rect.top() + 2.0),
             Align2::LEFT_TOP,
             name,
-            FontId::proportional(11.0),
+            FontId::proportional(12.0),
             color,
         );
         legend_x = r.right() + 12.0;
@@ -511,15 +528,15 @@ fn heap_chart(ui: &mut Ui, growth: &HeapGrowth) {
         Pos2::new(rect.right() - 6.0, rect.top() + 2.0),
         Align2::RIGHT_TOP,
         human_bytes(max),
-        FontId::proportional(11.0),
-        GREY,
+        FontId::proportional(12.0),
+        grey,
     );
     painter.text(
         Pos2::new(rect.right() - 6.0, rect.bottom() - 2.0),
         Align2::RIGHT_BOTTOM,
-        format!("{} → {}", clock(t0), clock(t1)),
-        FontId::proportional(11.0),
-        GREY,
+        format!("{} to {}", clock_secs(t0), clock_secs(t1)),
+        FontId::proportional(12.0),
+        grey,
     );
     if let Some(h) = resp.hover_pos() {
         let ts =
@@ -528,7 +545,7 @@ fn heap_chart(ui: &mut Ui, growth: &HeapGrowth) {
             let x = to_screen(p.ts_ms, 0).x;
             painter.line_segment(
                 [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                Stroke::new(1.0, GREY),
+                Stroke::new(1.0, grey),
             );
             let fmt = |v: Option<u64>| v.map(human_bytes).unwrap_or_else(|| "-".into());
             resp.on_hover_text_at_pointer(format!(
@@ -718,87 +735,100 @@ impl ProfileView {
     }
 
     fn controls(&mut self, ui: &mut Ui, session: &Session) {
-        let live = session.is_running();
+        if !session.is_running() {
+            // Nothing can be sampled: no controls, just say so.
+            ui.label(RichText::new("process not running: showing what was recorded").weak());
+            return;
+        }
         let status = session.profile_status();
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(live, |ui| {
-                ui.label("Sample for");
-                ui.add(egui::DragValue::new(&mut self.secs).range(1..=300).suffix(" s"));
-                ui.label("every");
-                ui.add(egui::DragValue::new(&mut self.interval_ms).range(1..=100).suffix(" ms"));
-                egui::ComboBox::from_id_salt("runtime")
-                    .selected_text(match self.runtime {
-                        Runtime::Auto => "auto",
-                        Runtime::Native => "native",
-                        Runtime::Node => "node",
-                    })
-                    .width(70.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.runtime, Runtime::Auto, "auto")
-                            .on_hover_text("Node's inspector when available, else /usr/bin/sample");
-                        ui.selectable_value(&mut self.runtime, Runtime::Native, "native")
-                            .on_hover_text("/usr/bin/sample: native frames");
-                        ui.selectable_value(&mut self.runtime, Runtime::Node, "node")
-                            .on_hover_text("Node inspector only (start node with --inspect)");
-                    });
-                ui.checkbox(&mut self.repeat, "Repeat");
-                if status.sampling {
-                    if ui.button("Stop").clicked() {
-                        session.stop_profile();
-                    }
-                    ui.spinner();
-                } else if ui.button("Capture").clicked() {
-                    let req = ProfileRequest {
-                        duration: Duration::from_secs(self.secs.into()),
-                        interval: Duration::from_millis(self.interval_ms.into()),
-                        repeat: self.repeat,
-                        runtime: self.runtime,
-                    };
-                    self.error = session.start_profile(req).err().map(|e| e.to_string());
-                    self.selected = None;
+            ui.label("Sample for");
+            ui.add(
+                egui::DragValue::new(&mut self.secs)
+                    .range(1..=300)
+                    .suffix(" s"),
+            );
+            ui.label("every");
+            ui.add(
+                egui::DragValue::new(&mut self.interval_ms)
+                    .range(1..=100)
+                    .suffix(" ms"),
+            );
+            egui::ComboBox::from_id_salt("runtime")
+                .selected_text(match self.runtime {
+                    Runtime::Auto => "auto",
+                    Runtime::Native => "native",
+                    Runtime::Node => "node",
+                })
+                .width(70.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.runtime, Runtime::Auto, "auto")
+                        .on_hover_text("Node's inspector when available, else /usr/bin/sample");
+                    ui.selectable_value(&mut self.runtime, Runtime::Native, "native")
+                        .on_hover_text("/usr/bin/sample: native frames");
+                    ui.selectable_value(&mut self.runtime, Runtime::Node, "node")
+                        .on_hover_text("Node inspector only (start node with --inspect)");
+                });
+            ui.checkbox(&mut self.repeat, "Repeat");
+            if status.sampling {
+                if ui.button("Stop").clicked() {
+                    session.stop_profile();
                 }
-                ui.separator();
-                ui.label("Heap every");
-                ui.add(egui::DragValue::new(&mut self.heap_every_s).range(1..=3600).suffix(" s"));
-                if status.heap_polling {
-                    if ui.button("Stop polling").clicked() {
-                        session.stop_heap_polling();
-                    }
-                } else if ui
-                    .button("Poll heap")
-                    .on_hover_text("heap + vmmap --summary on an interval (each pauses the process briefly)")
-                    .clicked()
-                {
-                    self.error = session
-                        .start_heap_polling(Duration::from_secs(self.heap_every_s.into()))
-                        .err()
-                        .map(|e| e.to_string());
+                ui.spinner();
+            } else if ui.button("Capture").clicked() {
+                let req = ProfileRequest {
+                    duration: Duration::from_secs(self.secs.into()),
+                    interval: Duration::from_millis(self.interval_ms.into()),
+                    repeat: self.repeat,
+                    runtime: self.runtime,
+                };
+                self.error = session.start_profile(req).err().map(|e| e.to_string());
+                self.selected = None;
+            }
+            ui.separator();
+            ui.label("Heap every");
+            ui.add(
+                egui::DragValue::new(&mut self.heap_every_s)
+                    .range(1..=3600)
+                    .suffix(" s"),
+            );
+            if status.heap_polling {
+                if ui.button("Stop polling").clicked() {
+                    session.stop_heap_polling();
                 }
-                if ui.button("Snapshot").clicked() {
-                    self.error = session.snapshot_heap().err().map(|e| e.to_string());
-                }
-                let leaks = ui.add_enabled(!status.leak_check, egui::Button::new("Check leaks"));
-                if leaks.on_hover_text("run `leaks` once").clicked() {
-                    self.error = session.check_leaks().err().map(|e| e.to_string());
-                }
-                let sites = ui.add_enabled(!status.alloc_sites, egui::Button::new("Allocation sites"));
-                if sites
-                    .on_hover_text(if status.malloc_stacks {
-                        "malloc_history call tree of live memory"
-                    } else {
-                        "needs MallocStackLogging: start the program with `earwig run --malloc-stacks`"
-                    })
-                    .clicked()
-                {
-                    self.error = session.collect_alloc_sites().err().map(|e| e.to_string());
-                }
-            });
-            if !live {
-                ui.label(RichText::new("process not running: showing what was recorded").weak());
+            } else if ui
+                .button("Poll heap")
+                .on_hover_text(
+                    "heap + vmmap --summary on an interval (each pauses the process briefly)",
+                )
+                .clicked()
+            {
+                self.error = session
+                    .start_heap_polling(Duration::from_secs(self.heap_every_s.into()))
+                    .err()
+                    .map(|e| e.to_string());
+            }
+            if ui.button("Snapshot").clicked() {
+                self.error = session.snapshot_heap().err().map(|e| e.to_string());
+            }
+            let leaks = ui.add_enabled(!status.leak_check, egui::Button::new("Check leaks"));
+            if leaks.on_hover_text("run `leaks` once").clicked() {
+                self.error = session.check_leaks().err().map(|e| e.to_string());
+            }
+            let sites = ui.add_enabled(!status.alloc_sites, egui::Button::new("Allocation sites"));
+            if sites
+                .on_hover_text(if status.malloc_stacks {
+                    "malloc_history call tree of live memory"
+                } else {
+                    "needs MallocStackLogging: start the program with `earwig run --malloc-stacks`"
+                })
+                .clicked()
+            {
+                self.error = session.collect_alloc_sites().err().map(|e| e.to_string());
             }
         });
         if let Some(e) = &self.error {
-            ui.colored_label(RED, e);
+            ui.colored_label(Tone::Bad.of(ui), e);
         }
     }
 
@@ -830,11 +860,12 @@ impl ProfileView {
             }
             let p = &self.profiles[i];
             ui.label(format!(
-                "{} · {} window · {} samples ({} threads) every ≈{}",
+                "{} · {} window · {} samples ({} thread{}) every ≈{}",
                 p.source.as_str(),
                 human_duration(p.duration_ms),
                 p.sample_count,
                 p.threads,
+                if p.threads == 1 { "" } else { "s" },
                 human_us(p.interval_us)
             ))
             .on_hover_text(
@@ -848,7 +879,7 @@ impl ProfileView {
                         "{:.0}% waiting",
                         pct(p.waiting_samples, p.sample_count)
                     ))
-                    .color(GREY),
+                    .color(Tone::Muted.of(ui)),
                 )
                 .on_hover_text("samples where the thread was blocked (sleep, I/O, locks), not on CPU");
             }
@@ -858,33 +889,34 @@ impl ProfileView {
                         "{:.0}% without symbols",
                         pct(p.missing_symbol_samples, p.sample_count)
                     ))
-                    .color(ORANGE),
+                    .color(Tone::Warn.of(ui)),
                 );
             }
             if p.partial {
-                ui.colored_label(ORANGE, "partial window");
+                ui.colored_label(Tone::Warn.of(ui), "partial window");
             }
         });
         let p = &self.profiles[i];
         for w in &p.warnings {
-            ui.label(RichText::new(w).color(ORANGE).small());
+            ui.label(RichText::new(w).color(Tone::Warn.of(ui)));
         }
     }
 
-    fn heap_panel(&mut self, ui: &mut Ui) {
+    fn heap_panel(&mut self, ui: &mut Ui, live: bool) {
         self.load_heap_table();
         egui::ScrollArea::vertical()
             .id_salt("heap-panel")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let Some(last) = self.heap.last() else {
-                    ui.label(
-                        RichText::new(
-                            "No heap snapshots yet. Poll heap (or Snapshot) to chart growth; \
-                             Check leaks runs `leaks` once.",
-                        )
-                        .weak(),
-                    );
+                    ui.add_space(16.0);
+                    let text = if live {
+                        "No heap snapshots yet. Poll heap (or Snapshot) to chart growth; \
+                         Check leaks runs `leaks` once."
+                    } else {
+                        "No heap snapshots were recorded in this session."
+                    };
+                    ui.label(RichText::new(text).weak());
                     self.leaks_and_sites(ui);
                     return;
                 };
@@ -936,14 +968,14 @@ impl ProfileView {
                         parts.join(", ")
                     );
                     if growing {
-                        ui.colored_label(ORANGE, text);
+                        ui.colored_label(Tone::Warn.of(ui), text);
                     } else {
                         ui.label(text);
                     }
                 }
                 heap_chart(ui, &self.growth);
                 for n in &last.notes {
-                    ui.label(RichText::new(n).weak().small());
+                    ui.label(RichText::new(n).weak());
                 }
                 ui.add_space(6.0);
                 egui::CollapsingHeader::new(format!(
@@ -1024,16 +1056,18 @@ impl ProfileView {
     fn leaks_and_sites(&mut self, ui: &mut Ui) {
         if let Some(l) = &self.leaks {
             let title = format!(
-                "Leaks at {}: {} ({} blocks)",
-                clock(l.ts_ms),
+                "Leaks at {}: {} ({} block{})",
+                clock_secs(l.ts_ms),
                 human_bytes(l.leaked_bytes),
-                l.leak_count
+                l.leak_count,
+                if l.leak_count == 1 { "" } else { "s" }
             );
-            egui::CollapsingHeader::new(RichText::new(title).color(if l.leak_count > 0 {
-                ORANGE
+            let tone = if l.leak_count > 0 {
+                Tone::Warn
             } else {
-                GREEN
-            }))
+                Tone::Good
+            };
+            egui::CollapsingHeader::new(RichText::new(title).color(tone.of(ui)))
             .id_salt("leaks")
             .default_open(l.leak_count > 0)
             .show(ui, |ui| {
@@ -1055,24 +1089,38 @@ impl ProfileView {
                         g.name
                     );
                     if g.stack.is_empty() {
-                        ui.label(RichText::new(head).monospace());
+                        ui.add(egui::Label::new(RichText::new(head).monospace()).truncate());
                     } else {
-                        egui::CollapsingHeader::new(RichText::new(head).monospace())
+                        // A collapsing header never wraps or truncates its
+                        // title, so cut it to the width here (full on hover).
+                        let font = egui::TextStyle::Monospace.resolve(ui.style());
+                        let char_w = ui.fonts_mut(|f| f.glyph_width(&font, 'M')).max(1.0);
+                        let room = ui.available_width() - ui.spacing().indent - 8.0;
+                        let fit = ((room / char_w).floor() as usize).max(16);
+                        let short = if head.chars().count() > fit {
+                            let cut: String = head.chars().take(fit - 1).collect();
+                            format!("{cut}\u{2026}")
+                        } else {
+                            head.clone()
+                        };
+                        egui::CollapsingHeader::new(RichText::new(short).monospace())
                             .id_salt(("leak", i))
                             .show(ui, |ui| {
                                 ui.label(RichText::new(stack_text(&g.stack)).monospace().small());
-                            });
+                            })
+                            .header_response
+                            .on_hover_text(head);
                     }
                 }
                 for n in &l.notes {
-                    ui.label(RichText::new(n).weak().small());
+                    ui.label(RichText::new(n).weak());
                 }
             });
         }
         if let Some(a) = &self.alloc {
             let title = format!(
                 "Allocation sites at {}: {} live in {} blocks",
-                clock(a.ts_ms),
+                clock_secs(a.ts_ms),
                 human_bytes(a.total_bytes),
                 a.total_count
             );
@@ -1081,7 +1129,7 @@ impl ProfileView {
                 .default_open(true)
                 .show(ui, |ui| {
                     for n in &a.notes {
-                        ui.label(RichText::new(n).weak().small());
+                        ui.label(RichText::new(n).weak());
                     }
                     ui.set_min_height(240.0);
                     self.alloc_sites.show(ui, "alloc-sites-table");
@@ -1092,7 +1140,7 @@ impl ProfileView {
     pub fn show(&mut self, ui: &mut Ui, session: &Session) {
         self.controls(ui, session);
         self.summary(ui);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             for (t, name) in [
                 (ProfileTab::Functions, "Functions"),
                 (ProfileTab::Modules, "Modules"),
@@ -1118,19 +1166,20 @@ impl ProfileView {
             }
         });
         ui.separator();
+        let live = session.is_running();
         if self.tab == ProfileTab::Heap {
-            self.heap_panel(ui);
+            self.heap_panel(ui, live);
             return;
         }
         if self.profiles.is_empty() {
             ui.add_space(16.0);
-            ui.label(
-                RichText::new(
-                    "No profile yet. Capture samples the process's stacks for a few seconds \
-                     (/usr/bin/sample, or Node's inspector) and shows where time goes.",
-                )
-                .weak(),
-            );
+            let text = if live {
+                "No profile yet. Capture samples the process's stacks for a few seconds \
+                 (/usr/bin/sample, or Node's inspector) and shows where time goes."
+            } else {
+                "No profile was recorded in this session."
+            };
+            ui.label(RichText::new(text).weak());
             return;
         }
         self.load_tables();

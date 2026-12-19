@@ -13,8 +13,8 @@ use super::conns::nap;
 use super::hub::Hub;
 use super::{SessionOptions, UnifiedLog};
 use crate::event::{Event, NoticeLevel};
-use crate::logparse::{ParsedLine, parse_line, parse_oslog};
-use crate::model::{Level, LineFormat, LogRecord, LogSource, now_ms};
+use crate::logparse::{LineParser, ParsedLine, parse_line, parse_oslog};
+use crate::model::{LogRecord, LogSource, now_ms};
 use crate::platform;
 
 /// Whether an open file looks like a log the process writes.
@@ -49,29 +49,22 @@ pub fn is_log_like(path: &str, writable: bool) -> bool {
 }
 
 /// Builds records for one source, carrying level and target over to
-/// indented continuation lines (stack traces).
+/// continuation lines (stack traces, panic messages; see [`LineParser`]).
 pub(crate) struct LineSink {
     source: LogSource,
-    last: Option<(Level, Option<String>)>,
+    parser: LineParser,
 }
 
 impl LineSink {
     pub(crate) fn new(source: LogSource) -> LineSink {
-        LineSink { source, last: None }
+        LineSink {
+            source,
+            parser: LineParser::new(),
+        }
     }
 
-    fn record(&mut self, hub: &Hub, pid: u32, mut p: ParsedLine) -> LogRecord {
-        let continuation = p.format == LineFormat::Raw
-            && (p.raw.starts_with(' ') || p.raw.starts_with('\t'))
-            && !p.raw.trim().is_empty();
-        if continuation {
-            if let Some((level, target)) = &self.last {
-                p.level = *level;
-                p.target = target.clone();
-            }
-        } else {
-            self.last = Some((p.level, p.target.clone()));
-        }
+    fn record(&mut self, hub: &Hub, pid: u32, p: ParsedLine) -> LogRecord {
+        let p = self.parser.follow(p);
         LogRecord {
             id: hub.next_id(),
             pid,

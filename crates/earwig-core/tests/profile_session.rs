@@ -69,6 +69,7 @@ fn populated_export() -> SessionExport {
             code: Some(0),
             signal: None,
         }),
+        proxy: None,
     });
     s.export()
 }
@@ -127,6 +128,23 @@ fn export_save_load_round_trip() {
     let again = s.export();
     assert_eq!(again.profiles, export.profiles);
     assert_eq!(again.exit, export.exit);
+    let rec = s.recorded().expect("a reopened export says so");
+    assert_eq!(
+        (rec.exported_ms, rec.exit),
+        (export.exported_ms, export.exit.clone())
+    );
+
+    // Exported while the process ran: the reopened session still ends
+    // with `exited` (for consumers that wait for it), but says the
+    // process had not ended, and exporting it again keeps no exit.
+    let mut running = export.clone();
+    running.exit = None;
+    let s = Session::open_export(running);
+    assert!(!s.is_running());
+    assert_eq!(s.recorded().and_then(|r| r.exit), None);
+    let events: Vec<Envelope> = s.subscribe().try_iter().collect();
+    assert!(matches!(events.last().unwrap().event, Event::Exited(_)));
+    assert_eq!(s.export().exit, None);
 
     // Not an export, or from the future.
     assert!(matches!(

@@ -25,6 +25,7 @@ impl Shell {
             error: None,
             caps,
             open_path: String::new(),
+            side_open: true,
         })
     }
 
@@ -47,6 +48,11 @@ impl Shell {
     /// The error line above the session tabs.
     pub fn error(&self) -> Option<&str> {
         self.0.error.as_deref()
+    }
+
+    /// Whether the side panel is shown.
+    pub fn side_open(&self) -> bool {
+        self.0.side_open
     }
 
     pub fn picker(&self) -> &ListenerPicker {

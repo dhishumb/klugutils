@@ -431,6 +431,24 @@ pub fn clock(ms: Millis) -> String {
     }
 }
 
+/// `HH:MM:SS` in local time (for headings, where milliseconds are noise).
+pub fn clock_secs(ms: Millis) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms as i64).single() {
+        Some(t) => t.format("%H:%M:%S").to_string(),
+        None => String::new(),
+    }
+}
+
+/// `YYYY-MM-DD HH:MM` in local time.
+pub fn date_time(ms: Millis) -> String {
+    use chrono::{Local, TimeZone};
+    match Local.timestamp_millis_opt(ms as i64).single() {
+        Some(t) => t.format("%Y-%m-%d %H:%M").to_string(),
+        None => String::new(),
+    }
+}
+
 /// `1.2 KB`, `3.4 MB`.
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -638,9 +656,11 @@ impl Tabular for Flow {
         match col {
             FlowColumn::Time => clock(self.ts_ms),
             FlowColumn::Kind => {
-                let arrow = match self.direction {
-                    crate::model::Direction::Inbound => "←",
-                    crate::model::Direction::Outbound => "→",
+                // Words, not arrows: they read the same in every font and
+                // terminal ("in http", "out tls").
+                let dir = match self.direction {
+                    crate::model::Direction::Inbound => "in",
+                    crate::model::Direction::Outbound => "out",
                 };
                 // Lock: contents encrypted; open lock: decrypted by
                 // earwig's proxy.
@@ -651,7 +671,7 @@ impl Tabular for Flow {
                 } else {
                     ""
                 };
-                format!("{arrow} {}{lock}", self.kind.as_str())
+                format!("{dir} {}{lock}", self.kind.as_str())
             }
             FlowColumn::Host => format!("{}:{}", self.host_or_ip(), self.remote.port()),
             FlowColumn::Request => self.summary(),

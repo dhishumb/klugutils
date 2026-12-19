@@ -58,9 +58,14 @@ struct Pass {
 
 /// Scenes also shot at the small window size, to expose overflow.
 const SMALL: &[&str] = &[
+    "01-shell-empty",
     "02-shell-listeners",
+    "02b-shell-run-decrypt",
     "06-traffic-full",
+    "06b-traffic-scrolled-right",
     "07-traffic-http-selected",
+    "07b-traffic-grpc-selected",
+    "07c-traffic-h2-selected",
     "09-connections-sorted-filtered-selected",
     "11-logs-search-selected",
     "14-profile-functions",
@@ -68,6 +73,8 @@ const SMALL: &[&str] = &[
     "19-profile-heap",
     "20-profile-heap-leaks-allocsites",
     "21-traffic-reduced",
+    "21b-traffic-proxy",
+    "21c-traffic-decrypted-selected",
     "24-exited-logs",
     "26-empty-traffic",
 ];
@@ -133,40 +140,47 @@ impl Pass {
         self.findings.push(line);
     }
 
-    /// Note table columns whose header is cut off by the window's right
-    /// edge (there is no horizontal scrolling, so they cannot be seen,
-    /// sorted or filtered).
-    fn offscreen_columns(&mut self, h: &H, table: &str, headers: &[&str]) {
-        let cut: Vec<String> = headers
-            .iter()
-            .filter_map(|c| {
-                let r = h.query_all_by_label(c).next()?.rect();
-                (r.right() > self.size.x)
-                    .then(|| format!("{c} (x {:.0}..{:.0})", r.left(), r.right()))
-            })
-            .collect();
-        if !cut.is_empty() {
+    /// Every column of a table can be reached: headers past the right
+    /// edge come into view by scrolling sideways (and the table scrolls
+    /// back). Columns that needed the scroll are noted.
+    fn columns_reachable(&mut self, h: &mut H, table: &str, headers: &[&str]) {
+        let mut scrolled = Vec::new();
+        for c in headers {
+            let r = h.get_by_label(c).rect();
+            if r.right() <= self.size.x && r.left() >= 0.0 {
+                continue;
+            }
+            h.get_by_label(c).scroll_to_me();
+            settle(h);
+            let r = h.get_by_label(c).rect();
+            self.check(
+                &format!("{table}: scrolling sideways brings '{c}' into view"),
+                r.left() >= 0.0 && r.right() <= self.size.x,
+            );
+            scrolled.push(*c);
+        }
+        if let Some(first) = headers.first() {
+            h.get_by_label(first).scroll_to_me();
+            settle(h);
+        }
+        if !scrolled.is_empty() {
             self.finding(format!(
-                "{table}: columns past the right edge ({:.0} px): {}",
-                self.size.x,
-                cut.join(", ")
+                "{table}: {} reached by scrolling sideways at {:.0} px",
+                scrolled.join(", "),
+                self.size.x
             ));
         }
     }
 
     /// Whether the widget labelled `label` is fully inside the window, so
-    /// a click can reach it. Required at the full size; a finding at the
-    /// small size.
+    /// a click can reach it.
     #[track_caller]
-    fn reachable(&mut self, h: &H, label: &str) -> bool {
+    fn reachable(&mut self, h: &H, label: &str) {
         let r = h.get_by_label(label).rect();
-        let ok = r.right() <= self.size.x && r.bottom() <= self.size.y;
-        if !ok {
-            let msg = format!("{label:?} is outside the window ({r:?}): cannot be clicked");
-            assert!(self.small, "[{}] {msg}", self.tag);
-            self.finding(msg);
-        }
-        ok
+        self.check(
+            &format!("{label:?} is inside the window without scrolling"),
+            r.left() >= 0.0 && r.right() <= self.size.x && r.bottom() <= self.size.y,
+        );
     }
 
     #[track_caller]
@@ -211,6 +225,13 @@ fn has_text(h: &H, part: &str) -> bool {
     })
     .next()
     .is_some()
+}
+
+fn has_label_starting(h: &H, prefix: &str) -> bool {
+    let prefix = prefix.to_string();
+    h.query_all_by(move |n| text(n).is_some_and(|t| t.starts_with(&prefix)))
+        .next()
+        .is_some()
 }
 
 fn has_label_containing(h: &H, part: &str) -> bool {
@@ -327,7 +348,11 @@ fn type_into(h: &mut H, pick: impl Fn(&H) -> Rect, text: &str) {
     pointer_click(h, r.center());
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     settle(h);
-    h.event(egui::Event::Text(text.to_string()));
+    if text.is_empty() {
+        h.key_press(Key::Backspace);
+    } else {
+        h.event(egui::Event::Text(text.to_string()));
+    }
     settle(h);
 }
 
@@ -389,6 +414,7 @@ fn sessions() -> Vec<SessionView> {
         view(support::node_session()),
         view(support::exited_session()),
         view(support::empty_session()),
+        view(support::proxied_session()),
     ]
 }
 
@@ -408,8 +434,8 @@ fn shell_scenes(p: &mut Pass) {
         has_label(&h, "No listening processes found yet."),
     );
     p.check(
-        "empty shell: Open-selected disabled with nothing selected",
-        !is_enabled(&h, "Open 0 selected"),
+        "empty shell: Open disabled with nothing ticked",
+        !is_enabled(&h, "Open 0 processes"),
     );
     p.shot(&mut h, "01-shell-empty");
     h.get_by_label_contains("reduced mode: no packet capture")
@@ -417,7 +443,7 @@ fn shell_scenes(p: &mut Pass) {
     h.run_steps(30);
     p.check(
         "hovering the capabilities line shows the feature list",
-        has_label_containing(&h, "✘ packet capture"),
+        has_label_containing(&h, "\u{D7} packet capture"),
     );
     p.shot_hover(&mut h, "01b-shell-empty-caps-tooltip");
 
@@ -438,12 +464,26 @@ fn shell_scenes(p: &mut Pass) {
         &format!("listener list shows all {n} listeners"),
         rows(&h) == n,
     );
+    let ticked = |h: &H, label: &str| {
+        h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    };
     click(&mut h, ":8080  orders-api  (pid 81189)");
     p.check(
-        "ticking a listener enables 'Open 1 selected'",
-        is_enabled(&h, "Open 1 selected"),
+        "ticking a listener enables 'Open 1 process'",
+        is_enabled(&h, "Open 1 process"),
+    );
+    p.check(
+        "rows tick one by one: :9100 of the same process stays unticked",
+        ticked(&h, ":8080  orders-api  (pid 81189)")
+            && !ticked(&h, ":9100  orders-api  (pid 81189)"),
     );
     p.shot(&mut h, "02-shell-listeners");
+    click(&mut h, ":9100  orders-api  (pid 81189)");
+    p.check(
+        "two ports of one process: still 'Open 1 process', and the note says why",
+        has_label(&h, "Open 1 process") && has_label_containing(&h, "2 ports ticked, 1 process"),
+    );
+    click(&mut h, ":9100  orders-api  (pid 81189)");
     type_into(&mut h, |h| input_below(h, "Listening").rect(), "node");
     let shown = rows(&h);
     p.check(
@@ -452,15 +492,32 @@ fn shell_scenes(p: &mut Pass) {
     );
     click(&mut h, ":3000  node  (pid 5151)");
     p.check(
-        "selection survives filtering: 'Open 2 selected'",
-        is_enabled(&h, "Open 2 selected"),
+        "selection survives filtering: 'Open 2 processes', one ticked row hidden",
+        is_enabled(&h, "Open 2 processes")
+            && has_label_containing(&h, "1 ticked row hidden by the filter"),
     );
     p.shot(&mut h, "03-shell-listeners-filtered");
-    click_beside(&mut h, "Clear", "Open 2 selected");
+    click_beside(&mut h, "Clear", "Open 2 processes");
     p.check(
         "Clear empties the selection",
-        has_label(&h, "Open 0 selected"),
+        has_label(&h, "Open 0 processes"),
     );
+    type_into(&mut h, |h| input_below(h, "Listening").rect(), "");
+
+    // The run box with "Decrypt HTTPS" ticked.
+    type_into(
+        &mut h,
+        |h| input_left_of(h, "Run").rect(),
+        "node sync.js --once",
+    );
+    click(&mut h, "Decrypt HTTPS (launch through proxy)");
+    p.check(
+        "the run box's 'Decrypt HTTPS' ticks",
+        h.state().picker().decrypt_https(),
+    );
+    p.shot(&mut h, "02b-shell-run-decrypt");
+    click(&mut h, "Decrypt HTTPS (launch through proxy)");
+    type_into(&mut h, |h| input_left_of(h, "Run").rect(), "");
 
     // Open an exported session: a bad path, then a real export file.
     let missing = p.dir.join("data/no-such-file.json");
@@ -511,61 +568,112 @@ fn session_scenes(p: &mut Pass) {
         "full-mode session opens on Traffic",
         h.state().sessions()[0].tab == Tab::Traffic,
     );
+    p.check(
+        "a session exported while running reopens as recorded, not exited",
+        has_label_starting(&h, "orders-api (81189) · recorded")
+            && has_label_containing(&h, "recorded session (exported 09:56)")
+            && !has_label_containing(&h, "process exited"),
+    );
     let (shown, total) = status(&h, "flows");
     p.check(
         &format!("traffic table shows {shown} of {total} flows"),
         total == support::api_session().flows.len() && shown == total,
     );
     p.shot(&mut h, "06-traffic-full");
+    let traffic_cols = [
+        "Time",
+        "Kind",
+        "Host",
+        "Request",
+        "Status",
+        "Service",
+        "Bytes in",
+        "Bytes out",
+        "Duration",
+    ];
+    // Status is not the column given up when the window is narrow.
+    p.reachable(&h, "Status");
+    if p.small {
+        h.get_by_label("Duration").scroll_to_me();
+        settle(&mut h);
+        p.shot(&mut h, "06b-traffic-scrolled-right");
+        h.get_by_label("Time").scroll_to_me();
+        settle(&mut h);
+    }
+    p.columns_reachable(&mut h, "Traffic", &traffic_cols);
     click_row(&mut h, |t| t == "GET /api/orders/1042");
     p.check(
         "clicking an HTTP row opens the details pane with request and response",
         has_label_containing(&h, "── request ──") && has_label_containing(&h, "── response"),
     );
     p.shot(&mut h, "07-traffic-http-selected");
-    p.offscreen_columns(
-        &h,
-        "Traffic",
-        &[
-            "Time",
-            "Kind",
-            "Host",
-            "Request",
-            "Status",
-            "Service",
-            "Bytes in",
-            "Bytes out",
-            "Duration",
-        ],
+    p.check(
+        "the details pane starts inside the window",
+        h.get_by_label_contains("── request ──").rect().top() < p.size.y - 40.0,
     );
-    if p.reachable(&h, "Status") {
-        click(&mut h, "Status");
-        p.check(
-            "clicking 'Status' sorts: header shows ▲",
-            has_label(&h, "Status ▲"),
-        );
-        // The view jumps to the top of the new order (the table was following
-        // the newest rows at the bottom).
-        let up = numbers(&column(&h, "Status ▲"));
-        p.check(
-            &format!("status ascending from the top ({} numeric cells)", up.len()),
-            up.len() > 5 && up.windows(2).all(|w| w[0] <= w[1]) && up[0] < 300,
-        );
-        click(&mut h, "Status ▲");
-        let down = numbers(&column(&h, "Status ▼"));
-        p.check(
-            &format!(
-                "second click: status descending ({} numeric cells)",
-                down.len()
-            ),
-            down.len() > 5 && down.windows(2).all(|w| w[0] >= w[1]) && down[0] >= 500,
-        );
-        click(&mut h, "Arrival order");
-        p.check(
-            "'Arrival order' removes the sort",
-            has_label(&h, "Status") && !has_label(&h, "Arrival order"),
-        );
-    }
+    click_row(&mut h, |t| t == "GET /api/orders/1042");
+
+    // gRPC and HTTP/2 over cleartext h2c.
+    type_into(
+        &mut h,
+        |h| input_right_of(h, "Search").rect(),
+        "inventory.internal",
+    );
+    let (found, _) = status(&h, "flows");
+    p.check(
+        &format!("search 'inventory.internal' finds the {found} h2c flows"),
+        found == 3,
+    );
+    click_row(&mut h, |t| t == "gRPC inventory.v1.Inventory/Reserve");
+    let d = label_of(&h.get_by_label_contains("── gRPC inventory.v1.Inventory/Reserve"));
+    p.check(
+        "a gRPC row shows the call, its status and the schema-less protobuf messages",
+        d.contains("status: 0 OK")
+            && d.contains("schema-less protobuf")
+            && d.contains("\"TEA-GREEN-250\"")
+            && d.contains("HTTP/2 stream 1"),
+    );
+    p.check(
+        "the failed gRPC call's status reads NOT_FOUND in its row",
+        has_label(&h, "NOT_FOUND"),
+    );
+    p.shot(&mut h, "07b-traffic-grpc-selected");
+    click_row(&mut h, |t| t == "GET /healthz?verbose=1");
+    p.check(
+        "an HTTP/2 row shows its stream and pseudo-headers",
+        has_label_containing(&h, "HTTP/2 stream 5")
+            && has_label_containing(&h, ":authority: inventory.internal:50051"),
+    );
+    p.shot(&mut h, "07c-traffic-h2-selected");
+    click_row(&mut h, |t| t == "GET /healthz?verbose=1");
+    type_into(&mut h, |h| input_right_of(h, "Search").rect(), "");
+
+    click(&mut h, "Status");
+    p.check(
+        "clicking 'Status' sorts: header shows \u{23F6}",
+        has_label(&h, "Status \u{23F6}"),
+    );
+    // The view jumps to the top of the new order (the table was following
+    // the newest rows at the bottom).
+    let up = numbers(&column(&h, "Status \u{23F6}"));
+    p.check(
+        &format!("status ascending from the top ({} numeric cells)", up.len()),
+        up.len() > 5 && up.windows(2).all(|w| w[0] <= w[1]) && up[0] < 300,
+    );
+    click(&mut h, "Status \u{23F6}");
+    let down = numbers(&column(&h, "Status \u{23F7}"));
+    p.check(
+        &format!(
+            "second click: status descending ({} numeric cells)",
+            down.len()
+        ),
+        down.len() > 5 && down.windows(2).all(|w| w[0] >= w[1]) && down[0] >= 500,
+    );
+    click(&mut h, "Arrival order");
+    p.check(
+        "'Arrival order' removes the sort",
+        has_label(&h, "Status") && !has_label(&h, "Arrival order"),
+    );
 
     // --- Connections
     click_starting(&mut h, "Connections (");
@@ -574,8 +682,8 @@ fn session_scenes(p: &mut Pass) {
         h.state().sessions()[0].tab == Tab::Connections,
     );
     p.shot(&mut h, "08-connections");
-    p.offscreen_columns(
-        &h,
+    p.columns_reachable(
+        &mut h,
         "Connections",
         &[
             "Time",
@@ -589,22 +697,19 @@ fn session_scenes(p: &mut Pass) {
             "Duration",
         ],
     );
-    if p.reachable(&h, "Port") {
-        click(&mut h, "Port");
-        let up = numbers(&column(&h, "Port ▲"));
-        p.check(
-            &format!("'Port' click sorts ascending ({} rows read)", up.len()),
-            up.len() > 5 && up.windows(2).all(|w| w[0] <= w[1]),
-        );
-        click(&mut h, "Port ▲");
-        let down = numbers(&column(&h, "Port ▼"));
-        p.check(
-            "second 'Port' click sorts descending",
-            down.len() > 5
-                && down.windows(2).all(|w| w[0] >= w[1])
-                && down[0] > *up.first().unwrap(),
-        );
-    }
+    p.reachable(&h, "Port");
+    click(&mut h, "Port");
+    let up = numbers(&column(&h, "Port \u{23F6}"));
+    p.check(
+        &format!("'Port' click sorts ascending ({} rows read)", up.len()),
+        up.len() > 5 && up.windows(2).all(|w| w[0] <= w[1]),
+    );
+    click(&mut h, "Port \u{23F6}");
+    let down = numbers(&column(&h, "Port \u{23F7}"));
+    p.check(
+        "second 'Port' click sorts descending",
+        down.len() > 5 && down.windows(2).all(|w| w[0] >= w[1]) && down[0] > *up.first().unwrap(),
+    );
     let (before, total) = status(&h, "connections");
     type_into(&mut h, |h| input_below(h, "Host").rect(), "amazonaws");
     let (after, _) = status(&h, "connections");
@@ -637,10 +742,21 @@ fn session_scenes(p: &mut Pass) {
         &format!("search 'export' narrows logs to {found}"),
         found > 0 && found < 320,
     );
+    p.check(
+        "a multi-line message's row says how many lines follow",
+        has_label_containing(&h, "export.rs:212:31:  (+5 lines)"),
+    );
     click_row(&mut h, |t| t.starts_with("export failed"));
     p.check(
         "selecting the multi-line error opens its details",
         has_label_containing(&h, "ERROR [orders_api::reports] via orders-api.log (Json)"),
+    );
+    p.check(
+        "the details show the message with its line breaks, then the raw line",
+        has_label_containing(
+            &h,
+            "212:31:\ncalled `Option::unwrap()` on a `None` value\nstack backtrace:",
+        ) && has_label_containing(&h, "raw line:"),
     );
     p.shot(&mut h, "11-logs-search-selected");
     click(&mut h, "Pause");
@@ -650,12 +766,20 @@ fn session_scenes(p: &mut Pass) {
     );
     p.shot(&mut h, "12-logs-paused");
     click(&mut h, "Resume");
+    type_into(&mut h, |h| input_right_of(h, "Search").rect(), "");
     click_beside(&mut h, "Clear", "Pause");
     p.check(
-        "Clear empties the log table",
-        status(&h, "log lines") == (0, 0),
+        "Clear empties the log table and says so",
+        status(&h, "log lines") == (0, 0)
+            && has_label_containing(&h, "All log lines are cleared")
+            && has_label_starting(&h, "Logs (0)"),
     );
     p.shot(&mut h, "13-logs-cleared");
+    click(&mut h, "Show cleared");
+    p.check(
+        "Clear is not destructive: 'Show cleared' brings all 320 back",
+        status(&h, "log lines") == (320, 320),
+    );
 
     // --- Profile
     click_starting(&mut h, "Profile (");
@@ -665,7 +789,17 @@ fn session_scenes(p: &mut Pass) {
     );
     p.check(
         "recorded session: profiling controls say not running",
-        has_label(&h, "process not running: showing what was recorded"),
+        has_label(&h, "process not running: showing what was recorded")
+            && !has_label(&h, "Capture")
+            && !has_label(&h, "Poll heap"),
+    );
+    p.check(
+        "the summary says '(2 threads)'",
+        has_text(&h, "(2 threads)"),
+    );
+    p.check(
+        "profile tables have no streaming controls",
+        !has_label(&h, "Pause") && !has_label(&h, "Follow") && !has_label(&h, "Arrival order"),
     );
     p.shot(&mut h, "14-profile-functions");
     click(&mut h, "Modules");
@@ -682,7 +816,13 @@ fn session_scenes(p: &mut Pass) {
         !is_enabled(&h, "Zoom out"),
     );
     p.shot(&mut h, "17-profile-flame");
-    let caption = |h: &H| label_of(&h.get_by_label_contains("click a box to zoom"));
+    // The caption names the zoomed-in box: "<function>  ·  <n> samples".
+    let caption = |h: &H| {
+        h.query_all_by(|n| text(n).is_some_and(|t| t.contains("  ·  ") && t.ends_with(" samples")))
+            .map(|n| label_of(&n))
+            .next()
+            .unwrap_or_default()
+    };
     let before = caption(&h);
     let zr = h.get_by_label("Zoom out").rect();
     pointer_click(
@@ -731,6 +871,10 @@ fn session_scenes(p: &mut Pass) {
         "reduced-mode Traffic lists the polled connections",
         status(&h, "flows").1 == support::node_session().connections.len(),
     );
+    p.check(
+        "reduced-mode Traffic leaves out the always-empty Request and Status columns",
+        !has_label(&h, "Request") && !has_label(&h, "Status") && has_label(&h, "Bytes in"),
+    );
     p.shot(&mut h, "21-traffic-reduced");
     click_starting(&mut h, "Profile (");
     p.shot(&mut h, "22-node-profile-functions");
@@ -738,12 +882,18 @@ fn session_scenes(p: &mut Pass) {
     p.shot(&mut h, "23-node-profile-flame");
 
     // --- Exited session
-    click(&mut h, "worker (90411) · ended");
+    click(&mut h, "worker (90411) · recorded");
     p.check(
         "exited session says how it ended",
-        has_label(&h, "exited with code 101"),
+        has_label_containing(&h, "exited with code 101"),
     );
     click_starting(&mut h, "Logs (");
+    let levels = column(&h, "Level");
+    p.check(
+        &format!("the panic and its continuation lines are errors ({levels:?})"),
+        levels.iter().filter(|l| *l == "ERROR").count() == 3
+            && !levels.iter().any(|l| l == "NOTICE"),
+    );
     p.shot(&mut h, "24-exited-logs");
     click_starting(&mut h, "Profile");
     p.shot(&mut h, "25-exited-profile");
@@ -752,18 +902,55 @@ fn session_scenes(p: &mut Pass) {
     click_starting(&mut h, "postgres (6262) ·");
     click(&mut h, "Traffic");
     p.shot(&mut h, "26-empty-traffic");
+    p.check(
+        "empty reduced Traffic says nothing was recorded",
+        has_label(&h, "No flows were recorded in this session."),
+    );
     click_starting(&mut h, "Connections (");
     p.check(
-        "empty session: 0 of 0 connections",
-        status(&h, "connections") == (0, 0),
+        "empty session: 0 of 0 connections, and a message instead of bare headers",
+        status(&h, "connections") == (0, 0)
+            && has_label(&h, "No connections were recorded in this session."),
     );
     p.shot(&mut h, "27-empty-connections");
     click_starting(&mut h, "Logs (");
     p.shot(&mut h, "28-empty-logs");
     click(&mut h, "Profile");
+    p.check(
+        "empty recorded profile does not offer Capture",
+        has_label(&h, "No profile was recorded in this session."),
+    );
     p.shot(&mut h, "29-empty-profile");
     click(&mut h, "Heap");
+    p.check(
+        "empty recorded heap does not offer Poll heap",
+        has_label(&h, "No heap snapshots were recorded in this session."),
+    );
     p.shot(&mut h, "30-empty-profile-heap");
+
+    // --- Launched with "Decrypt HTTPS": the proxy's traffic and status.
+    click_starting(&mut h, "sync (7070) ·");
+    click(&mut h, "Traffic (5)");
+    p.check(
+        "proxy session: the header shows the proxy's status",
+        has_label_containing(&h, "HTTPS decryption on (127.0.0.1:18443): 3 decrypted, 1 passed through, refused by pinned.example.com"),
+    );
+    p.check(
+        "proxy session: Traffic lists the proxied flows",
+        status(&h, "flows") == (5, 5),
+    );
+    p.shot(&mut h, "21b-traffic-proxy");
+    click_row(&mut h, |t| t == "POST /");
+    let d = label_of(&h.get_by_label_contains("── request ──"));
+    p.check(
+        "a decrypted flow says so and shows credentials redacted",
+        d.contains("decrypted by earwig's HTTPS proxy")
+            && d.contains("Authorization: AWS4-HMAC-SHA256 [redacted")
+            && d.contains("X-Amz-Security-Token: [redacted")
+            && !d.contains("Signature=5d672d79"),
+    );
+    p.shot(&mut h, "21c-traffic-decrypted-selected");
+    click_row(&mut h, |t| t == "POST /");
 
     // --- Close the empty session's tab.
     let tab = starting(&h, "postgres (6262) ·").rect();
@@ -778,7 +965,7 @@ fn session_scenes(p: &mut Pass) {
     pointer_click(&mut h, x.center());
     p.check(
         "the tab's x closes it",
-        h.state().sessions().len() == 3 && !has_label_containing(&h, "postgres (6262)"),
+        h.state().sessions().len() == 4 && !has_label_containing(&h, "postgres (6262)"),
     );
 
     // --- Export from a session header to a file.
@@ -804,6 +991,18 @@ fn session_scenes(p: &mut Pass) {
         &format!("Export writes a loadable file ({saved:?} connections)"),
         has_label_containing(&h, "saved ")
             && saved.is_ok_and(|n| n == support::api_session().connections.len()),
+    );
+    p.check(
+        "the export result has its own line under the header",
+        {
+            let saved = starting(&h, "saved ").rect();
+            let cmd = h
+                .get_by_label(
+                    "target/debug/orders-api --config config/dev.toml --listen 0.0.0.0:8080 --log-format json",
+                )
+                .rect();
+            saved.top() >= cmd.bottom()
+        },
     );
     p.shot(&mut h, "31-session-exported");
 }

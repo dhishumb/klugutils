@@ -10,7 +10,13 @@
 //!   `2024-01-01 12:00:00,123 - app.db - ERROR - msg` (Python logging),
 //!   `WARNING:root:msg` (Python basicConfig).
 //!
+//! - Rust panics: `thread 'main' panicked at src/main.rs:4:5:` and the
+//!   `note: run with `RUST_BACKTRACE=1` ...` line after it are errors.
+//!
 //! Anything else is kept whole: level unknown, message = the raw line.
+//! [`LineParser`] parses a source's lines in order and gives continuation
+//! lines (indented stack frames, the lines of a panic message) the level
+//! of the line they continue.
 
 use std::collections::BTreeMap;
 
@@ -87,6 +93,14 @@ pub fn parse_line(line: &str) -> ParsedLine {
     {
         return parse_json(obj, raw.clone());
     }
+    if is_rust_panic(t) || is_rust_panic_note(t) {
+        return ParsedLine {
+            level: Level::Error,
+            message: t.to_string(),
+            format: LineFormat::Text,
+            ..ParsedLine::raw(raw)
+        };
+    }
     if let Some(p) = parse_logfmt(t, &raw) {
         return p;
     }
@@ -94,6 +108,69 @@ pub fn parse_line(line: &str) -> ParsedLine {
         return p;
     }
     ParsedLine::raw(raw)
+}
+
+/// `thread 'main' panicked at src/main.rs:4:5:` (Rust 1.73 and later) or
+/// `thread 'main' panicked at 'msg', src/main.rs:4:5` (earlier).
+fn is_rust_panic(t: &str) -> bool {
+    t.starts_with("thread '") && t.contains("' panicked at ")
+}
+
+/// The note Rust prints at the end of a panic message.
+fn is_rust_panic_note(t: &str) -> bool {
+    t.starts_with("note: run with `RUST_BACKTRACE=")
+        || t.starts_with("note: Some details are omitted, run with `RUST_BACKTRACE=")
+}
+
+/// Parses the lines of one source in order. Continuation lines get the
+/// level and target of the line they continue: indented lines (stack
+/// frames) after any line, and every unparsed line of a Rust panic
+/// message up to its `note:` line.
+#[derive(Clone, Debug, Default)]
+pub struct LineParser {
+    last: Option<(Level, Option<String>)>,
+    /// Lines left that may still belong to a panic message.
+    in_panic: u16,
+}
+
+/// A panic message (with its backtrace) longer than this many lines ends
+/// anyway: later unparsed lines are the program's own output again.
+const PANIC_LINES: u16 = 200;
+
+impl LineParser {
+    pub fn new() -> LineParser {
+        LineParser::default()
+    }
+
+    /// Parse the next line of the source.
+    pub fn parse(&mut self, line: &str) -> ParsedLine {
+        self.follow(parse_line(line))
+    }
+
+    /// Apply the continuation rules to a line parsed some other way (the
+    /// unified log's entries).
+    pub fn follow(&mut self, mut p: ParsedLine) -> ParsedLine {
+        let blank = p.raw.trim().is_empty();
+        let indented = p.raw.starts_with(' ') || p.raw.starts_with('\t');
+        let unparsed = p.format == LineFormat::Raw;
+        let t = p.raw.trim();
+        let panic_line = self.in_panic > 0 && !blank && (unparsed || is_rust_panic_note(t));
+        if (unparsed && indented && !blank) || panic_line {
+            if let Some((level, target)) = &self.last {
+                p.level = *level;
+                p.target = target.clone();
+            }
+            self.in_panic = if is_rust_panic_note(t) {
+                0
+            } else {
+                self.in_panic.saturating_sub(1)
+            };
+        } else {
+            self.in_panic = if is_rust_panic(t) { PANIC_LINES } else { 0 };
+            self.last = Some((p.level, p.target.clone()));
+        }
+        p
+    }
 }
 
 /// Remove ANSI escape sequences (colours, cursor moves).
@@ -745,6 +822,48 @@ mod tests {
             (l.level, l.message.as_str(), l.raw.as_str()),
             (Level::Info, "ready", " INFO ready")
         );
+    }
+
+    #[test]
+    fn rust_panic_lines_are_errors_and_carry_over() {
+        let mut lp = LineParser::new();
+        let lines = [
+            "2026-12-18T09:41:02.611Z  WARN worker::handler: message 7f3a has no order_id",
+            "thread 'main' panicked at src/handler.rs:88:14:",
+            "called `Result::unwrap()` on an `Err` value: Json(Error(\"missing field\"))",
+            "stack backtrace:",
+            "   0: worker::handler::handle",
+            "note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.",
+            "plain output after the panic",
+        ];
+        let got: Vec<Level> = lines.iter().map(|l| lp.parse(l).level).collect();
+        assert_eq!(
+            got,
+            [
+                Level::Warn,
+                Level::Error,
+                Level::Error,
+                Level::Error,
+                Level::Error,
+                Level::Error,
+                Level::Unknown
+            ]
+        );
+        // Each line alone: the panic and its note are errors, not NOTICE.
+        assert_eq!(
+            p("thread 'tokio-runtime-worker' panicked at 'boom', src/x.rs:1:1").level,
+            Level::Error
+        );
+        let note =
+            p("note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace");
+        assert_eq!((note.level, note.format), (Level::Error, LineFormat::Text));
+        // Other `note:` lines keep their reading.
+        assert_eq!(p("note: disk is getting full").level, Level::Notice);
+        // Indented lines continue whatever came before, as before.
+        let mut lp = LineParser::new();
+        lp.parse("ERROR db: query failed");
+        assert_eq!(lp.parse("    at query (db.js:3:9)").level, Level::Error);
+        assert_eq!(lp.parse("unrelated").level, Level::Unknown);
     }
 
     #[test]

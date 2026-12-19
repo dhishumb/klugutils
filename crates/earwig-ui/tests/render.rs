@@ -300,6 +300,7 @@ fn profiled_session() -> Session {
             .unwrap(),
         ),
         exit: None,
+        proxy: None,
     })
 }
 
@@ -535,6 +536,7 @@ fn traffic_details_show_http2_grpc_and_decryption() {
         leaks: None,
         alloc_sites: None,
         exit: None,
+        proxy: None,
     });
     let mut view = SessionView::new(s);
     view.tab = Tab::Traffic;

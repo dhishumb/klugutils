@@ -15,3 +15,6 @@ egui_extras = { version = "0.36", default-features = false }
 
 [dev-dependencies]
 serde_json.workspace = true
+# tests/glyphs.rs: reads the charmaps of egui's default fonts (the version
+# epaint already uses).
+skrifa = "0.44"

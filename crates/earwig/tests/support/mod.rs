@@ -14,13 +14,14 @@ use earwig_core::aws_ranges::AwsRanges;
 use earwig_core::caps::{self, CaptureCheck, ProfileTools};
 use earwig_core::net::http::{HttpEvent, HttpHalf};
 use earwig_core::net::reasm::Chunk;
-use earwig_core::net::{dns, tls};
+use earwig_core::net::{dns, grpc, tls};
 use earwig_core::platform::BpfProbe;
 use earwig_core::profile::{heap, node, sample};
 use earwig_core::{
     Capabilities, ConnState, Connection, Direction, EXPORT_FORMAT, ExitInfo, Flow, FlowKind,
-    HostSource, HttpMessage, Listener, LogRecord, LogSource, Notice, NoticeLevel, ProcessInfo,
-    Protocol, SCHEMA_VERSION, SessionExport, SessionInfo, logparse, parse, services,
+    GrpcCall, HostSource, HttpMessage, Listener, LogRecord, LogSource, Notice, NoticeLevel,
+    ProcessInfo, Protocol, ProxyStatus, SCHEMA_VERSION, SessionExport, SessionInfo, logparse,
+    parse, redact, services,
 };
 
 /// 2026-12-18 09:41:00 UTC. Every timestamp is an offset from this.
@@ -757,6 +758,447 @@ pub fn flows(pid: u32, n: usize, seed: u64) -> Vec<Flow> {
     out
 }
 
+// ---------------------------------------------------- HTTP/2 and gRPC
+
+fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v == 0 {
+            out.push(b);
+            return;
+        }
+        out.push(b | 0x80);
+    }
+}
+
+/// A protobuf field: varint (wire type 0).
+fn pb_num(field: u64, v: u64, out: &mut Vec<u8>) {
+    pb_varint(field << 3, out);
+    pb_varint(v, out);
+}
+
+/// A protobuf field: length-delimited (wire type 2).
+fn pb_len(field: u64, b: &[u8], out: &mut Vec<u8>) {
+    pb_varint((field << 3) | 2, out);
+    pb_varint(b.len() as u64, out);
+    out.extend_from_slice(b);
+}
+
+/// An HTTP/2 header block as earwig's decoder turns it into a message:
+/// pseudo-headers into method, path and status, the rest as headers,
+/// credentials redacted.
+fn h2_message(is_request: bool, ts: u64, fields: &[(&str, &str)], body: &str) -> HttpMessage {
+    let mut m = HttpMessage {
+        is_request,
+        version: "HTTP/2".into(),
+        ts_ms: ts,
+        complete: true,
+        body_len: Some(body.len() as u64),
+        body_preview: (!body.is_empty()).then(|| body.to_string()),
+        ..HttpMessage::default()
+    };
+    for (k, v) in fields {
+        match *k {
+            ":method" if is_request => m.method = Some(v.to_string()),
+            ":path" if is_request => m.path = Some(v.to_string()),
+            ":status" if !is_request => m.status = v.parse().ok(),
+            _ => m.headers.push((k.to_string(), v.to_string())),
+        }
+    }
+    m.head_bytes = fields
+        .iter()
+        .map(|(k, v)| (k.len() + v.len()) as u64 / 2)
+        .sum();
+    m.redacted = redact::redact_headers(&mut m.headers);
+    m
+}
+
+/// A gRPC call: messages split and decoded without a schema by earwig's
+/// own gRPC code, status from the trailers.
+#[allow(clippy::too_many_arguments)]
+fn grpc_call(
+    path: &str,
+    authority: &str,
+    auth: Option<&str>,
+    ts: u64,
+    took: u64,
+    request: &[u8],
+    response: &[u8],
+    status: u32,
+    message: Option<&str>,
+) -> (HttpMessage, HttpMessage, GrpcCall) {
+    let frame = |b: &[u8]| {
+        let mut f = vec![0u8];
+        f.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        f.extend_from_slice(b);
+        f
+    };
+    let mut up = grpc::Splitter::new(None);
+    up.feed(&frame(request), ts);
+    let mut down = grpc::Splitter::new(None);
+    if !response.is_empty() {
+        down.feed(&frame(response), ts + took);
+    }
+    let mut req_fields = vec![
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", path),
+        (":authority", authority),
+        ("content-type", "application/grpc"),
+        ("te", "trailers"),
+        ("grpc-timeout", "5S"),
+        ("user-agent", "grpc-rust/0.12 tonic"),
+    ];
+    if let Some(a) = auth {
+        req_fields.push(("authorization", a));
+    }
+    let req = h2_message(true, ts, &req_fields, "");
+    let mut resp = h2_message(
+        false,
+        ts + took,
+        &[(":status", "200"), ("content-type", "application/grpc")],
+        "",
+    );
+    let status_s = status.to_string();
+    resp.trailers.push(("grpc-status".into(), status_s));
+    if let Some(m) = message {
+        resp.trailers
+            .push(("grpc-message".into(), m.replace(' ', "%20")));
+    }
+    let (service, method) = grpc::split_path(path).unwrap();
+    let call = GrpcCall {
+        service,
+        method,
+        status: Some(status),
+        message: message.map(str::to_string),
+        request_count: up.count,
+        response_count: down.count,
+        request_bytes: up.bytes,
+        response_bytes: down.bytes,
+        requests: up.messages,
+        responses: down.messages,
+        ..GrpcCall::default()
+    };
+    (req, resp, call)
+}
+
+fn h2_flow(id: u64, ts: u64, kind: FlowKind, remote: &str, local: &str, pid: u32) -> Flow {
+    Flow {
+        id,
+        connection_id: Some(id),
+        ts_ms: ts,
+        protocol: Protocol::Tcp,
+        local: addr(local),
+        remote: addr(remote),
+        direction: Direction::Outbound,
+        kind,
+        pid: Some(pid),
+        ..Flow::default()
+    }
+}
+
+/// Cleartext HTTP/2 (h2c) the orders API sends to its inventory service:
+/// two gRPC calls (one fails) and a plain HTTP/2 request on the same
+/// connection, as packet capture decodes them.
+pub fn h2c_flows(pid: u32, first_id: u64, ts: u64) -> Vec<Flow> {
+    let mut out = Vec::new();
+    let remote = "10.1.2.7:50051";
+    let local = "10.0.0.2:61022";
+    let host = "inventory.internal";
+
+    // Reserve(sku, qty, order{id}) -> {reserved, reservation_id, expires}
+    let mut order = Vec::new();
+    pb_len(1, b"ord_1042", &mut order);
+    pb_num(2, 1_797_587_366, &mut order);
+    let mut req = Vec::new();
+    pb_len(1, b"TEA-GREEN-250", &mut req);
+    pb_num(2, 2, &mut req);
+    pb_len(3, &order, &mut req);
+    let mut resp = Vec::new();
+    pb_num(1, 2, &mut resp);
+    pb_len(2, b"res_7781", &mut resp);
+    resp.push((3 << 3) | 1); // fixed64
+    resp.extend_from_slice(&1_797_587_666_000u64.to_le_bytes());
+    let (q, r, call) = grpc_call(
+        "/inventory.v1.Inventory/Reserve",
+        "inventory.internal:50051",
+        None,
+        ts,
+        14,
+        &req,
+        &resp,
+        0,
+        None,
+    );
+    let mut f = h2_flow(first_id, ts, FlowKind::Grpc, remote, local, pid);
+    f.stream_id = Some(1);
+    f.host = Some(host.into());
+    f.bytes_out = q.head_bytes + req.len() as u64 + 5;
+    f.bytes_in = r.head_bytes + resp.len() as u64 + 5;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 14);
+    (f.http, f.response, f.grpc) = (Some(q), Some(r), Some(call));
+    out.push(f);
+
+    // A failing lookup: NOT_FOUND with a message.
+    let mut req = Vec::new();
+    pb_len(1, b"MUG-STONE-XL", &mut req);
+    let (q, r, call) = grpc_call(
+        "/inventory.v1.Inventory/GetItem",
+        "inventory.internal:50051",
+        None,
+        ts + 900,
+        3,
+        &req,
+        &[],
+        5,
+        Some("sku MUG-STONE-XL not found"),
+    );
+    let mut f = h2_flow(first_id + 1, ts + 900, FlowKind::Grpc, remote, local, pid);
+    f.stream_id = Some(3);
+    f.host = Some(host.into());
+    f.bytes_out = q.head_bytes + req.len() as u64 + 5;
+    f.bytes_in = r.head_bytes + 40;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 903);
+    (f.http, f.response, f.grpc) = (Some(q), Some(r), Some(call));
+    out.push(f);
+
+    // Plain HTTP/2 on the same connection (the service's health check).
+    let q = h2_message(
+        true,
+        ts + 1_800,
+        &[
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":path", "/healthz?verbose=1"),
+            (":authority", "inventory.internal:50051"),
+            ("accept", "application/json"),
+        ],
+        "",
+    );
+    let body = r#"{"status":"serving","checks":{"db":"ok","cache":"ok"}}"#;
+    let r = h2_message(
+        false,
+        ts + 1_806,
+        &[
+            (":status", "200"),
+            ("content-type", "application/json"),
+            ("content-length", "54"),
+        ],
+        body,
+    );
+    let mut f = h2_flow(
+        first_id + 2,
+        ts + 1_800,
+        FlowKind::Http2,
+        remote,
+        local,
+        pid,
+    );
+    f.stream_id = Some(5);
+    f.host = Some(host.into());
+    f.bytes_out = q.head_bytes;
+    f.bytes_in = r.head_bytes + body.len() as u64;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 1_806);
+    (f.http, f.response) = (Some(q), Some(r));
+    out.push(f);
+    out
+}
+
+/// HTTPS of a program launched with "Decrypt HTTPS", as earwig's proxy
+/// decodes it: AWS STS over HTTP/1.1, GitHub over HTTP/2, a Pub/Sub gRPC
+/// call, a host that refused earwig's certificate (tunnelled), and a plain
+/// `http://` request through the proxy. Credentials redacted.
+pub fn proxied_flows(pid: u32, ts: u64) -> Vec<Flow> {
+    let mut out = Vec::new();
+    let local = |port: u16| format!("127.0.0.1:{port}");
+    let proxied = |mut f: Flow, host: &str, decrypted: bool| {
+        f.proxied = true;
+        f.decrypted = decrypted;
+        f.host = Some(host.into());
+        f.service = services::classify(Some(host), f.remote.port(), Protocol::Tcp);
+        f
+    };
+
+    // AWS STS, HTTP/1.1 (the AWS CLI's `sts get-caller-identity`).
+    let req_body = "Action=GetCallerIdentity&Version=2011-06-15";
+    let raw_req = format!(
+        "POST / HTTP/1.1\r\nHost: sts.us-east-1.amazonaws.com\r\nUser-Agent: aws-cli/2.22.4 md/Botocore#1.35.70\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\nX-Amz-Date: 20261218T094120Z\r\nX-Amz-Security-Token: IQoJb3JpZ2luX2VjEJr//////////wEaCXVzLWVhc3QtMSJHMEUCIQD3exampleexampleexampleexampleexampleexample\r\nAuthorization: AWS4-HMAC-SHA256 Credential=ASIAEXAMPLEEXAMPLE/20261218/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7\r\nContent-Length: {}\r\n\r\n{req_body}",
+        req_body.len()
+    );
+    let resp_body = "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><GetCallerIdentityResult><Arn>arn:aws:sts::123456789012:assumed-role/dev/sync</Arn><UserId>AROAEXAMPLE:sync</UserId><Account>123456789012</Account></GetCallerIdentityResult></GetCallerIdentityResponse>";
+    let raw_resp = format!(
+        "HTTP/1.1 200 OK\r\nx-amzn-RequestId: 6f1d4c2e-9a8b-4c7d-8e6f-5a4b3c2d1e0f\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{resp_body}",
+        resp_body.len()
+    );
+    let mut q = decode(raw_req.as_bytes(), true, ts, None);
+    q.redacted = redact::redact_headers(&mut q.headers);
+    let r = decode(raw_resp.as_bytes(), false, ts + 212, Some("POST"));
+    let mut f = h2_flow(
+        1,
+        ts,
+        FlowKind::Http,
+        "52.94.236.248:443",
+        &local(52_110),
+        pid,
+    );
+    f.bytes_out = raw_req.len() as u64;
+    f.bytes_in = raw_resp.len() as u64;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 212);
+    (f.http, f.response) = (Some(q), Some(r));
+    out.push(proxied(f, "sts.us-east-1.amazonaws.com", true));
+
+    // GitHub REST over HTTP/2.
+    let q = h2_message(
+        true,
+        ts + 1_400,
+        &[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":path", "/repos/acme/shop/releases/latest"),
+            (":authority", "api.github.com"),
+            ("accept", "application/vnd.github+json"),
+            (
+                "authorization",
+                "Bearer ghp_exampleexampleexampleexampleexample01",
+            ),
+            ("x-github-api-version", "2022-11-28"),
+            ("user-agent", "sync/0.4 node"),
+        ],
+        "",
+    );
+    let body = r#"{"tag_name":"v2.14.0","name":"Winter release","published_at":"2026-12-17T16:02:11Z","assets":[{"name":"shop-v2.14.0.tar.gz","size":48213377}]}"#;
+    let r = h2_message(
+        false,
+        ts + 1_590,
+        &[
+            (":status", "200"),
+            ("content-type", "application/json; charset=utf-8"),
+            ("etag", "W/\"9a1f0c\""),
+            (
+                "set-cookie",
+                "_octo=GH1.1.1234567890.1797586880; Path=/; Secure",
+            ),
+            ("x-ratelimit-remaining", "4987"),
+        ],
+        body,
+    );
+    let mut f = h2_flow(
+        2,
+        ts + 1_400,
+        FlowKind::Http2,
+        "140.82.121.6:443",
+        &local(52_114),
+        pid,
+    );
+    f.stream_id = Some(1);
+    f.bytes_out = q.head_bytes;
+    f.bytes_in = r.head_bytes + body.len() as u64;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 1_590);
+    (f.http, f.response) = (Some(q), Some(r));
+    out.push(proxied(f, "api.github.com", true));
+
+    // Google Pub/Sub Publish over gRPC.
+    let mut msg = Vec::new();
+    pb_len(1, br#"{"order":1042,"event":"reserved"}"#, &mut msg);
+    let mut attrs = Vec::new();
+    pb_len(1, b"source", &mut attrs);
+    pb_len(2, b"sync", &mut attrs);
+    pb_len(2, &attrs, &mut msg);
+    let mut req = Vec::new();
+    pb_len(1, b"projects/acme-shop/topics/orders", &mut req);
+    pb_len(2, &msg, &mut req);
+    let mut resp = Vec::new();
+    pb_len(1, b"11223344556677", &mut resp);
+    let (mut q, r, call) = grpc_call(
+        "/google.pubsub.v1.Publisher/Publish",
+        "pubsub.googleapis.com",
+        Some("Bearer ya29.a0AfB_byExampleExampleExampleExampleExample"),
+        ts + 2_700,
+        88,
+        &req,
+        &resp,
+        0,
+        None,
+    );
+    for (k, v) in &mut q.headers {
+        if k == ":scheme" {
+            *v = "https".into();
+        }
+    }
+    let mut f = h2_flow(
+        3,
+        ts + 2_700,
+        FlowKind::Grpc,
+        "142.250.74.170:443",
+        &local(52_120),
+        pid,
+    );
+    f.stream_id = Some(1);
+    f.bytes_out = q.head_bytes + req.len() as u64 + 5;
+    f.bytes_in = r.head_bytes + resp.len() as u64 + 5;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 2_788);
+    (f.http, f.response, f.grpc) = (Some(q), Some(r), Some(call));
+    out.push(proxied(f, "pubsub.googleapis.com", true));
+
+    // A client that pins its certificate: tunnelled, not decrypted.
+    let mut f = h2_flow(
+        4,
+        ts + 3_900,
+        FlowKind::Tls,
+        "93.184.215.14:443",
+        &local(52_131),
+        pid,
+    );
+    f.sni = Some("pinned.example.com".into());
+    f.alpn = vec!["h2".into()];
+    f.bytes_out = 1_204;
+    f.bytes_in = 5_380;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 4_310);
+    f.note = Some(
+        "the client refused earwig's certificate (it may pin certificates); \
+         tunnelled without decryption"
+            .into(),
+    );
+    out.push(proxied(f, "pinned.example.com", false));
+
+    // Plain http:// through the proxy.
+    let raw_req = "GET /feeds/rates.json?api_key=k_live_example1234567890 HTTP/1.1\r\nHost: rates.example.net\r\nAccept: */*\r\n\r\n";
+    let body = r#"{"base":"EUR","rates":{"USD":1.0842,"GBP":0.8571}}"#;
+    let raw_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut q = decode(raw_req.as_bytes(), true, ts + 5_000, None);
+    if let Some(p) = q.path.as_deref().and_then(redact::redact_target) {
+        q.path = Some(p);
+        q.redacted = true;
+    }
+    let r = decode(raw_resp.as_bytes(), false, ts + 5_061, Some("GET"));
+    let mut f = h2_flow(
+        5,
+        ts + 5_000,
+        FlowKind::Http,
+        "203.0.113.40:80",
+        &local(52_140),
+        pid,
+    );
+    f.bytes_out = raw_req.len() as u64;
+    f.bytes_in = raw_resp.len() as u64;
+    f.bytes = f.bytes_in + f.bytes_out;
+    f.end_ms = Some(ts + 5_061);
+    (f.http, f.response) = (Some(q), Some(r));
+    out.push(proxied(f, "rates.example.net", false));
+    out
+}
+
 // ------------------------------------------------------------------- logs
 
 fn log_lines(rng: &mut Rng, i: u64) -> String {
@@ -900,11 +1342,19 @@ fn worker_logs(pid: u32) -> Vec<LogRecord> {
             true,
         ),
     ];
+    // Each stream in order, as a session reads it: the panic's
+    // continuation lines take its level.
+    let mut out_p = logparse::LineParser::new();
+    let mut err_p = logparse::LineParser::new();
     lines
         .iter()
         .enumerate()
         .map(|(i, (line, stderr))| {
-            let p = logparse::parse_line(line);
+            let p = if *stderr {
+                err_p.parse(line)
+            } else {
+                out_p.parse(line)
+            };
             LogRecord {
                 id: i as u64 + 1,
                 pid,
@@ -959,6 +1409,7 @@ fn export(
         leaks: None,
         alloc_sites: None,
         exit: None,
+        proxy: None,
     }
 }
 
@@ -976,6 +1427,8 @@ pub fn api_session() -> SessionExport {
     );
     e.connections = connections(pid, "orders-api", 140, 7);
     e.flows = flows(pid, 220, 11);
+    let after = e.flows.iter().map(|f| f.ts_ms).max().unwrap_or(BASE) + 800;
+    e.flows.extend(h2c_flows(pid, 1_000, after));
     e.logs = logs(
         pid,
         320,
@@ -1092,6 +1545,32 @@ pub fn exited_session() -> SessionExport {
         code: Some(101),
         signal: None,
     });
+    e
+}
+
+/// A command launched with "Decrypt HTTPS" (reduced mode): its traffic
+/// through earwig's proxy, and the proxy's status. Exported while running.
+pub fn proxied_session() -> SessionExport {
+    let pid = 7070;
+    let mut e = export(pid, "sync", "node sync.js --once", true, reduced_caps());
+    e.flows = proxied_flows(pid, BASE + 20_000);
+    e.connections = connections(pid, "sync", 6, 31);
+    e.notices = vec![Notice {
+        level: NoticeLevel::Warn,
+        message: "pinned.example.com refused earwig's certificate: tunnelled without decryption \
+                  (add --proxy-passthrough pinned.example.com to stop trying)"
+            .into(),
+    }];
+    let mut proxy = ProxyStatus::default();
+    proxy.running = true;
+    proxy.address = Some("127.0.0.1:18443".into());
+    proxy.ca_cert = Some("~/Library/Application Support/earwig/ca/ca.pem".into());
+    proxy.ca_name = Some("earwig local CA (dev-mac)".into());
+    proxy.connections = 5;
+    proxy.decrypted = 3;
+    proxy.tunnelled = 1;
+    proxy.rejected_hosts = vec!["pinned.example.com".into()];
+    e.proxy = Some(proxy);
     e
 }
 
