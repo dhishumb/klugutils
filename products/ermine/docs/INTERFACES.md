@@ -125,6 +125,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `window.single` | bool (one window: what would open another opens a tab; a multi-window session restores into it; on by default since 3.0.0) | `true` |
 | `passwords.save` | bool, per-site (offer to save a login after a sign-in; the password goes into the OS secret store) | `true` |
 | `colors.theme` | `ermine`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night` (the chrome's and the `ermine://` pages' colours; `colors.*` values you set win) | `ermine` |
+| `downloads.bar.keep_finished` | int, milliseconds (since 3.17; how long a finished download's row stays in the downloads bar; a failed or canceled one three times as long; `0` leaves at once) | `4000` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
 `docs/SSO.md` describes the `auth.*` settings. The setting names 1.0.0 removed are listed
@@ -181,7 +182,11 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
 - `window-top-toggle` (since 3.13; `xx`) hides the title bar and the tab bar of every
   window together and shows them again, for the running Ermine only (`tabs.show` as a
   `:set -t` value, put back as it was); since 3.13 `window.hide_decoration` applies to
-  open windows when it changes.
+  open windows when it changes;
+- `download-bar-toggle [-h/--hide]` (since 3.17; `xd`, and the last command of normal
+  mode's `<Escape>`): hides the downloads bar while downloads still run (they go on, and
+  the statusbar counts them), or on a hidden bar shows the running rows again; `--hide`
+  only hides. The bar comes back for a new download or a failure.
 
 Sessions live in the store since 2.0, each kept as the TOML document a session file holds;
 a `sessions/<name>.toml` in that format is taken in. They keep panes: a tab with more than one pane (or a named

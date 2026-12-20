@@ -71,6 +71,8 @@
 
 # --- Downloads ---------------------------------------------------------------------
 # "downloads.location.directory" = "~/Downloads"
+# "downloads.bar.keep_finished" = 4000       # ms a finished row stays in the bar (a failed
+#                                            # one 3x); xd or Escape hides the bar at once
 
 # --- Plugins -----------------------------------------------------------------------
 # ermine-extras ships with Ermine and starts by itself: :jump (<Space>o) picks a tab,

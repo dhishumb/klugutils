@@ -26,7 +26,7 @@ every key by what it does: type `back`, `find`, `copy` or `folder`.
 | Bookmark manager (⌘⌥B) | `Sq` opens `ermine://bookmarks`: **move** files a bookmark into a folder, **rename** renames or nests a folder, **new folder** makes an empty one |
 | Saved passwords | sign in and answer `y`; later `<Ctrl-Shift-L>` fills the login form ([Passwords](#passwords)) |
 | History (⌘Y) | `Sh` |
-| Downloads (⌘⇧J) | the downloads bar under the tabs; `gd` downloads the page, `;d` a link, `:download-open` opens the last |
+| Downloads (⌘⇧J) | the downloads bar under the tabs (`xd` or Escape hides it); `gd` downloads the page, `;d` a link, `:download-open` opens the last |
 | Zoom (⌘+ ⌘- ⌘0) | `+`, `-`, `=` |
 | Developer tools (⌘⌥I) | `wi` |
 | Private tab (Chrome's private window, ⌘⇧N) | `<Ctrl-Shift-n>` |
@@ -54,8 +54,9 @@ Bookmark folders, step by step:
   searches every topic at once and shows each hit's topic; Escape clears what you typed,
   a second Escape closes it. Enter runs the selected key.
 - Wait after a prefix key (`g`, `x`, `;`, `<Space>`, `<Meta-p>`) and one row above the
-  statusbar shows what can follow, in plain words: `x window/view:  b pane borders  t tab
-  bar  x title+tab bar ...`. A `+` marks a further group (after `t`, `s +js for now`).
+  statusbar shows what can follow, in plain words: `x window/view:  b pane borders  d
+  downloads bar  o open bg tab ...`. A `+` marks a further group (after `t`, `s +js for
+  now`).
   When the keys do not fit, the row ends in `... 1/3` and `Tab` turns the page
   (`Shift+Tab` if you bound `Tab` there); the row's last words name the key that opens
   `:keys` from there (`? keys`, `F1 keys`, or `:keys` when both are taken).
@@ -564,9 +565,18 @@ load when you select them (see [Memory](#memory)).
 `;d` downloads a link, `gd` the page. Ermine asks where to save
 (`downloads.location.prompt`), starting in `downloads.location.directory` (default
 `~/Downloads`); in the prompt `<Ctrl-x>` opens the file when it is done. The downloads bar
-shows progress; a finished row leaves it after a few seconds (a failed or canceled one after
-12), while the download stays listed for the commands below. `ad` cancels, `cd` clears finished downloads, `:download-open` opens the
-last one, `:download-retry` retries a failed one.
+under the tabs shows progress, one row per download.
+
+- A finished row leaves the bar by itself after 4 seconds (a failed or canceled one after
+  12), whether you type or not; `downloads.bar.keep_finished` sets the time. When the last
+  row has gone the bar takes no room. The download stays listed for the commands below.
+- `xd`, Escape in normal mode, or the ✕ at the bar's right end hides the bar at once, while
+  downloads still run: they go on in the background, and the statusbar shows how many
+  (`↓1 34%`). The bar comes back for a new download (its own row) or a failure (its red
+  row); a hidden download that finishes says `Downloaded NAME`. `xd` on a hidden bar shows
+  the running rows again.
+- `ad` cancels, `cd` clears finished downloads, `:download-open` opens the last one,
+  `:download-retry` retries a failed one.
 
 ## Editing in your editor
 

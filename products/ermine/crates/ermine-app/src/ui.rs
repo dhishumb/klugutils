@@ -494,6 +494,11 @@ pub struct ChromeState {
     /// `downloads.position`: above the web view (else above the statusbar).
     pub downloads_top: bool,
     pub download_colors: DownloadColors,
+    /// The downloads running with their rows hidden (`download-bar-toggle`), for the
+    /// statusbar: `↓1 34%`; None when there are none.
+    pub downloads_indicator: Option<String>,
+    /// Set by the bar's ✕ when it was clicked; the shell hides the bar after rendering.
+    pub downloads_dismissed: bool,
     /// Caret mode's selection (set by the shell from the page script's answers).
     pub caret_selection: CaretSelection,
 }
@@ -581,6 +586,8 @@ impl Default for ChromeState {
             downloads_height: 0.0,
             downloads_top: true,
             download_colors: DownloadColors::default(),
+            downloads_indicator: None,
+            downloads_dismissed: false,
             caret_selection: CaretSelection::Off,
         }
     }
@@ -1080,6 +1087,11 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState, pal: &Palette) {
                                 format!("[{}/{}]", chrome.current + 1, chrome.tabs.len().max(1));
                             ui.label(text(&tabs, fg));
                             ui.separator();
+                            // Downloads running with the bar hidden: never out of sight.
+                            if let Some(dl) = &chrome.downloads_indicator {
+                                ui.label(text(dl, fg));
+                                ui.separator();
+                            }
                             if let Some((pane, count)) = chrome.pane_position {
                                 ui.label(text(&format!("pane {pane}/{count}"), fg));
                                 ui.separator();
@@ -1434,11 +1446,13 @@ fn truncate(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// The downloads bar: one row per download, progress as the row background.
-fn draw_downloads(ui: &mut egui::Ui, chrome: &ChromeState) {
+/// The downloads bar: one row per download, progress as the row background, and a ✕ at
+/// the end of the first row that hides the bar (`download-bar-toggle`).
+fn draw_downloads(ui: &mut egui::Ui, chrome: &mut ChromeState) {
     if chrome.downloads.is_empty() || chrome.downloads_height <= 0.0 {
         return;
     }
+    let mut dismissed = false;
     let c = &chrome.download_colors;
     let bar_bg = parse_color(&c.bar_bg, egui::Color32::BLACK);
     let panel = if chrome.downloads_top {
@@ -1455,7 +1469,7 @@ fn draw_downloads(ui: &mut egui::Ui, chrome: &ChromeState) {
         )
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            for row in &chrome.downloads {
+            for (i, row) in chrome.downloads.iter().enumerate() {
                 let (fg, bg) = match row.kind {
                     DownloadKind::Running => (
                         lerp_color(
@@ -1496,8 +1510,45 @@ fn draw_downloads(ui: &mut egui::Ui, chrome: &ChromeState) {
                     egui::TextStyle::Monospace.resolve(ui.style()),
                     fg,
                 );
+                if i == 0 && draw_bar_close(ui, rect, bar_bg, fg) {
+                    dismissed = true;
+                }
             }
         });
+    if dismissed {
+        chrome.downloads_dismissed = true;
+    }
+}
+
+/// The ✕ at the right end of the downloads bar's first row `row`: two strokes on the
+/// bar's background (no glyph, so no font needs it), brighter under the pointer. Whether
+/// it was clicked.
+fn draw_bar_close(ui: &egui::Ui, row: egui::Rect, bg: egui::Color32, fg: egui::Color32) -> bool {
+    let side = row.height();
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(row.right() - side, row.top()),
+        egui::vec2(side, side),
+    );
+    let resp = ui
+        .interact(
+            rect,
+            ui.scope_id().with("downloads-close"),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, bg);
+    let color = if resp.hovered() {
+        fg
+    } else {
+        fg.gamma_multiply(0.6)
+    };
+    let c = rect.center();
+    let r = side * 0.22;
+    let stroke = egui::Stroke::new(1.5, color);
+    painter.line_segment([c + egui::vec2(-r, -r), c + egui::vec2(r, r)], stroke);
+    painter.line_segment([c + egui::vec2(-r, r), c + egui::vec2(r, -r)], stroke);
+    resp.clicked()
 }
 
 fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {

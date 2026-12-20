@@ -790,6 +790,19 @@ pub fn builtin_commands() -> CommandRegistry {
         )
         .count(),
     );
+    // Ermine-only: the downloads bar out of the way (`xd`, Escape, the bar's ✕).
+    r.register(
+        CommandSpec::new(
+            "download-bar-toggle",
+            "Hide the downloads bar, or show the running downloads' rows again; hidden downloads go on in the background and the statusbar counts them.",
+        )
+        .arg(ArgSpec::flag(
+            "hide",
+            'h',
+            "Only hide: does nothing while the bar is hidden (Escape in normal mode).",
+        )),
+    );
+    // Ermine-only end.
     r.register(CommandSpec::new(
         "edit-text",
         "Open an external editor with the currently selected form field.",

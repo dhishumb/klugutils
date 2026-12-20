@@ -313,9 +313,10 @@ impl ModeManager {
     }
 
     /// Ermine: a bare `<Escape>` in normal and insert mode runs its binding (normal:
-    /// `clear-keychain ;; search ;; fullscreen --leave`, insert: `mode-leave`) and also
-    /// reaches the page, as the real key event, as it does in Chrome: dropdowns, popovers
-    /// and menus close on Escape keydown, and a consumed Escape left them open. In insert
+    /// `clear-keychain ;; search ;; fullscreen --leave ;; download-bar-toggle --hide`,
+    /// insert: `mode-leave`) and also reaches the page, as the real key event, as it does
+    /// in Chrome: dropdowns, popovers and menus close on Escape keydown, and a consumed
+    /// Escape left them open. In insert
     /// mode that was the menu around a focused search field (since 1.14.1; before, the
     /// field never saw the Escape, as in qutebrowser, and the menu took a second one). The
     /// binding runs first, so the mode is left whatever the page does with the key.

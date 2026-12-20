@@ -674,7 +674,7 @@ mod tests {
         assert!(checked > 300, "{checked}");
     }
 
-    /// `x`: the three toggles say what they hide.
+    /// `x`: the four toggles say what they hide.
     #[test]
     fn x_tells_the_toggles_apart() {
         let all = defaults(true);
@@ -685,6 +685,7 @@ mod tests {
             entries(&l),
             rows(&[
                 ("b", "pane borders"),
+                ("d", "downloads bar"),
                 ("o", "open bg tab"),
                 ("O", "edit URL bg tab"),
                 ("t", "tab bar"),
@@ -695,7 +696,7 @@ mod tests {
         assert_eq!(r.pages, 1);
         assert!(
             r.text().starts_with(
-                "x window/view:  b pane borders  o open bg tab  O edit URL bg tab  t tab bar  x title+tab bar"
+                "x window/view:  b pane borders  d downloads bar  o open bg tab  O edit URL bg tab  t tab bar  x title+tab bar"
             ),
             "{}",
             r.text()

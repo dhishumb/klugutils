@@ -258,6 +258,7 @@ The same keys grouped as `:keys`, the key hint and `ermine keys` group them. In 
 | `gd` | normal | download page | `download` |
 | `ad` | normal | cancel download | `download-cancel` |
 | `cd` | normal | clear downloads | `download-clear` |
+| `xd` | normal | downloads bar | `download-bar-toggle` |
 
 ### Topic: passwords
 
@@ -306,7 +307,7 @@ The same keys grouped as `:keys`, the key hint and `ermine keys` group them. In 
 
 | Key | Mode | What | Command |
 |---|---|---|---|
-| `<Escape>` | normal | clear | `clear-keychain ;; search ;; fullscreen --leave` |
+| `<Escape>` | normal | clear | `clear-keychain ;; search ;; fullscreen --leave ;; download-bar-toggle --hide` |
 | `i` | normal | insert mode | `mode-enter insert` |
 | `v` | normal | caret mode | `mode-enter caret` |
 | `V` | normal | select lines | `mode-enter caret ;; selection-toggle --line` |
@@ -474,7 +475,7 @@ The same keys grouped as `:keys`, the key hint and `ermine keys` group them. In 
 
 | Key | Command |
 |---|---|
-| `<Escape>` | `clear-keychain ;; search ;; fullscreen --leave` |
+| `<Escape>` | `clear-keychain ;; search ;; fullscreen --leave ;; download-bar-toggle --hide` **Ermine** |
 | `o` | `cmd-set-text -s :open` |
 | `go` | `cmd-set-text :open {url:pretty}` |
 | `O` | `cmd-set-text -s :open -t` |
@@ -613,6 +614,7 @@ The same keys grouped as `:keys`, the key hint and `ermine keys` group them. In 
 | `gd` | `download` |
 | `ad` | `download-cancel` |
 | `cd` | `download-clear` |
+| `xd` | `download-bar-toggle` **Ermine** |
 | `gf` | `view-source` |
 | `gt` | `cmd-set-text -s :tab-select` |
 | `gn` | `cmd-set-text :tab-select name:` |

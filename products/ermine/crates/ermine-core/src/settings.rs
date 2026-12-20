@@ -4753,6 +4753,18 @@ pub static SETTINGS: &[SettingSpec] = &[
         restart: false,
         desc: "Hosts no phishing or malware warning stops: not the block lists, not the look-alike, sign-in or clipboard checks. Each entry is a domain with its subdomains. The warning page's \"Always allow this site\" adds the page's host here (in `autoconfig.toml`).",
     },
+    SettingSpec {
+        name: "downloads.bar.keep_finished",
+        ty: "Int",
+        elem: "",
+        valid: &[],
+        min: Some(0.0),
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: false,
+        desc: "Milliseconds a finished download's row stays in the downloads bar before it leaves by itself; a failed or canceled row stays three times as long, to be noticed. The bar takes no room once its last row has gone. Only the row goes: the download stays in the list for the `download-*` commands (`downloads.remove_finished`). `0`: a row leaves as its download finishes; at most a day (`86400000`). Running downloads keep their rows until you hide the bar: `xd` (`download-bar-toggle`), Escape in normal mode or the bar's ✕; they go on in the background, the statusbar shows how many run, and the bar comes back for a new download or a failure.",
+    },
 ];
 
 /// The default value of a setting, or None for an unknown name.
@@ -5148,6 +5160,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "content.safety.signin_hosts" => Value::List(vec![]),
         "content.safety.clipboard" => Value::Bool(true),
         "content.safety.allow" => Value::List(vec![]),
+        "downloads.bar.keep_finished" => Value::Int(4000),
         _ => return None,
     })
 }

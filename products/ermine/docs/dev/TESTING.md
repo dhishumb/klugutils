@@ -253,6 +253,31 @@ enters, then `xx`), `setting` (`window.hide_decoration` set and unset on the ope
 its bar). 3.14.0 failed `fullscreen` the way it was reported: the page grew by the tab
 bar's 26 pt only.
 
+## The downloads bar: `tests/downloads_bar.py`
+
+The same harness (debug bundle, scratch `ERMINE_DIR`, mock keychain, no window, never
+the active app, so every case runs unfocused), with a threaded HTTP server of its own on
+127.0.0.1 (a port per run) that serves attachments fast, slowly, cut off part way, or
+with byte ranges so Chromium resumes them. It reads the page's `innerHeight` and the
+log's `downloads bar: N rows, H px, K hidden running` lines (written when the bar's room
+or the statusbar's count changes), whose timestamps say when the bar went without asking
+Ermine anything meanwhile: an RPC request wakes the event loop and would hide a timer
+that never fires by itself.
+
+```sh
+cargo xtask bundle
+python3 -I tests/downloads_bar.py              # every case; about 4 minutes
+python3 -I tests/downloads_bar.py one dismiss  # some cases
+python3 -I tests/downloads_bar.py --probe --bundle OLD.app   # timelines of an older build
+```
+
+Cases: `one`, `several`, `failed`, `canceled`, `tab` (finishing while another tab
+shows), `long`, `resume`, `askcancel` (the location prompt dismissed) for the rows
+leaving by themselves; `dismiss`, `esc`, `failure`, `new`, `toggle` for
+`download-bar-toggle` (the download goes on to a whole file, the statusbar counts it, a
+failure or a new download brings the bar back); `prompt` (open when done: the row leaves
+at the finish). 3.16.0 passed the first group and failed every case of the second.
+
 ## Fuzzing
 
 `fuzz/` holds cargo-fuzz (libFuzzer) targets for the parsers that read what a user may

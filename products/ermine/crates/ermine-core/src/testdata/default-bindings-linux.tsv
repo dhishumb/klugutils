@@ -1,4 +1,4 @@
-normal	<Escape>	clear-keychain ;; search ;; fullscreen --leave
+normal	<Escape>	clear-keychain ;; search ;; fullscreen --leave ;; download-bar-toggle --hide
 normal	o	cmd-set-text -s :open
 normal	go	cmd-set-text :open {url:pretty}
 normal	O	cmd-set-text -s :open -t
@@ -137,6 +137,7 @@ normal	wIf	devtools-focus
 normal	gd	download
 normal	ad	download-cancel
 normal	cd	download-clear
+normal	xd	download-bar-toggle
 normal	gf	view-source
 normal	gt	cmd-set-text -s :tab-select
 normal	gn	cmd-set-text :tab-select name:

@@ -15,12 +15,12 @@ const VIEW_IN_TAB: &str = "\0view-in-tab";
 /// answers only that prompt).
 pub(super) const LOCATION_PROMPT: &str = "Save file to:";
 
-/// How long a finished download's row stays in the bar: a success briefly, a failure or
-/// cancellation long enough to be noticed. Only the row goes; the entry stays in the list
-/// for the `download-*` commands (`download-retry` finds a failed one) until
+/// How long a finished download's row stays in the bar: a success for
+/// `downloads.bar.keep_finished` (4 s), a failure or cancellation this many times as
+/// long, to be noticed. Only the row goes; the entry stays in the list for the
+/// `download-*` commands (`download-retry` finds a failed one) until
 /// `downloads.remove_finished` or `download-remove`/`download-clear` removes it.
-const DONE_IN_BAR: Duration = Duration::from_secs(4);
-const FAILED_IN_BAR: Duration = Duration::from_secs(12);
+const FAILED_FACTOR: u32 = 3;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DlState {
@@ -46,9 +46,17 @@ pub struct Download {
     pub speed: i64,
     pub percent: i32,
     pub finished_at: Option<Instant>,
-    /// A finished download's row leaves the bar at this time (`DONE_IN_BAR`,
-    /// `FAILED_IN_BAR`); None once it has left (or while it runs: running rows always show).
+    /// A finished download's row leaves the bar at this time
+    /// (`downloads.bar.keep_finished`, three times it for a failure); None once it has
+    /// left (or while it runs: a running row shows unless it is `hidden`).
     bar_until: Option<Instant>,
+    /// The user hid the bar while this one ran (`download-bar-toggle`, Escape, the ✕): it
+    /// goes on without a row, counted in the statusbar, until it fails (its row comes
+    /// back) or the bar is shown again.
+    hidden: bool,
+    /// The user canceled it (`download-cancel`, a dismissed location prompt): its end is
+    /// no news, so a hidden one stays hidden.
+    canceled_by_user: bool,
     /// The location callback while the prompt is open.
     before: Option<BeforeDownloadCallback>,
     /// CEF's control callback, from the latest update.
@@ -76,6 +84,8 @@ impl Download {
             percent: -1,
             finished_at: None,
             bar_until: None,
+            hidden: false,
+            canceled_by_user: false,
             before: None,
             control: None,
             cancel_requested: false,
@@ -92,21 +102,34 @@ impl Download {
     }
 
     /// The download just finished (in its current state): stamp it and start its row's
-    /// time in the bar, from now (a later finish restarts it).
-    fn mark_finished(&mut self, now: Instant) {
+    /// time in the bar, from now (a later finish restarts it): `keep` for a success,
+    /// [`FAILED_FACTOR`] times it for a failure or cancellation. A failure, or a
+    /// cancellation the user did not ask for (its tab closed), needs the user: a hidden
+    /// row comes back for it.
+    fn mark_finished(&mut self, now: Instant, keep: Duration) {
         self.finished_at = Some(now);
         let shown = if self.state == DlState::Done {
-            DONE_IN_BAR
+            keep
         } else {
-            FAILED_IN_BAR
+            keep * FAILED_FACTOR
         };
         self.bar_until = Some(now + shown);
+        if matches!(self.state, DlState::Error(_))
+            || (self.state == DlState::Canceled && !self.canceled_by_user)
+        {
+            self.hidden = false;
+        }
     }
 
-    /// Whether its row is in the bar: running or waiting always, finished until its time
-    /// is up or the user acted on it.
+    /// Whether its row is in the bar: running or waiting unless the bar was hidden,
+    /// finished until its time is up or the user acted on it.
     fn in_bar(&self) -> bool {
-        !self.finished() || self.bar_until.is_some()
+        !self.hidden && (!self.finished() || self.bar_until.is_some())
+    }
+
+    /// Running or waiting with its row hidden: what the statusbar counts.
+    fn hidden_running(&self) -> bool {
+        self.hidden && !self.finished()
     }
 
     /// The user acted on it (opened it): its row leaves the bar now.
@@ -127,9 +150,62 @@ fn expire_bar(downloads: &mut [Download], now: Instant) -> bool {
     changed
 }
 
-/// When the next row leaves the bar.
+/// When the next row leaves the bar. A hidden row's time runs too (a failure shows it
+/// again), so it is counted.
 fn bar_deadline(downloads: &[Download]) -> Option<Instant> {
     downloads.iter().filter_map(|d| d.bar_until).min()
+}
+
+/// `downloads.bar.keep_finished` (ms) as the time a done row stays: 0 to a day.
+fn bar_keep_from(ms: i64) -> Duration {
+    Duration::from_millis(ms.clamp(0, ermine_core::aging::MAX_AGE.as_millis() as i64) as u64)
+}
+
+/// Hide the bar (`download-bar-toggle`, Escape, the ✕): every row leaves it now; a
+/// running download goes on without one. True when a row left.
+fn hide_bar(downloads: &mut [Download]) -> bool {
+    let mut changed = false;
+    for d in downloads.iter_mut().filter(|d| d.in_bar()) {
+        changed = true;
+        if d.finished() {
+            d.leave_bar();
+        } else {
+            d.hidden = true;
+        }
+    }
+    changed
+}
+
+/// Show the hidden running rows again (`download-bar-toggle` on a hidden bar); how many.
+fn show_hidden(downloads: &mut [Download]) -> usize {
+    let mut n = 0;
+    for d in downloads.iter_mut().filter(|d| d.hidden_running()) {
+        d.hidden = false;
+        n += 1;
+    }
+    n
+}
+
+/// The statusbar's word for the downloads that run with their rows hidden: `↓1 34%`
+/// (their count, and how far they are together once every size is known); None when
+/// there are none, so a hidden download is never out of sight.
+fn hidden_indicator(downloads: &[Download]) -> Option<String> {
+    let hidden: Vec<&Download> = downloads.iter().filter(|d| d.hidden_running()).collect();
+    if hidden.is_empty() {
+        return None;
+    }
+    let total: i64 = hidden.iter().map(|d| d.total).sum();
+    let received: i64 = hidden.iter().map(|d| d.received.max(0)).sum();
+    let known = hidden.iter().all(|d| d.total > 0);
+    Some(if known && total > 0 {
+        format!(
+            "↓{} {}%",
+            hidden.len(),
+            (received * 100 / total).clamp(0, 100)
+        )
+    } else {
+        format!("↓{}", hidden.len())
+    })
 }
 
 /// Snapshot of a CEF `DownloadItem`, taken inside the callback.
@@ -267,10 +343,13 @@ impl Shell {
                             // No way to refuse through this callback: continue into the
                             // cache and cancel at the first progress report.
                             let tmp = s.download_tmp_dir().join(&name);
-                            s.downloads[i].path = tmp.clone();
-                            s.downloads[i].cancel_requested = true;
-                            s.downloads[i].state = DlState::Canceled;
-                            s.downloads[i].mark_finished(Instant::now());
+                            let keep = s.bar_keep();
+                            let d = &mut s.downloads[i];
+                            d.path = tmp.clone();
+                            d.cancel_requested = true;
+                            d.canceled_by_user = true;
+                            d.state = DlState::Canceled;
+                            d.mark_finished(Instant::now(), keep);
                             cb.cont(Some(&CefString::from(tmp.to_string_lossy().as_ref())), 0);
                             s.schedule_download_cleanup();
                             s.refresh_downloads();
@@ -296,6 +375,7 @@ impl Shell {
 
     /// `on_download_updated`: progress, completion, cancellation.
     pub(super) fn download_updated(&mut self, u: DlUpdate, cb: DownloadItemCallback) {
+        let keep = self.bar_keep();
         let idx = match self.downloads.iter().position(|d| d.id == u.id) {
             Some(i) => i,
             None => {
@@ -343,8 +423,15 @@ impl Shell {
         }
         let now_finished = d.finished();
         if now_finished && !was_finished {
-            d.mark_finished(Instant::now());
+            d.mark_finished(Instant::now(), keep);
             tracing::info!(id = d.id, state = ?d.state, "download finished: {}", d.path.display());
+            // Done with its row hidden: the statusbar's count drops, and says which.
+            let done_hidden = d.state == DlState::Done && d.hidden && d.open_after.is_none();
+            if done_hidden {
+                let name = d.name.clone();
+                self.info(format!("Downloaded {name}"));
+            }
+            let d = &mut self.downloads[idx];
             if d.state == DlState::Done
                 && let Some(cmdline) = d.open_after.take()
             {
@@ -506,6 +593,15 @@ impl Shell {
                 }
                 self.start_download(&d.url);
             }
+            "download-bar-toggle" => {
+                if args.flag("hide") || self.downloads.iter().any(Download::in_bar) {
+                    self.downloads_hide();
+                } else if show_hidden(&mut self.downloads) > 0 {
+                    self.refresh_downloads();
+                } else {
+                    self.info("No download is running".into());
+                }
+            }
             "prompt-open-download" => {
                 let cmdline = if args.flag("pdfjs") {
                     VIEW_IN_TAB.to_string()
@@ -554,12 +650,14 @@ impl Shell {
     }
 
     fn cancel_download(&mut self, i: usize) {
+        let keep = self.bar_keep();
         let d = &mut self.downloads[i];
+        d.canceled_by_user = true;
         match &d.control {
             Some(cb) => {
                 cb.cancel();
                 d.state = DlState::Canceled;
-                d.mark_finished(Instant::now());
+                d.mark_finished(Instant::now(), keep);
             }
             None => d.cancel_requested = true,
         }
@@ -609,6 +707,21 @@ impl Shell {
     }
 
     // --- bar + cleanup ----------------------------------------------------------------------
+
+    /// `downloads.bar.keep_finished`: how long a done row stays in the bar, at most a day
+    /// (the one-day rule; a larger value would also overflow the row's deadline).
+    fn bar_keep(&self) -> Duration {
+        let ms = self.core.config.get_int("downloads.bar.keep_finished");
+        bar_keep_from(ms)
+    }
+
+    /// Hide the bar now (`download-bar-toggle`, Escape, the bar's ✕): its rows go, the
+    /// running downloads go on and the statusbar counts them.
+    pub(super) fn downloads_hide(&mut self) {
+        if hide_bar(&mut self.downloads) {
+            self.refresh_downloads();
+        }
+    }
 
     /// `downloads.remove_finished`: schedule the next removal (ms; -1 = never).
     fn schedule_download_cleanup(&mut self) {
@@ -736,6 +849,21 @@ impl Shell {
         } else {
             rows.len() as f32 * DOWNLOAD_ROW_H + 4.0
         };
+        let hidden = self.downloads.iter().filter(|d| d.hidden_running()).count();
+        let logged = (self.state.downloads_height, hidden);
+        if logged != self.downloads_logged {
+            // What tests/downloads_bar.py reads: when the bar's room or the statusbar's
+            // count changed, without asking Ermine anything (which wakes it).
+            self.downloads_logged = logged;
+            tracing::debug!(
+                "downloads bar: {} rows, {} px, {hidden} hidden running",
+                rows.len(),
+                self.state.downloads_height
+            );
+        }
+        // Under `pane-fullscreen` the statusbar shows for it (`pane_fullscreen_statusbar`,
+        // before the next frame).
+        self.state.downloads_indicator = hidden_indicator(&self.downloads);
         self.state.downloads_top = self.core.config.get_string("downloads.position") != "bottom";
         self.state.download_colors = ui::DownloadColors {
             bar_bg: self.core.config.get_string("colors.downloads.bar.bg"),
@@ -861,9 +989,36 @@ mod tests {
         d
     }
 
+    /// `downloads.bar.keep_finished`'s default, and a failure's time.
+    const DONE_IN_BAR: Duration = Duration::from_secs(4);
+    const FAILED_IN_BAR: Duration = Duration::from_secs(12);
+
+    #[test]
+    fn the_setting_is_the_times() {
+        assert_eq!(
+            ermine_core::settings::default_value("downloads.bar.keep_finished"),
+            Some(Value::Int(DONE_IN_BAR.as_millis() as i64))
+        );
+        assert_eq!(DONE_IN_BAR * FAILED_FACTOR, FAILED_IN_BAR);
+        assert_eq!(bar_keep_from(4000), DONE_IN_BAR);
+        // Out of range: no negative time, and never past a day (a huge value would
+        // overflow the deadline).
+        assert_eq!(bar_keep_from(-5), Duration::ZERO);
+        assert_eq!(bar_keep_from(i64::MAX), ermine_core::aging::MAX_AGE);
+        let mut d = dl(2);
+        d.state = DlState::Error("x".into());
+        d.mark_finished(Instant::now(), bar_keep_from(i64::MAX));
+        // A shorter setting is shorter for both.
+        let t0 = Instant::now();
+        let mut d = dl(1);
+        d.state = DlState::Error("x".into());
+        d.mark_finished(t0, Duration::from_millis(500));
+        assert_eq!(d.bar_until, Some(t0 + Duration::from_millis(1500)));
+    }
+
     fn finish(d: &mut Download, state: DlState, now: Instant) {
         d.state = state;
-        d.mark_finished(now);
+        d.mark_finished(now, DONE_IN_BAR);
     }
 
     /// The list numbers of the rows in the bar.
@@ -959,6 +1114,75 @@ mod tests {
         let mut running = dl(3);
         running.leave_bar();
         assert!(running.in_bar());
+    }
+
+    /// Hiding the bar takes every row out at once, running ones included: the running
+    /// download goes on (it stays in the list, running) and the statusbar counts it.
+    #[test]
+    fn hiding_takes_every_row_out_and_the_statusbar_counts_the_running() {
+        let t0 = Instant::now();
+        let mut list = vec![dl(1), dl(2), dl(3)];
+        finish(&mut list[0], DlState::Done, t0);
+        list[1].received = 3;
+        assert_eq!(bar(&list), [1, 2, 3]);
+        assert_eq!(hidden_indicator(&list), None);
+        assert!(hide_bar(&mut list));
+        assert_eq!(bar(&list), [] as [u32; 0], "the bar has no row");
+        assert_eq!(list.len(), 3, "nothing left the list");
+        assert!(list[1..].iter().all(|d| d.state == DlState::Running));
+        // Two running, 3 of 20 bytes.
+        assert_eq!(hidden_indicator(&list).as_deref(), Some("↓2 15%"));
+        // A size not known yet: only the count.
+        list[2].total = -1;
+        assert_eq!(hidden_indicator(&list).as_deref(), Some("↓2"));
+        // Hiding again changes nothing.
+        assert!(!hide_bar(&mut list));
+        // Progress does not bring a row back; the running ones never leave by time.
+        list[1].received = 9;
+        assert!(!expire_bar(&mut list, t0 + Duration::from_secs(3600)));
+        assert_eq!(bar(&list), [] as [u32; 0]);
+    }
+
+    /// What needs the user brings the bar back: a failure (its own row), a cancellation
+    /// nobody asked for, a new download (its own row only). A success or the user's own
+    /// cancel does not; the statusbar's count drops.
+    #[test]
+    fn a_failure_or_a_new_download_brings_the_bar_back() {
+        let t0 = Instant::now();
+        let mut list = vec![dl(1), dl(2), dl(3), dl(4)];
+        hide_bar(&mut list);
+        assert_eq!(hidden_indicator(&list).as_deref(), Some("↓4 0%"));
+        finish(&mut list[0], DlState::Done, t0);
+        assert_eq!(bar(&list), [] as [u32; 0], "a success stays out of sight");
+        list[1].canceled_by_user = true;
+        finish(&mut list[1], DlState::Canceled, t0);
+        assert_eq!(bar(&list), [] as [u32; 0], "the user's own cancel too");
+        finish(&mut list[2], DlState::Error("NETWORK_FAILED".into()), t0);
+        assert_eq!(bar(&list), [3], "a failure shows its row");
+        assert_eq!(hidden_indicator(&list).as_deref(), Some("↓1 0%"));
+        // ... for the failure's time, then it leaves by itself.
+        assert!(expire_bar(&mut list, t0 + FAILED_IN_BAR));
+        assert_eq!(bar(&list), [] as [u32; 0]);
+        // A new download: its row, not the hidden one's.
+        list.push(dl(5));
+        assert_eq!(bar(&list), [5]);
+        // A cancellation the user did not ask for (its tab closed) needs them too.
+        finish(&mut list[3], DlState::Canceled, t0);
+        assert_eq!(bar(&list), [4, 5]);
+        assert_eq!(hidden_indicator(&list), None);
+    }
+
+    /// `download-bar-toggle` on a hidden bar shows the running rows again, and only them.
+    #[test]
+    fn showing_again_brings_back_the_running_rows() {
+        let t0 = Instant::now();
+        let mut list = vec![dl(1), dl(2)];
+        finish(&mut list[0], DlState::Done, t0);
+        hide_bar(&mut list);
+        assert_eq!(show_hidden(&mut list), 1);
+        assert_eq!(bar(&list), [2], "the done row stays gone");
+        assert_eq!(hidden_indicator(&list), None);
+        assert_eq!(show_hidden(&mut list), 0, "nothing more to show");
     }
 
     #[test]

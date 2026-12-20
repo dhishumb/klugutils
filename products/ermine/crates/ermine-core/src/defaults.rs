@@ -6,7 +6,12 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
     (
         "normal",
         &[
-            ("<Escape>", "clear-keychain ;; search ;; fullscreen --leave"),
+            // Ermine's (3.17): Escape also hides the downloads bar (qutebrowser's line, then
+            // `download-bar-toggle --hide`, which does nothing while the bar is hidden).
+            (
+                "<Escape>",
+                "clear-keychain ;; search ;; fullscreen --leave ;; download-bar-toggle --hide",
+            ),
             ("o", "cmd-set-text -s :open"),
             ("go", "cmd-set-text :open {url:pretty}"),
             ("O", "cmd-set-text -s :open -t"),
@@ -19,6 +24,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("xb", "config-cycle panes.borders"),
             // Ermine's (3.13): the title bar and the tab bar together, for this run.
             ("xx", "window-top-toggle"),
+            // `xd` (the downloads bar) is with the download keys below, so `:keys` lists
+            // it after them.
             ("wo", "cmd-set-text -s :open -w"),
             ("wO", "cmd-set-text :open -w {url:pretty}"),
             ("/", "cmd-set-text /"),
@@ -158,6 +165,9 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("gd", "download"),
             ("ad", "download-cancel"),
             ("cd", "download-clear"),
+            // Ermine's (3.17): the downloads bar out of the way, with the `x` toggles of
+            // the window's bars; its downloads go on in the background.
+            ("xd", "download-bar-toggle"),
             ("gf", "view-source"),
             ("gt", "cmd-set-text -s :tab-select"),
             // Ermine's (3.13): switch by tab name; the completion lists named tabs first.
@@ -839,6 +849,7 @@ mod tests {
                 Some("config-cycle panes.borders")
             );
             assert_eq!(find(&all, "normal", "xx"), Some("window-top-toggle"));
+            assert_eq!(find(&all, "normal", "xd"), Some("download-bar-toggle"));
             assert_eq!(
                 find(&all, "normal", "gn"),
                 Some("cmd-set-text :tab-select name:")
@@ -846,7 +857,7 @@ mod tests {
             assert_eq!(find(&all, "normal", "x"), None);
             // No other normal-mode binding is a prefix of them or starts with them, so
             // neither waits for a longer binding nor shadows one; no other mode binds them.
-            for keys in ["xt", "xb", "xx", "gn"] {
+            for keys in ["xt", "xb", "xx", "xd", "gn"] {
                 let seq = KeySequence::parse(keys).unwrap();
                 for (mode, k, cmd) in &all {
                     let other = KeySequence::parse(k).unwrap();
@@ -861,6 +872,40 @@ mod tests {
                         "{keys} collides with {mode} {k} ({cmd})"
                     );
                 }
+            }
+        }
+    }
+
+    /// Escape in normal mode keeps every effect qutebrowser's line has (the key chain
+    /// cleared, the search's highlights gone, a page's fullscreen left), in that order, and
+    /// then hides the downloads bar; only hides, so a second Escape does not bring it back.
+    #[test]
+    fn escape_keeps_its_effects_and_hides_the_downloads_bar() {
+        let registry = crate::commands::builtin_commands();
+        for mac in [true, false] {
+            let all = default_bindings(mac);
+            let line = find(&all, "normal", "<Escape>").expect("normal <Escape>");
+            let parts: Vec<&str> = line.split(";;").map(str::trim).collect();
+            assert_eq!(
+                parts,
+                [
+                    "clear-keychain",
+                    "search",
+                    "fullscreen --leave",
+                    "download-bar-toggle --hide"
+                ],
+                "mac={mac}"
+            );
+            // Every part is a command that runs in normal mode.
+            for part in &parts {
+                let name = part.split_whitespace().next().unwrap();
+                let spec = registry.get(name).unwrap_or_else(|| panic!("{name}"));
+                assert!(
+                    spec.modes
+                        .as_ref()
+                        .is_none_or(|m| m.contains(&crate::modeman::KeyMode::Normal)),
+                    "{name} runs in normal mode"
+                );
             }
         }
     }

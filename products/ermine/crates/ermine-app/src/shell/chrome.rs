@@ -329,7 +329,8 @@ impl Shell {
 
     /// Under `pane-fullscreen` the statusbar shows only while it has something to say: the
     /// command line, a prompt, a new message for 3 s (a message otherwise
-    /// stays until cleared, which would keep the bar up for good). Runs before every frame.
+    /// stays until cleared, which would keep the bar up for good), downloads running with
+    /// the downloads bar hidden (their count). Runs before every frame.
     pub(super) fn pane_fullscreen_statusbar(&mut self) {
         let now = Instant::now();
         let mut message = false;
@@ -352,7 +353,8 @@ impl Shell {
                 KeyMode::Command | KeyMode::Prompt | KeyMode::Yesno
             )
             || message
-            || self.state.prompt.is_some();
+            || self.state.prompt.is_some()
+            || self.state.downloads_indicator.is_some();
         if shown != self.state.statusbar_shown {
             self.state.statusbar_shown = shown;
             self.relayout();

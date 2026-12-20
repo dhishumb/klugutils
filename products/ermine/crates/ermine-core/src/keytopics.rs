@@ -199,7 +199,10 @@ pub fn topic_rank(topic: &str) -> usize {
 /// One to three words; a word may say more than [`klug_help::short_word`] would, never
 /// less, and it is never the command line.
 pub const WORDS: &[(&str, &str)] = &[
-    ("clear-keychain ;; search ;; fullscreen --leave", "clear"),
+    (
+        "clear-keychain ;; search ;; fullscreen --leave ;; download-bar-toggle --hide",
+        "clear",
+    ),
     ("cmd-set-text -s :open", "open URL"),
     ("cmd-set-text :open {url:pretty}", "edit URL"),
     ("cmd-set-text -s :open -t", "open in tab"),
@@ -209,6 +212,7 @@ pub const WORDS: &[(&str, &str)] = &[
     ("config-cycle tabs.show always never", "tab bar"),
     ("config-cycle panes.borders", "pane borders"),
     ("window-top-toggle", "title+tab bar"),
+    ("download-bar-toggle", "downloads bar"),
     ("cmd-set-text -s :open -w", "open in window"),
     ("cmd-set-text :open -w {url:pretty}", "edit URL in window"),
     ("cmd-set-text /", "find"),

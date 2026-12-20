@@ -232,6 +232,10 @@ EXTRA = {
         "type": {"name": "List", "valtype": "String"}, "default": [],
         "desc": "Hosts no phishing or malware warning stops: not the block lists, not the look-alike, sign-in or clipboard checks. Each entry is a domain with its subdomains. The warning page's \"Always allow this site\" adds the page's host here (in `autoconfig.toml`).",
     },
+    "downloads.bar.keep_finished": {
+        "type": {"name": "Int", "minval": 0}, "default": 4000,
+        "desc": "Milliseconds a finished download's row stays in the downloads bar before it leaves by itself; a failed or canceled row stays three times as long, to be noticed. The bar takes no room once its last row has gone. Only the row goes: the download stays in the list for the `download-*` commands (`downloads.remove_finished`). `0`: a row leaves as its download finishes; at most a day (`86400000`). Running downloads keep their rows until you hide the bar: `xd` (`download-bar-toggle`), Escape in normal mode or the bar's ✕; they go on in the background, the statusbar shows how many run, and the bar comes back for a new download or a failure.",
+    },
 }
 
 # Types whose allowed values live in qutebrowser/config/configtypes.py, not in the YAML.

@@ -127,6 +127,7 @@ fn carry_chrome(from: &mut ui::ChromeState, to: &mut ui::ChromeState) {
     to.downloads_height = std::mem::take(&mut from.downloads_height);
     to.downloads_top = from.downloads_top;
     to.download_colors = from.download_colors.clone();
+    to.downloads_indicator = from.downloads_indicator.take();
     to.mode = from.mode;
     to.caret_selection = std::mem::take(&mut from.caret_selection);
 }

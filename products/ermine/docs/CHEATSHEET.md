@@ -34,7 +34,7 @@ Type the start of a binding (`g`, `x`, `;`, `<Space>`, `<Meta-p>`) and wait half
 second: one row above the statusbar shows the keys that can follow, in plain words.
 
 ```
-x window/view:  b pane borders  o open bg tab  O edit URL bg tab  t tab bar  x title+tab bar   ? keys
+x window/view:  b pane borders  d downloads bar  o open bg tab  O edit URL bg tab  t tab bar  x title+tab bar     ? keys
 ```
 
 - `+name` is a further group: `s +js for now` after `t`.
@@ -81,7 +81,8 @@ The same list starts the [guide](GUIDE.md#things-you-might-be-missing).
 - `.` repeats the last command.
 - `:config-cycle tabs.position top bottom` cycles a setting; bind it to a key.
 - `xt` hides and shows the tab bar, `xb` the borders between panes (`panes.borders`),
-  `xx` the title bar and the tab bar together.
+  `xx` the title bar and the tab bar together, `xd` the downloads bar (Escape hides it
+  too; its downloads go on, counted in the statusbar).
 - `:config-diff` shows every setting you changed.
 - The `aliases` setting names commands: `:qa` (quit) and `:wq` (save the session and
   quit) are aliases.

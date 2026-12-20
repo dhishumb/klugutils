@@ -9,6 +9,16 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [3.17.0] — 2026-12-19
+
+### Added
+
+- **The downloads bar can be put away: `xd`, Escape, or its ✕.** The bar under the tabs took a row of the page for every download for as long as it ran, and there was no way to put it away: a large download kept it up for minutes, and only finished rows left by themselves (4 s after a success, 12 after a failure; measured again for this release with no input, unfocused and on another tab, and they do). Now `xd` (`:download-bar-toggle`, with the `x` keys of the window's other bars), Escape in normal mode or the ✕ at the right end of the bar's first row hides it at once and the page gets the room back. The downloads go on in the background, and the statusbar shows how many run and how far they are together (`↓1 34%`), so a hidden download is never out of sight (under `pane-fullscreen` the statusbar stays up for it). The bar comes back by itself for what needs you: a new download (with its own row only) or a failure (its red row, for its 12 s); a hidden download that finishes says `Downloaded NAME` in the statusbar. `xd` on a hidden bar shows the running rows again, and says so when nothing runs. How long a finished row stays is now a setting, `downloads.bar.keep_finished` (milliseconds, `4000`; a failed or canceled row three times as long; `0` leaves at once). `tests/downloads_bar.py` drives a test Ermine against a local server and reads when the bar's room changed from the log, without asking Ermine anything meanwhile.
+
+### Upgrading
+
+- Normal mode's default `<Escape>` is now `clear-keychain ;; search ;; fullscreen --leave ;; download-bar-toggle --hide`: it does what it did, then hides the downloads bar. A binding of your own for `<Escape>` stays as it is; add `;; download-bar-toggle --hide` to it to get this. `xd` is a new default binding.
+
 ## [3.16.0] — 2026-12-19
 
 ### Changed

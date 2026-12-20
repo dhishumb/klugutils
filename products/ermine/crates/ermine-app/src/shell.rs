@@ -968,6 +968,8 @@ pub struct Shell {
     /// Kept a day at most and 64 at once (`ermine_core::aging`): a download that never
     /// starts must not leave its entry for good.
     pending_dests: ermine_core::aging::AgedMap<String, std::path::PathBuf>,
+    /// The downloads bar's height and hidden count last logged (`downloads bar:`).
+    downloads_logged: (f32, usize),
     /// Next `downloads.remove_finished` sweep.
     downloads_cleanup: Option<Instant>,
     /// The last `:spawn --output` (last shown, command line, stdout, stderr) for
@@ -1126,6 +1128,7 @@ impl Shell {
             downloads: Vec::new(),
             download_dir_remembered: None,
             pending_dests: ermine_core::aging::AgedMap::new(64),
+            downloads_logged: (0.0, 0),
             downloads_cleanup: None,
             spawn_output: None,
             rpc_conns: HashMap::new(),
@@ -1753,6 +1756,10 @@ impl Shell {
                 }
                 if let Some(idx) = self.state.clicked_tab.take() {
                     self.switch_to(idx);
+                }
+                // The downloads bar's ✕.
+                if std::mem::take(&mut self.state.downloads_dismissed) {
+                    self.downloads_hide();
                 }
                 if let Some(sel) = self.state.clicked_item.take()
                     && let Some(c) = &mut self.completion
@@ -4187,6 +4194,7 @@ impl Shell {
             | "download-open"
             | "download-remove"
             | "download-retry"
+            | "download-bar-toggle"
             | "prompt-open-download" => self.cmd_download(&inv),
             "session-save" => {
                 let name = match (args.pos(0), args.flag("current")) {
