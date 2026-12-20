@@ -167,7 +167,7 @@ fn gear_and_help_at_the_right_end_and_no_menu_bar() {
     shot(&mut h, "keys-01-top-strip");
 
     // Each tooltip names its key.
-    assert!(SETTINGS_TIP.contains("⌘,") && HELP_TIP.contains("(?)"));
+    assert!(SETTINGS_TIP.contains(keys::SETTINGS_KEY) && HELP_TIP.contains("(?)"));
     h.get_by_label(SETTINGS_TIP).hover();
     h.run_steps(30);
     assert!(has_label(&h, SETTINGS_TIP), "the gear's tooltip");
@@ -194,8 +194,19 @@ fn cmd_comma_and_question_mark_open_settings_and_help() {
         Vec2::new(1400.0, 900.0),
         false,
     );
+    // egui's COMMAND is ⌘ on macOS and ctrl elsewhere (Linux sets both).
     press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
-    assert!(h.state().settings_open(), "⌘, opens Settings");
+    assert!(
+        h.state().settings_open(),
+        "⌘, (ctrl+, on Linux) opens Settings"
+    );
+    press(&mut h, Key::Escape);
+    if cfg!(not(target_os = "macos")) {
+        press_mod(&mut h, Modifiers::CTRL | Modifiers::COMMAND, Key::Comma);
+        assert!(h.state().settings_open(), "ctrl+, opens Settings");
+    } else {
+        press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
+    }
     press(&mut h, Key::Escape);
     assert!(!h.state().settings_open());
     typ(&mut h, "?");
@@ -557,7 +568,13 @@ fn the_hint_row_shows_the_pinned_rows_at_two_widths() {
             "{row}"
         );
         if pages == 1 {
-            assert!(row.contains("x +window  : command  ⌘, settings"), "{row}");
+            assert!(
+                row.contains(&format!(
+                    "x +window  : command  {} settings",
+                    keys::SETTINGS_KEY
+                )),
+                "{row}"
+            );
         } else {
             assert!(row.contains("... 1/2"), "{w}: {row}");
             press(&mut h, Key::Tab);

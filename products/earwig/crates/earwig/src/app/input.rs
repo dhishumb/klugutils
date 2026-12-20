@@ -55,7 +55,13 @@ fn take_strokes(ctx: &Context) -> Vec<Stroke> {
                 ..
             } => {
                 let s = if (modifiers.mac_cmd || modifiers.command) && *key == Key::Comma {
-                    Stroke::Cmd(',')
+                    // ⌘, on macOS; ctrl+, elsewhere (egui's `command` is
+                    // ctrl there), as the key table writes it.
+                    if cfg!(target_os = "macos") {
+                        Stroke::Cmd(',')
+                    } else {
+                        Stroke::Ctrl(',')
+                    }
                 } else if modifiers.ctrl && !modifiers.mac_cmd {
                     match key.symbol_or_name().chars().next() {
                         Some(c) if key.symbol_or_name().len() == 1 => {

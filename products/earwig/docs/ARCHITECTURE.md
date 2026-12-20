@@ -93,7 +93,7 @@ as Pluck so the widgets embed there.
 | `profile/` | `sample`, `heap`, `leaks`, `malloc_history`, Node inspector, flame layout |
 | `aws`, `aws_ranges`, `services`, `body`, `redact` | naming and reading what was decoded |
 | `inspect`, `restart` | gathering a `ProcessOverview`; planning a restart |
-| `platform/` | every call into libproc, sysctl or a system tool. `macos.rs` and `proc_macos.rs` are real; `other.rs` and `proc_other.rs` are stubs |
+| `platform/` | every call into libproc, sysctl, `/proc` or a system tool. `macos.rs` and `proc_macos.rs` (macOS) and `linux.rs` and `proc_linux.rs` (Linux, from `/proc`; `procfs.rs` holds their pure parsers, compiled and tested everywhere) are real; `other.rs` and `proc_other.rs` are stubs |
 | `config` | the window's `config.toml`: the options and their defaults, the commented template, a line reader that ignores (and names) what it cannot read, and a writer that changes one value and keeps every other byte |
 
 ### Keys, help and settings in the window

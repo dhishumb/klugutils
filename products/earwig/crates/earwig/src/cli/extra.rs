@@ -119,7 +119,12 @@ pub fn human_overview(o: &ProcessOverview) -> String {
     {
         let _ = writeln!(
             s,
-            "  note    prints to its terminal; macOS lets no other program read that. `earwig restart {}` runs it under earwig to see its output.",
+            "  note    prints to its terminal; {} lets no other program read that. `earwig restart {}` runs it under earwig to see its output.",
+            if cfg!(target_os = "linux") {
+                "Linux"
+            } else {
+                "macOS"
+            },
             p.pid
         );
     }

@@ -168,12 +168,16 @@ impl CaptureCheck {
         match &self.probe {
             BpfProbe::Readable(_) | BpfProbe::Busy => {}
             BpfProbe::Unsupported => {
-                why.push("packet capture is supported on macOS only".to_string());
+                why.push("packet capture is supported on macOS and Linux only".to_string());
             }
             BpfProbe::NoDevices => why.push("no /dev/bpf* devices".to_string()),
             BpfProbe::Denied => {
                 match &self.install {
                     Some(st) => why.push(st.summary.clone()),
+                    None if LINUX => why.push(
+                        "this user may not open raw sockets, and earwig's capture helper is not set up"
+                            .to_string(),
+                    ),
                     None => why.push("/dev/bpf* is not readable by this user".to_string()),
                 }
                 fix.push(
@@ -223,16 +227,54 @@ impl ProfileTools {
 /// say why).
 pub fn capabilities() -> Capabilities {
     build(
-        tool(crate::platform::NETTOP),
-        tool(crate::platform::LOG),
+        !LINUX && tool(crate::platform::NETTOP),
+        !LINUX && tool(crate::platform::LOG),
         &CaptureCheck::detect(),
         &ProfileTools::detect(),
     )
 }
 
+/// The report is for Linux: its own words where macOS's tools have no
+/// counterpart there.
+const LINUX: bool = cfg!(target_os = "linux");
+
 const MACOS_TOOLS_FIX: &str = "these tools ship with macOS in /usr/bin; profiling is macOS-only";
 
-fn profile_features(t: &ProfileTools) -> Vec<FeatureStatus> {
+/// What Linux has instead of macOS's profiling tools: plain words, no fix
+/// to suggest.
+fn linux_profile_features() -> Vec<FeatureStatus> {
+    let not = |feature, what: &str| FeatureStatus {
+        feature,
+        available: false,
+        detail: format!("not available on Linux ({what} is a macOS tool)"),
+        fix: None,
+    };
+    vec![
+        not(Feature::Profiling, "native sampling with /usr/bin/sample"),
+        not(Feature::Heap, "heap and vmmap"),
+        not(Feature::Leaks, "leaks"),
+        not(Feature::AllocationSites, "malloc_history"),
+        FeatureStatus {
+            feature: Feature::NodeProfiling,
+            available: true,
+            detail: "JavaScript CPU profile and JS heap over the inspector protocol, when node runs with --inspect (`earwig run --node-inspect` adds it); native sampling is not available on Linux"
+                .into(),
+            fix: None,
+        },
+        FeatureStatus {
+            feature: Feature::PythonProfiling,
+            available: true,
+            detail: "Python functions (sampled Python stacks) and memory (tracemalloc) for Python programs started or restarted under earwig, through earwig's agent (standard library only, Python 3.8+); a Python process earwig did not start shows nothing until you restart it under earwig"
+                .into(),
+            fix: None,
+        },
+    ]
+}
+
+fn profile_features(t: &ProfileTools, linux: bool) -> Vec<FeatureStatus> {
+    if linux {
+        return linux_profile_features();
+    }
     let status = |feature, available: bool, detail: String, fix: Option<String>| FeatureStatus {
         feature,
         available,
@@ -349,7 +391,16 @@ fn decode_features(capture: bool, proxy: bool) -> Vec<FeatureStatus> {
 }
 
 /// In-process capture (the interposer), when this build has it.
-fn inproc_feature() -> FeatureStatus {
+fn inproc_feature(linux: bool) -> FeatureStatus {
+    // Linux never builds the interposer (a macOS library).
+    if linux {
+        return FeatureStatus {
+            feature: Feature::InProcessTraffic,
+            available: false,
+            detail: "not available on Linux (the interposer is a macOS library); requests of programs earwig starts are seen through packet capture, the tap or the HTTPS proxy, and Python programs still get earwig's agent".into(),
+            fix: None,
+        };
+    }
     let built = crate::inproc::interposer_built();
     FeatureStatus {
         feature: Feature::InProcessTraffic,
@@ -374,6 +425,17 @@ pub fn build(
     capture: &CaptureCheck,
     profile: &ProfileTools,
 ) -> Capabilities {
+    build_on(LINUX, nettop, log, capture, profile)
+}
+
+/// [`build`], in Linux's words when `linux`.
+fn build_on(
+    linux: bool,
+    nettop: bool,
+    log: bool,
+    capture: &CaptureCheck,
+    profile: &ProfileTools,
+) -> Capabilities {
     let ok = |feature, detail: &str| FeatureStatus {
         feature,
         available: true,
@@ -385,6 +447,8 @@ pub fn build(
             Feature::Connections,
             if nettop {
                 "per-process socket polling via nettop"
+            } else if linux {
+                "per-process socket polling via /proc"
             } else {
                 "per-process socket polling via libproc"
             },
@@ -396,6 +460,8 @@ pub fn build(
                 "per-socket counters from nettop".into()
             } else if capture.usable() {
                 "payload bytes counted by packet capture".into()
+            } else if linux {
+                "per-socket counters (nettop) are not available on Linux; packet capture counts payload bytes".into()
             } else {
                 format!("{} not found", crate::platform::NETTOP)
             },
@@ -414,6 +480,8 @@ pub fn build(
             available: log,
             detail: if log {
                 "log stream --process <pid> when the process has no log files".into()
+            } else if linux {
+                "not available on Linux (the unified log is macOS's); log files and the output of programs earwig starts are read".into()
             } else {
                 format!("{} not found", crate::platform::LOG)
             },
@@ -429,11 +497,19 @@ pub fn build(
         Some((w, f)) => (Some(w), Some(f).filter(|f| !f.is_empty())),
         None => (None, None),
     };
+    let packet_capture = match &capture.probe {
+        BpfProbe::Readable(how) if linux && how.as_str() == crate::install::HELPER => {
+            "libpcap on lo and the default interface, through earwig's capture helper; packets attributed to the process by its sockets"
+        }
+        _ if linux => {
+            "libpcap on lo and the default interface; packets attributed to the process by its sockets"
+        }
+        _ => {
+            "libpcap on lo0 and the default interface; packets attributed to the process by its sockets"
+        }
+    };
     for (f, what) in [
-        (
-            Feature::PacketCapture,
-            "libpcap on lo0 and the default interface; packets attributed to the process by its sockets",
-        ),
+        (Feature::PacketCapture, packet_capture),
         (
             Feature::TlsSni,
             "hostnames from TLS ClientHello SNI, HTTP Host headers and sniffed DNS answers",
@@ -450,9 +526,9 @@ pub fn build(
             fix: fix.clone(),
         });
     }
-    features.push(inproc_feature());
+    features.push(inproc_feature(linux));
     features.extend(decode_features(why.is_none(), cfg!(feature = "proxy")));
-    features.extend(profile_features(profile));
+    features.extend(profile_features(profile, linux));
 
     let mode = if why.is_none() {
         Mode::Full
@@ -507,7 +583,7 @@ mod tests {
     }
 
     fn build(nettop: bool, log: bool, capture: &CaptureCheck) -> Capabilities {
-        super::build(nettop, log, capture, &tools())
+        super::build_on(false, nettop, log, capture, &tools())
     }
 
     fn pc(c: &Capabilities) -> &FeatureStatus {
@@ -649,7 +725,7 @@ mod tests {
             py_spy: Some("/x/py-spy".into()),
             ..Default::default()
         };
-        let c = super::build(true, true, &check, &none);
+        let c = super::build_on(false, true, true, &check, &none);
         let prof = c
             .features
             .iter()
@@ -678,7 +754,77 @@ mod tests {
         let c = capabilities();
         assert_eq!(c.mode == Mode::Full, c.has(Feature::PacketCapture));
         if c.mode == Mode::Reduced {
-            assert!(pc(&c).fix.is_some() || cfg!(not(target_os = "macos")));
+            assert!(
+                pc(&c).fix.is_some() || cfg!(not(any(target_os = "macos", target_os = "linux")))
+            );
+        }
+    }
+
+    #[test]
+    fn linux_says_what_is_not_there_in_plain_words() {
+        let linux_facts = InstallFacts {
+            user: "alice".into(),
+            os: "linux".into(),
+            ..Default::default()
+        };
+        let denied = check(true, BpfProbe::Denied, Some(linux_facts));
+        let c = super::build_on(true, false, false, &denied, &ProfileTools::default());
+        assert_eq!(c.mode, Mode::Reduced);
+        let get = |f| c.features.iter().find(|s| s.feature == f).unwrap();
+        assert!(get(Feature::Connections).detail.contains("/proc"));
+        assert!(
+            pc(&c).detail.contains("raw-socket capability"),
+            "{}",
+            pc(&c).detail
+        );
+        assert!(pc(&c).fix.as_deref().unwrap().contains("earwig install"));
+        assert!(c.summary.contains("earwig install"), "{}", c.summary);
+        for f in [
+            Feature::UnifiedLog,
+            Feature::Profiling,
+            Feature::Heap,
+            Feature::Leaks,
+            Feature::AllocationSites,
+            Feature::InProcessTraffic,
+        ] {
+            let s = get(f);
+            assert!(!s.available, "{f:?}");
+            assert!(
+                s.detail.contains("not available on Linux"),
+                "{f:?}: {}",
+                s.detail
+            );
+            // Nothing to fix: no "to enable" line that cannot be followed.
+            assert!(s.fix.is_none(), "{f:?}");
+        }
+        assert!(
+            get(Feature::ByteCounts)
+                .detail
+                .contains("not available on Linux")
+        );
+        assert!(get(Feature::PythonProfiling).available);
+        assert!(get(Feature::NodeProfiling).available);
+        assert!(
+            !get(Feature::NodeProfiling)
+                .detail
+                .contains("/usr/bin/sample")
+        );
+        // Through the helper: full mode, and it says how.
+        let helper = check(
+            true,
+            BpfProbe::Readable(crate::install::HELPER.into()),
+            None,
+        );
+        let c = super::build_on(true, false, false, &helper, &ProfileTools::default());
+        assert_eq!(c.mode, Mode::Full);
+        assert!(
+            pc(&c).detail.contains("capture helper"),
+            "{}",
+            pc(&c).detail
+        );
+        assert!(pc(&c).detail.contains("lo and"));
+        for f in &c.features {
+            assert!(!f.detail.contains("  "), "{:?}", f.detail);
         }
     }
 }

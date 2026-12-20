@@ -690,3 +690,141 @@ fn a_real_run_never_takes_sudo_from_the_environment() {
     assert!(out.contains("nothing run"), "{out}");
     assert_eq!(sudo_calls(&f), "");
 }
+
+// ---------------------------------------------------------------- Linux
+
+/// The fixture on Linux: earwig allowed there, its system paths both
+/// macOS's and Linux's (the capture helper under /usr/local/lib/earwig/),
+/// and `earwig install --status --json` in Linux's words.
+fn linux_fixture() -> Fixture {
+    let manifest = MANIFEST
+        .replace(
+            "platforms = [\"macos\"]",
+            "platforms = [\"macos\", \"linux\"]",
+        )
+        .replace(
+            "system = [\"/Library/klug-test-never-there/local.earwig.ChmodBPF.plist\"]",
+            "system = [\"/Library/klug-test-never-there/local.earwig.ChmodBPF.plist\", \"/usr/local/lib/earwig/klug-test-never-there\"]",
+        );
+    let mut f =
+        Fixture::with_installer(&manifest, &[("b", "2.0.0"), ("earwig", "0.2.0")], INSTALLER);
+    f.ctx.os = "linux".to_string();
+    executable(&f.home().join("fake-earwig"), FAKE_EARWIG);
+    let sudo = f.root.join("fake-sudo");
+    executable(&sudo, FAKE_SUDO);
+    f.set_env(klug::admin::SUDO_ENV, sudo.to_str().unwrap());
+    linux_status(&f, "earwig-status.json", "not_installed", false, false);
+    f
+}
+
+fn linux_status(f: &Fixture, name: &str, state: &str, installed: bool, current: bool) {
+    write(
+        &f.home().join(name),
+        &serde_json::json!({
+            "schema": 1,
+            "install": {
+                "state": state,
+                "summary": "partly installed; missing: the raw-socket capability",
+                "facts": {
+                    "os": "linux",
+                    "helper_installed": installed,
+                    "helper_current": current,
+                    "helper_capable": installed,
+                    "helper_runnable": installed,
+                },
+            },
+        })
+        .to_string(),
+    );
+}
+
+/// The statement on Linux, for capture off.
+const LINUX_STATEMENT: [&str; 4] = [
+    "  earwig: packet capture, for programs earwig did not start, needs a raw socket, which Linux gives only to root or to a program with the cap_net_raw capability. So, once, as root:",
+    "    a copy of earwig that may open raw sockets (cap_net_raw, nothing else), runnable by your group only; updates keep it:",
+    "      /usr/local/lib/earwig/klug-test-never-there",
+    "  earwig: sudo asks your password for this now (Ctrl-C skips it: Earwig then works in reduced mode). `./klug admin earwig --dry-run` shows the script; `--no-admin` leaves this step out.",
+];
+
+#[test]
+fn on_linux_setup_grants_capture_once_and_updates_never_ask_again() {
+    let f = linux_fixture();
+    // Away from a terminal: one line, no sudo, the run succeeds.
+    let (code, out) = f.klug(&["setup", "earwig", "--no-pull"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("packet capture not set up: sudo needs your password at a terminal"),
+        "{out}"
+    );
+    assert_eq!(sudo_calls(&f), "");
+
+    // At a terminal: Linux's words and paths only, then sudo, no question.
+    f.terminal(true);
+    linux_status(&f, "after-admin.json", "ready", true, true);
+    let out = f.ok(&["setup", "earwig", "--no-pull"]);
+    assert!(out.contains(&LINUX_STATEMENT.join("\n")), "{out}");
+    assert!(!out.contains("/Library") && !out.contains("bpf"), "{out}");
+    assert!(!out.contains("[y/N]"), "{out}");
+    assert_eq!(sudo_calls(&f).lines().count(), 1);
+    assert_eq!(admin_ran(&f), "install\n");
+    assert!(out.contains("earwig: packet capture is on"), "{out}");
+
+    // Granted: updates ask nothing (the helper is a copy, so a new
+    // ~/.local/bin/earwig does not lose it).
+    for _ in 0..2 {
+        let out = f.ok(&["update", "--no-pull"]);
+        assert!(
+            out.contains("earwig: packet capture: already set up"),
+            "{out}"
+        );
+    }
+    assert_eq!(sudo_calls(&f).lines().count(), 1);
+    assert_eq!(called(&f, "install --dry-run"), 1);
+    assert!(f.ok(&["status"]).contains("earwig: capture on"));
+
+    // A helper from an older earwig: brought up to date, in Linux's words.
+    linux_status(&f, "earwig-status.json", "ready", true, false);
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(
+        out.contains("earwig: packet capture was set up by an older Earwig; its capture helper is brought up to date, as root:"),
+        "{out}"
+    );
+    assert_eq!(sudo_calls(&f).lines().count(), 2);
+}
+
+#[test]
+fn on_linux_no_admin_is_honoured_and_admin_earwig_names_the_helper() {
+    let f = linux_fixture();
+    f.terminal(true);
+    let out = f.ok(&["setup", "earwig", "--no-pull", "--no-admin"]);
+    assert!(
+        out.contains("earwig: packet capture is off (reduced mode; left out on this machine, --no-admin): `./klug admin earwig` sets it up"),
+        "{out}"
+    );
+    assert_eq!(sudo_calls(&f), "");
+    assert_eq!(called(&f, "install --dry-run"), 0);
+    // The manual way shows what it changes and runs nothing on no.
+    f.answer(&["n"]);
+    let out = f.ok(&["admin", "earwig"]);
+    assert!(
+        out.contains("  a root-owned copy of earwig with the raw-socket capability (cap_net_raw, nothing else) that only your group may run; earwig starts it to read packets:\n    /usr/local/lib/earwig/klug-test-never-there\n  It takes effect at once (attach again); updates keep it."),
+        "{out}"
+    );
+    assert!(!out.contains("/Library"), "{out}");
+    assert!(out.contains("nothing run"), "{out}");
+    assert_eq!(sudo_calls(&f), "");
+    // Undo with nothing there: says where it looked.
+    let out = f.ok(&["admin", "earwig", "--undo"]);
+    assert!(
+        out.contains("nothing of earwig's is under /usr/local/lib/earwig; nothing to undo"),
+        "{out}"
+    );
+    // The snapshot records Linux's system path only.
+    f.ok(&["snapshot", "lx"]);
+    let snap = read(&f.ctx.klug_home.join("snapshots/lx.json"));
+    assert!(
+        snap.contains("/usr/local/lib/earwig/klug-test-never-there"),
+        "{snap}"
+    );
+    assert!(!snap.contains("ChmodBPF"), "{snap}");
+}

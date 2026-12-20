@@ -116,9 +116,13 @@ pub fn check(ctx: &Ctx, m: &Manifest) -> Result<Report> {
             }
         }
     }
-    // Earwig: packet capture. Off is a choice and login-needed a wait (a
-    // note); set up but broken or older is what a restart shows (a problem).
-    if mac && let Some(c) = crate::admin::capture(ctx, m) {
+    // Earwig: packet capture (macOS and Linux). Off is a choice and
+    // login-needed a wait (a note); set up but broken or older is what a
+    // restart shows (a problem).
+    let linux = ctx.os == "linux" && !layout::scratch(ctx);
+    if (mac || linux)
+        && let Some(c) = crate::admin::capture(ctx, m)
+    {
         use crate::admin::Capture;
         let t = crate::admin::TENANT;
         match &c {

@@ -14,6 +14,17 @@
 //! - a launchd daemon, `/Library/LaunchDaemons/local.earwig.ChmodBPF.plist`,
 //!   that runs the script at every boot.
 //!
+//! On **Linux** packet capture needs the raw-socket capability
+//! (`CAP_NET_RAW`) instead. A file capability lives on one file, and an
+//! upgrade replaces `~/.local/bin/earwig` with a new file that has none,
+//! so it is not given to earwig itself. `earwig install` instead copies
+//! earwig to [`HELPER`] (owned by root, runnable by root and the user's
+//! own group only) and gives that copy `cap_net_raw+ep`. earwig runs it
+//! only to read packets: started from that path, the binary does nothing
+//! else ([`crate::capture_helper`]). An upgrade of earwig leaves the
+//! helper alone; it is replaced only when [`HELPER_VERSION`] changes.
+//! Promiscuous mode is never used, so `CAP_NET_ADMIN` is not needed.
+//!
 //! This module only generates those files and the root script that
 //! installs or removes them, and judges the current state from facts the
 //! platform layer gathers without privileges. Running the script (through
@@ -37,6 +48,37 @@ pub const BOOT_SCRIPT_VERSION: u32 = 2;
 /// Wireshark's equivalent daemon; when present, uninstall leaves the
 /// group and device permissions alone.
 pub const WIRESHARK_PLIST: &str = "/Library/LaunchDaemons/org.wireshark.ChmodBPF.plist";
+
+/// Linux: the folder `earwig install` makes for the capture helper.
+pub const HELPER_DIR: &str = "/usr/local/lib/earwig";
+/// Linux: the capture helper, a copy of earwig with the raw-socket
+/// capability.
+pub const HELPER: &str = "/usr/local/lib/earwig/earwig-capture";
+/// Linux: the helper's version file (one line, [`helper_stamp_text`]).
+pub const HELPER_STAMP: &str = "/usr/local/lib/earwig/helper-version";
+/// Linux: the helper's version: what earwig asks of it (its arguments and
+/// what it writes). It changes only when that does, so an upgrade of
+/// earwig never needs the password again; a new one makes the status
+/// say "set up by an older earwig", and `earwig install` replaces it.
+pub const HELPER_VERSION: u32 = 1;
+/// Linux: the file capability the helper gets: raw sockets, effective at
+/// exec. Nothing else.
+pub const HELPER_CAPS: &str = "cap_net_raw+ep";
+
+/// The text of [`HELPER_STAMP`] this earwig writes.
+pub fn helper_stamp_text() -> String {
+    format!("earwig capture helper {HELPER_VERSION}\n")
+}
+
+/// Whether a helper version file's text is this earwig's.
+pub fn helper_stamp_current(text: &str) -> bool {
+    text == helper_stamp_text()
+}
+
+/// `s` as one single-quoted shell word.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
 
 /// A user name safe to put in a shell script and pass to `dseditgroup`.
 pub fn valid_user(user: &str) -> bool {
@@ -119,8 +161,81 @@ chmod g+r /dev/bpf*
         )
     }
 
-    /// The script `earwig install` runs as root. Idempotent.
+    /// The script `earwig install` runs as root on this platform.
+    /// Idempotent. On Linux it copies the running earwig to [`HELPER`].
     pub fn install_script(&self) -> String {
+        if cfg!(target_os = "linux") {
+            self.linux_install_script(&helper_source())
+        } else {
+            self.macos_install_script()
+        }
+    }
+
+    /// The Linux script: copy `source` (earwig) to [`HELPER`], owned by
+    /// root and the user's own group, mode 0750, and give it
+    /// [`HELPER_CAPS`].
+    pub fn linux_install_script(&self, source: &str) -> String {
+        let user = &self.user;
+        let src = sh_quote(source);
+        let stamp = helper_stamp_text();
+        let stamp = stamp.trim_end();
+        format!(
+            r#"#!/bin/sh
+# earwig install (Linux): let user '{user}' capture packets without sudo.
+# Copies earwig to {HELPER}, owned by root and runnable
+# only by root and {user}'s own group, and gives that copy one file
+# capability, raw sockets ({HELPER_CAPS}). earwig runs it only to read
+# packets; earwig itself keeps no privilege, and updating earwig leaves
+# the helper as it is. No group, service or system setting is changed.
+# Safe to run again; `earwig uninstall` removes it.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+TARGET_USER='{user}'
+SRC={src}
+DIR='{HELPER_DIR}'
+HELPER='{HELPER}'
+STAMP='{HELPER_STAMP}'
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "earwig install: must run as root" >&2
+    exit 1
+fi
+if ! command -v setcap >/dev/null 2>&1; then
+    echo "earwig install: setcap not found; install libcap (Arch: pacman -S libcap; Debian, Ubuntu: apt install libcap2-bin), then run this again" >&2
+    exit 1
+fi
+if [ ! -f "$SRC" ]; then
+    echo "earwig install: $SRC not found" >&2
+    exit 1
+fi
+GID=$(id -g "$TARGET_USER")
+
+mkdir -p "$DIR"
+chown root:root "$DIR"
+chmod 755 "$DIR"
+
+# 1. The helper: a copy of earwig, root's, runnable by the user's group.
+cp "$SRC" "$HELPER.new"
+chown "root:$GID" "$HELPER.new"
+chmod 750 "$HELPER.new"
+
+# 2. The capability (after chown, which would clear it).
+setcap {HELPER_CAPS} "$HELPER.new"
+mv -f "$HELPER.new" "$HELPER"
+
+# 3. Its version, so a later earwig can tell whether to replace it.
+printf '%s\n' '{stamp}' > "$STAMP.new"
+chmod 644 "$STAMP.new"
+mv -f "$STAMP.new" "$STAMP"
+
+echo "earwig: installed. '$TARGET_USER' can now capture packets without sudo (through $HELPER)."
+"#
+        )
+    }
+
+    /// The macOS script (the group, the boot script and the launchd job).
+    pub fn macos_install_script(&self) -> String {
         let user = &self.user;
         let boot = self.boot_script();
         let plist = self.plist();
@@ -188,10 +303,51 @@ echo "earwig: if 'earwig caps' still says reduced mode, log out and back in."
     }
 }
 
-/// The script `earwig uninstall` runs as root. Removes what install
-/// added (for every user it added); the group is deleted only if earwig
-/// created it and Wireshark's ChmodBPF is not installed.
+/// The script `earwig uninstall` runs as root on this platform.
 pub fn uninstall_script() -> String {
+    if cfg!(target_os = "linux") {
+        linux_uninstall_script()
+    } else {
+        macos_uninstall_script()
+    }
+}
+
+/// The Linux uninstall: the capture helper and its folder go.
+pub fn linux_uninstall_script() -> String {
+    format!(
+        r#"#!/bin/sh
+# earwig uninstall (Linux): remove the capture helper `earwig install`
+# added ({HELPER}) and its folder.
+set -eu
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+DIR='{HELPER_DIR}'
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "earwig uninstall: must run as root" >&2
+    exit 1
+fi
+
+rm -f "$DIR/earwig-capture" "$DIR/earwig-capture.new" "$DIR/helper-version" "$DIR/helper-version.new"
+rmdir "$DIR" 2>/dev/null || true
+echo "earwig: uninstalled."
+"#
+    )
+}
+
+/// The earwig a Linux install copies to [`HELPER`]: the one running.
+fn helper_source() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "earwig".to_string())
+}
+
+/// The macOS uninstall. Removes what install added (for every user it
+/// added); the group is deleted only if earwig created it and Wireshark's
+/// ChmodBPF is not installed.
+pub fn macos_uninstall_script() -> String {
     format!(
         r#"#!/bin/sh
 # earwig uninstall: remove the launchd job and boot script that `earwig
@@ -262,8 +418,29 @@ pub struct InstallFacts {
     pub wireshark_chmodbpf: bool,
     /// `/dev/bpf0` belongs to the group and is group-readable.
     pub devices_group_readable: bool,
-    /// A BPF device could be opened for reading.
+    /// A BPF device could be opened for reading (Linux: capture can run,
+    /// through the helper or this process's own capability).
     pub bpf_readable: bool,
+    /// Where these facts are from: `macos` (empty from an earwig before
+    /// 0.7) or `linux`.
+    #[serde(default)]
+    pub os: String,
+    /// Linux: the capture helper is at [`HELPER`].
+    #[serde(default)]
+    pub helper_installed: bool,
+    /// Linux: its version file is this earwig's ([`HELPER_VERSION`]).
+    #[serde(default)]
+    pub helper_current: bool,
+    /// Linux: it carries the raw-socket capability.
+    #[serde(default)]
+    pub helper_capable: bool,
+    /// Linux: this user may run it.
+    #[serde(default)]
+    pub helper_runnable: bool,
+    /// Linux: this process may capture by itself (root, or the
+    /// capability).
+    #[serde(default)]
+    pub self_capable: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,8 +466,11 @@ pub struct InstallStatus {
     pub facts: InstallFacts,
 }
 
-/// Judge the install from the facts.
+/// Judge the install from the facts (of either platform).
 pub fn assess(f: &InstallFacts) -> InstallStatus {
+    if f.os == "linux" {
+        return assess_linux(f);
+    }
     let ours = f.boot_script_installed && f.plist_installed;
     let (state, summary, next) = if f.bpf_readable {
         let how = if ours {
@@ -394,6 +574,83 @@ pub fn assess(f: &InstallFacts) -> InstallStatus {
     }
 }
 
+/// Linux: judge the capture helper.
+fn assess_linux(f: &InstallFacts) -> InstallStatus {
+    let helper_ok = f.helper_installed && f.helper_capable && f.helper_runnable;
+    let (state, summary, next) = if f.bpf_readable {
+        let how = if helper_ok {
+            format!("earwig's capture helper {HELPER}")
+        } else {
+            "this process's own raw-socket capability".to_string()
+        };
+        (
+            InstallState::Ready,
+            format!("packet capture available to {} (via {how})", f.user),
+            None,
+        )
+    } else if !f.helper_installed {
+        (
+            InstallState::NotInstalled,
+            format!(
+                "packet capture needs the raw-socket capability, which {} does not have, and `earwig install` has not been run",
+                f.user
+            ),
+            Some("run `earwig install` (asks for your password once)".to_string()),
+        )
+    } else {
+        let mut missing = Vec::new();
+        if !f.helper_capable {
+            missing.push(format!(
+                "the raw-socket capability on {HELPER} (copied without it, or its file system keeps none)"
+            ));
+        }
+        if !f.helper_runnable {
+            missing.push(format!(
+                "{} may not run {HELPER} (it was set up for another user's group)",
+                f.user
+            ));
+        }
+        let summary = if missing.is_empty() {
+            format!("installed, but {} still cannot capture", f.user)
+        } else {
+            format!("partly installed; missing: {}", missing.join(", "))
+        };
+        (
+            InstallState::Partial,
+            summary,
+            Some("run `earwig install` again to repair it".to_string()),
+        )
+    };
+    let older = f.helper_installed && !f.helper_current;
+    let (summary, next) = match state {
+        InstallState::Ready if older && helper_ok => (
+            format!("{summary}; set up by an older earwig (its capture helper differs)"),
+            Some(
+                "run `earwig install` again to update it (asks for your password once)".to_string(),
+            ),
+        ),
+        _ => (summary, next),
+    };
+    InstallStatus {
+        state,
+        summary,
+        next_step: next,
+        facts: f.clone(),
+    }
+}
+
+/// Whether `earwig install` has nothing to do: capture works through
+/// what earwig set up (macOS: its launchd job; Linux: a current helper).
+pub fn already_set_up(st: &InstallStatus) -> bool {
+    let f = &st.facts;
+    st.state == InstallState::Ready
+        && if f.os == "linux" {
+            f.helper_installed && f.helper_current && f.helper_capable && f.helper_runnable
+        } else {
+            f.plist_installed
+        }
+}
+
 /// Whether the boot script at `path` is the one this earwig installs.
 pub fn boot_script_current_at(path: &std::path::Path) -> bool {
     // The script is a few hundred bytes; anything large is not it.
@@ -437,7 +694,7 @@ mod tests {
 
     #[test]
     fn install_script_has_every_step_in_order() {
-        let s = plan().install_script();
+        let s = plan().macos_install_script();
         assert!(s.starts_with("#!/bin/sh\n"));
         assert!(s.contains("set -eu"));
         assert!(s.contains("TARGET_USER='alice'"));
@@ -534,7 +791,7 @@ mod tests {
 
     #[test]
     fn uninstall_reverses_install_and_spares_wireshark() {
-        let u = uninstall_script();
+        let u = macos_uninstall_script();
         assert!(u.contains("launchctl bootout \"system/$LABEL\""));
         assert!(u.contains("rm -f \"$PLIST\""));
         assert!(u.contains("dseditgroup -q -o edit -d \"$u\""));
@@ -596,6 +853,158 @@ mod tests {
             String::from_utf8_lossy(&out.stdout)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_linux_script_copies_earwig_and_sets_one_capability() {
+        let s = plan().linux_install_script("/home/alice/.local/bin/ear'wig");
+        assert!(s.starts_with("#!/bin/sh\n") && s.contains("set -eu"));
+        // A hostile path stays one quoted word.
+        assert!(
+            s.contains(r#"SRC='/home/alice/.local/bin/ear'\''wig'"#),
+            "{s}"
+        );
+        let steps = [
+            "id -u",
+            "command -v setcap",
+            "GID=$(id -g \"$TARGET_USER\")",
+            "cp \"$SRC\" \"$HELPER.new\"",
+            "chown \"root:$GID\" \"$HELPER.new\"",
+            "chmod 750 \"$HELPER.new\"",
+            "setcap cap_net_raw+ep \"$HELPER.new\"",
+            "mv -f \"$HELPER.new\" \"$HELPER\"",
+            "printf '%s\\n' 'earwig capture helper 1' > \"$STAMP.new\"",
+            "mv -f \"$STAMP.new\" \"$STAMP\"",
+        ];
+        let mut at = 0;
+        for step in steps {
+            let i = s[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("missing or out of order: {step}\n{s}"));
+            at += i;
+        }
+        // Nothing else is granted, and nothing of macOS's is in it.
+        assert!(!s.contains("cap_net_admin") && !s.contains("setuid") && !s.contains("chmod 4"));
+        assert!(!s.contains("dseditgroup") && !s.contains("launchctl"));
+        assert_eq!(HELPER, format!("{HELPER_DIR}/earwig-capture"));
+        let u = linux_uninstall_script();
+        assert!(u.contains("rm -f \"$DIR/earwig-capture\""));
+        assert!(u.contains("rmdir \"$DIR\""));
+        assert!(!u.contains("rm -rf"));
+        // The stamp the script writes is the one the status accepts.
+        assert!(helper_stamp_current("earwig capture helper 1\n"));
+        assert!(!helper_stamp_current("earwig capture helper 0\n"));
+        assert!(!helper_stamp_current(""));
+        // This platform's script is the one `earwig install` runs.
+        let here = plan().install_script();
+        assert_eq!(here.contains("setcap"), cfg!(target_os = "linux"));
+    }
+
+    /// The Linux scripts through `sh -n` and `shellcheck` (when there),
+    /// on any platform. Nothing is executed.
+    #[test]
+    fn linux_scripts_pass_syntax_checks() {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("earwig-install-lx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [
+            ("install.sh", plan().linux_install_script("/x/earwig")),
+            ("uninstall.sh", linux_uninstall_script()),
+        ];
+        for (name, text) in &files {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            let st = Command::new("/bin/sh").arg("-n").arg(&p).status().unwrap();
+            assert!(st.success(), "sh -n {name}");
+            for sc in [
+                "/opt/homebrew/bin/shellcheck",
+                "/usr/local/bin/shellcheck",
+                "/usr/bin/shellcheck",
+            ] {
+                if std::path::Path::new(sc).exists() {
+                    let out = Command::new(sc)
+                        .args(["-s", "sh"])
+                        .arg(&p)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "shellcheck {name}:\n{}",
+                        String::from_utf8_lossy(&out.stdout)
+                    );
+                    break;
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn linux() -> InstallFacts {
+        InstallFacts {
+            user: "alice".into(),
+            os: "linux".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn assess_each_linux_state() {
+        let s = assess(&linux());
+        assert_eq!(s.state, InstallState::NotInstalled);
+        assert!(s.summary.contains("raw-socket capability"), "{}", s.summary);
+        assert!(s.next_step.unwrap().contains("earwig install"));
+
+        let mut f = linux();
+        f.helper_installed = true;
+        f.helper_current = true;
+        f.helper_capable = true;
+        f.helper_runnable = true;
+        f.bpf_readable = true;
+        let s = assess(&f);
+        assert_eq!(s.state, InstallState::Ready);
+        assert!(s.summary.contains(HELPER), "{}", s.summary);
+        assert!(s.next_step.is_none());
+        assert!(already_set_up(&s));
+
+        // An older helper still works; installing again updates it.
+        f.helper_current = false;
+        let s = assess(&f);
+        assert_eq!(s.state, InstallState::Ready);
+        assert!(s.summary.contains("older earwig"), "{}", s.summary);
+        assert!(s.next_step.unwrap().contains("earwig install"));
+        assert!(!already_set_up(&assess(&f)));
+
+        // Copied without its capability.
+        let mut f = linux();
+        f.helper_installed = true;
+        f.helper_current = true;
+        f.helper_runnable = true;
+        let s = assess(&f);
+        assert_eq!(s.state, InstallState::Partial);
+        assert!(
+            s.summary.contains("raw-socket capability on"),
+            "{}",
+            s.summary
+        );
+        // Another user's group.
+        f.helper_capable = true;
+        f.helper_runnable = false;
+        let s = assess(&f);
+        assert!(s.summary.contains("alice may not run"), "{}", s.summary);
+
+        // Root (or a capability of earwig's own): ready without a helper.
+        let mut f = linux();
+        f.self_capable = true;
+        f.bpf_readable = true;
+        let s = assess(&f);
+        assert_eq!(s.state, InstallState::Ready);
+        assert!(s.summary.contains("own raw-socket"), "{}", s.summary);
+        assert!(!already_set_up(&s));
+
+        // A status from before Linux (no `os`) is judged as macOS's.
+        let old: InstallFacts = serde_json::from_str(r#"{"user":"a","group_gid":null,"user_in_group":false,"process_in_group":false,"boot_script_installed":false,"plist_installed":false,"daemon_loaded":false,"wireshark_chmodbpf":false,"devices_group_readable":false,"bpf_readable":false}"#).unwrap();
+        assert!(old.os.is_empty() && !old.helper_installed);
+        assert!(assess(&old).summary.contains("/dev/bpf*"));
     }
 
     fn facts() -> InstallFacts {

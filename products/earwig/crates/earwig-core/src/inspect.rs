@@ -13,7 +13,7 @@ use crate::listeners::{AppInfo, app_info_of, home_dir, markers_at};
 use crate::model::{ConnState, Connection, Direction, Protocol, now_ms};
 use crate::overview::{
     CodeSection, EnvSection, ListenPort, NetworkSummary, ProcessOverview, ProcessSection,
-    ProjectInfo, RemoteCount, ResourceSample, RuntimeInfo, RuntimeKind, deps_text_for,
+    ProjectInfo, RemoteCount, ResourceSample, RuntimeInfo, RuntimeKind, deps_text_for, elf_section,
     entry_script, frameworks, git_dirty, git_info, go_version, has_rust_markers, macho_section,
     own_source_files, python_venv, symbols_info,
 };
@@ -47,7 +47,8 @@ fn read_head(path: &Path, max: usize) -> Vec<u8> {
 /// executable: Go binaries have a `__go_buildinfo` section; Rust ones
 /// carry [`has_rust_markers`] in their constant strings (the `__const`
 /// and `__cstring` sections, up to 64 MB each, so even large binaries
-/// are cheap to look at). Used by the listener list and the Overview
+/// are cheap to look at); on Linux the ELF `.go.buildinfo` and `.rodata`
+/// sections. Used by the listener list and the Overview
 /// alike (see [`crate::AppInfo::classify_with`]).
 pub(crate) fn probe_binary(path: &Path) -> (RuntimeKind, Option<String>) {
     use std::io::{Read, Seek, SeekFrom};
@@ -72,6 +73,18 @@ pub(crate) fn probe_binary(path: &Path) -> (RuntimeKind, Option<String>) {
     }
     for name in ["__const", "__cstring"] {
         if let Some((off, size)) = macho_section(&head, name)
+            && has_rust_markers(&read_at(off, size))
+        {
+            return (RuntimeKind::Rust, None);
+        }
+    }
+    // ELF (Linux): the same questions of `.go.buildinfo` and `.rodata`.
+    if head.starts_with(b"\x7fELF") {
+        if let Some((off, size)) = elf_section(&mut read_at, ".go.buildinfo") {
+            let info = read_at(off, size.min(64 * 1024));
+            return (RuntimeKind::Go, go_version(&info));
+        }
+        if let Some((off, size)) = elf_section(&mut read_at, ".rodata")
             && has_rust_markers(&read_at(off, size))
         {
             return (RuntimeKind::Rust, None);
@@ -532,7 +545,7 @@ pub fn process_overview(pid: u32, cpu_window: Duration) -> Result<ProcessOvervie
     ins.overview(true, None).ok_or(Error::NoSuchProcess(pid))
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
 

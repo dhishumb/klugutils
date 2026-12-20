@@ -431,7 +431,7 @@ pub fn take(ctx: &Ctx, m: &Manifest, reg: &Registry) -> Result<Vec<Entry>> {
         for c in &t.config {
             entries.push(config_entry(tenant, c, &expand(c)));
         }
-        for s in &t.system {
+        for s in t.system_here(&ctx.os) {
             entries.push(system_entry(tenant, s, Path::new(s)));
         }
     }

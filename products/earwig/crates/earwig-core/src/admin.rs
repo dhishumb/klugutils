@@ -21,6 +21,26 @@ pub const OSASCRIPT: &str = "/usr/bin/osascript";
 /// Why the administrator password is needed, in one sentence.
 pub const WHY_PASSWORD: &str = "Reading network packets needs a one-time change to system device permissions (/dev/bpf*), which only an administrator can make; macOS asks for the password itself and earwig never sees it.";
 
+/// Linux's sentence: the capability, and where the password is asked.
+pub const WHY_PASSWORD_LINUX: &str = "Reading network packets on Linux needs the raw-socket capability, which only an administrator can grant, once: `earwig install` copies earwig to a capture helper that has it. sudo asks for your password in a terminal; earwig never sees it.";
+
+/// Whether the window can ask for the password itself (macOS's prompt).
+/// On Linux it cannot: the window names the command to run in a
+/// terminal ([`TERMINAL_COMMAND`]), where sudo asks.
+pub const IN_WINDOW: bool = cfg!(target_os = "macos");
+
+/// What to run in a terminal to set capture up (Linux).
+pub const TERMINAL_COMMAND: &str = "earwig install";
+
+/// [`WHY_PASSWORD`] for this platform.
+pub fn why_password() -> &'static str {
+    if IN_WINDOW {
+        WHY_PASSWORD
+    } else {
+        WHY_PASSWORD_LINUX
+    }
+}
+
 /// The AppleScript program: runs its first argument as root via `/bin/sh
 /// -c`, with the second as the prompt's text.
 const APPLESCRIPT: [&str; 3] = [
@@ -112,6 +132,9 @@ impl EnableCapture {
 
     /// What will happen, in a few lines, before the script itself.
     pub fn summary(&self) -> Vec<String> {
+        if cfg!(target_os = "linux") {
+            return linux_summary(&self.user);
+        }
         vec![
             format!(
                 "create the {} group if it does not exist, and add {} to it",
@@ -168,6 +191,22 @@ impl EnableCapture {
             }
         }
     }
+}
+
+/// What `earwig install` does on Linux, in a few lines.
+pub fn linux_summary(user: &str) -> Vec<String> {
+    vec![
+        format!(
+            "copy earwig to {}, owned by root and runnable only by root and {user}'s own group",
+            crate::install::HELPER
+        ),
+        format!(
+            "give that copy one file capability, raw sockets ({}); earwig runs it only to read packets, and updating earwig leaves it as it is",
+            crate::install::HELPER_CAPS
+        ),
+        "no group, service, certificate or network setting is changed; `earwig uninstall` removes it"
+            .to_string(),
+    ]
 }
 
 /// One message for the window after a run: what happened and what to do
@@ -265,9 +304,24 @@ mod tests {
     fn preview_shows_the_summary_and_the_whole_script() {
         let p = plan();
         let text = p.preview();
-        assert!(text.starts_with("- create the access_bpf group"));
+        if cfg!(target_os = "linux") {
+            assert!(text.starts_with("- copy earwig to /usr/local/lib/earwig/earwig-capture"));
+        } else {
+            assert!(text.starts_with("- create the access_bpf group"));
+        }
         assert!(text.ends_with(&p.script));
         assert!(text.contains("uninstall"));
+    }
+
+    #[test]
+    fn linux_words_name_the_helper_and_the_terminal() {
+        let s = linux_summary("alice").join("\n");
+        assert!(s.contains(crate::install::HELPER) && s.contains("alice's own group"));
+        assert!(s.contains("cap_net_raw+ep") && s.contains("earwig uninstall"));
+        assert!(!s.contains("/dev/bpf") && !s.contains("macOS"));
+        assert!(WHY_PASSWORD_LINUX.contains("terminal") && !WHY_PASSWORD_LINUX.contains("macOS"));
+        assert_eq!(IN_WINDOW, cfg!(target_os = "macos"));
+        assert_eq!(why_password() == WHY_PASSWORD, IN_WINDOW);
     }
 
     #[test]

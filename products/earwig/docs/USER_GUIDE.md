@@ -6,9 +6,9 @@ the task reference. The [README](../README.md) is the short entry point;
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md) answers "why don't I see X?";
 [security.md](security.md) says what earwig reads and changes.
 
-Everything here describes earwig 0.1.0 on macOS, the only supported
-platform. On other systems the code compiles against a stub that reports
-nothing.
+Everything here describes earwig on macOS. It runs on Linux too, with
+less: [On Linux](#on-linux) says what differs. On other systems the code
+compiles against a stub that reports nothing.
 
 ## Contents
 
@@ -28,6 +28,7 @@ nothing.
 - [Command reference](#command-reference)
 - [Where earwig keeps files](#where-earwig-keeps-files)
 - [Programs earwig starts: seen from inside](#programs-earwig-starts-seen-from-inside)
+- [On Linux](#on-linux)
 
 ## What earwig is for
 
@@ -202,13 +203,19 @@ terminal as before. A second `earwig` opens a second window.
 ### Keys, help and Settings
 
 The top strip holds the session tabs and, at its right end, two buttons:
-a gear for **Settings** (`⌘,`) and `?` for **Help** (`?`). Their
-tooltips name the keys. There is no menu bar.
+a gear for **Settings** (`⌘,`; `ctrl+,` on Linux) and `?` for **Help**
+(`?`). Their tooltips name the keys. There is no menu bar.
 
 The bottom row is a one-line hint of the keys, Ermine's way:
 
 ```text
 j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings  ? keys
+```
+
+On Linux the same row says `ctrl+, settings`:
+
+```text
+j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  y +copy  x +window  : command  ctrl+, settings  ? keys
 ```
 
 `g`, `y` and `x` start two-key commands; after one, the row shows what
@@ -233,8 +240,8 @@ left for a few seconds.
 | `gt` / `gT` | next / previous view (Overview, Traffic, Connections, Logs, ...) |
 | `1`-`9` | view 1-9, as the strip lists them |
 | `J` / `K` | next / previous session |
-| `xx` | hide / show the title bar and the tab strips (remembered) |
-| `⌘,` | Settings |
+| `xx` | hide / show the title bar and the tab strips (remembered; on Linux the title bar is the window manager's, so the tab strips only) |
+| `⌘,` (Linux: `ctrl+,`) | Settings |
 | `?` | the help |
 | `:` | the command line |
 
@@ -643,6 +650,14 @@ Without admin rights, an administrator can run
 In the window, "Enable full capture" runs the same script through macOS's
 own administrator prompt. The dialog shows the script first. macOS asks
 for the password; earwig never sees it. Cancel changes nothing.
+
+On Linux the script is different (no group, no boot job, no re-login):
+it copies earwig to `/usr/local/lib/earwig/earwig-capture`, owned by
+root and runnable by your group only, and gives that copy the one
+capability `cap_net_raw`; `earwig caps` says `full mode` at once. The
+window cannot ask for a password there: "Enable full capture" names the
+command to run in a terminal (`earwig install`, or `./klug admin earwig`)
+with a button that copies it. [On Linux](#on-linux) has the rest.
 
 The same command first adds the [shell integration](#https-for-your-shells)
 (no sudo); `earwig install --shell-only` does only that.
@@ -1365,3 +1380,43 @@ The window's new empty-state lines and the Python Profile views were not
 looked at by hand; they are covered by the `ux_tour` screenshot test.
 Node, Go and Rust servers under the interposer were not run by hand (the
 `in_process` test runs a Rust one).
+
+## On Linux
+
+earwig builds and runs on Linux (X11; x86_64 and aarch64; the build needs
+libpcap: `sudo pacman -S libpcap`, `sudo apt install libpcap-dev`).
+`./klug setup earwig` installs it and, at a terminal, sets up packet
+capture once with your password (`--no-admin` leaves that out). What
+differs from a Mac:
+
+- **Apps and connections** come from `/proc`: each process's command
+  line, folder, environment (your own processes only), open files and
+  sockets, read in the process's own network namespace. There are no
+  byte counts per connection without packet capture (`nettop` is
+  macOS's).
+- **Packet capture** reads a raw socket. Running as root, earwig opens
+  it itself; otherwise it starts the capture helper `earwig install` set
+  up (`/usr/local/lib/earwig/earwig-capture`, `cap_net_raw` only, never
+  promiscuous), which drops every capability once the interface is open
+  and streams packets to earwig over a pipe until earwig goes. The
+  loopback interface is `lo`. Updates replace `~/.local/bin/earwig` but
+  not the helper, so they never ask for the password again. Without the
+  helper, `earwig caps`, the header and the Traffic tab say what is
+  missing, in one line, and the rest works.
+- **Logs**: files a program has open and the output of programs earwig
+  starts. The unified log is macOS's: not available on Linux. Another
+  program's terminal is not readable on Linux either: `:restart` runs it
+  under earwig.
+- **Profiling**: Python (earwig's agent, in programs earwig starts) and
+  Node (its inspector). Native sampling, heap snapshots, leaks and
+  allocation sites use macOS tools: not available on Linux.
+- **In-process capture** (the interposer) is a macOS library: not
+  available on Linux. Programs earwig starts are seen through packet
+  capture, the tap and the HTTPS proxy.
+- **HTTPS proxy**: the same as on a Mac, through environment variables
+  for the processes earwig starts and the shells that opted in. earwig
+  never changes system trust (`earwig proxy ca --trust-instructions` says
+  so, and gives no command on Linux).
+- **The window**: `ctrl+,` opens Settings (the gear's tooltip, the help
+  and the hint row say so). The title bar is the window manager's, so
+  `xx` hides earwig's tab strips only.

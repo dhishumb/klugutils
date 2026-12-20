@@ -233,6 +233,11 @@ pub fn interposer_path() -> Result<PathBuf, String> {
 
 /// The interposer library, written to `dir` on first use.
 pub fn interposer_in(dir: &Path) -> Result<PathBuf, String> {
+    if !interposer_built() && cfg!(target_os = "linux") {
+        return Err(
+            "not available on Linux (the interposer is a macOS library): use packet capture, the tap or the HTTPS proxy".into(),
+        );
+    }
     if !interposer_built() {
         return Err(
             "this build of earwig has no interposer (cargo feature `interpose`, macOS only)".into(),

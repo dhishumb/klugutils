@@ -1,8 +1,12 @@
 //! Profiling through a Session, and session export → load.
 
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 use earwig_core::profile::{heap, sample};
 use earwig_core::*;
@@ -166,6 +170,7 @@ fn export_save_load_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(target_os = "macos")]
 #[inline(never)]
 fn burn_cpu_for_earwig_test(stop: &AtomicBool) -> u64 {
     let mut x = 1u64;
@@ -340,7 +345,7 @@ fn stopping_kills_running_helpers() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn stop_kills_a_launched_process_at_once() {
     let s = Session::launch_with(
         &["/bin/sleep", "30"],

@@ -153,6 +153,17 @@ impl Tenant {
             .unwrap_or_else(|| vec!["target".to_string()])
     }
 
+    /// Its `system` paths on this OS: those under `/Library/` on macOS,
+    /// those under `/usr/local/lib/` on Linux (Earwig's capture helper).
+    pub fn system_here(&self, os: &str) -> Vec<&String> {
+        let root = if os == "macos" {
+            "/Library/"
+        } else {
+            "/usr/local/lib/"
+        };
+        self.system.iter().filter(|p| p.starts_with(root)).collect()
+    }
+
     /// Whether it owns any Keychain item klug can grant a new build.
     pub fn has_keychain_items(&self) -> bool {
         !self.keychain.is_empty()
@@ -234,13 +245,13 @@ impl Manifest {
                     ));
                 }
             }
-            if let Some(p) = t
-                .system
-                .iter()
-                .find(|p| !p.starts_with("/Library/") || p.split('/').any(|c| c == ".."))
-            {
+            if let Some(p) = t.system.iter().find(|p| {
+                let own = format!("/usr/local/lib/{name}/");
+                !(p.starts_with("/Library/") || p.starts_with(&own))
+                    || p.split('/').any(|c| c == "..")
+            }) {
                 return Err(format!(
-                    "klug.toml: {name} system entry {p:?} must be a path under /Library/"
+                    "klug.toml: {name} system entry {p:?} must be a path under /Library/ (macOS) or /usr/local/lib/{name}/ (Linux)"
                 ));
             }
             for d in t.build_dirs() {
@@ -371,18 +382,36 @@ mod tests {
         }
         let earwig = m.get("earwig").unwrap();
         assert!(!earwig.default_selected);
-        assert!(earwig.allowed_on("macos") && !earwig.allowed_on("linux"));
-        assert!(!earwig.selected_by_default("macos"));
+        assert!(earwig.allowed_on("macos") && earwig.allowed_on("linux"));
+        assert!(!earwig.selected_by_default("macos") && !earwig.selected_by_default("linux"));
         assert!(earwig.selected_here("macos", Some(true)));
         assert!(!earwig.selected_here("macos", None));
-        assert!(!earwig.selected_here("linux", Some(true)));
+        assert!(earwig.selected_here("linux", Some(true)));
+        assert!(!earwig.selected_here("linux", None));
         assert!(!earwig.has_keychain_items() && earwig.privacy.is_empty());
         assert_eq!(earwig.binaries, ["~/.local/bin/earwig"]);
         assert_eq!(
             earwig.system,
             [
                 "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist",
-                "/Library/Application Support/earwig/ChmodBPF"
+                "/Library/Application Support/earwig/ChmodBPF",
+                "/usr/local/lib/earwig/earwig-capture",
+                "/usr/local/lib/earwig/helper-version",
+            ]
+        );
+        // Each OS records its own.
+        assert_eq!(
+            earwig.system_here("macos"),
+            [
+                "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist",
+                "/Library/Application Support/earwig/ChmodBPF",
+            ]
+        );
+        assert_eq!(
+            earwig.system_here("linux"),
+            [
+                "/usr/local/lib/earwig/earwig-capture",
+                "/usr/local/lib/earwig/helper-version",
             ]
         );
         assert!(earwig.config.iter().any(|c| c == "$KLUG_HOME/data/earwig"));
@@ -472,14 +501,23 @@ mod tests {
         assert!(Manifest::parse(&format!("{base}requires={{b='>=1.0.0'}}\n")).is_err());
         assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['ErMn']\n")).is_ok());
         assert!(Manifest::parse(&format!("{base}keychain_internet_creators=['Er']\n")).is_err());
-        // `system` is only ever under /Library.
-        assert!(
-            Manifest::parse(&format!(
-                "{base}system=['/Library/LaunchDaemons/x.plist']\n"
-            ))
-            .is_ok()
-        );
-        for bad in ["~/x", "/etc/x", "/Library/../etc/x", "Library/x"] {
+        // `system` is only ever under /Library (macOS) or the tenant's own
+        // /usr/local/lib/<t>/ (Linux).
+        for good in ["/Library/LaunchDaemons/x.plist", "/usr/local/lib/a/helper"] {
+            assert!(
+                Manifest::parse(&format!("{base}system=['{good}']\n")).is_ok(),
+                "{good}"
+            );
+        }
+        for bad in [
+            "~/x",
+            "/etc/x",
+            "/Library/../etc/x",
+            "Library/x",
+            "/usr/local/lib/b/helper",
+            "/usr/local/lib/a/../../bin/x",
+            "/usr/local/lib/x",
+        ] {
             assert!(
                 Manifest::parse(&format!("{base}system=['{bad}']\n")).is_err(),
                 "{bad}"

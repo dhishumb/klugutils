@@ -5,7 +5,7 @@
 //! loaded into the program (in-process helpers off, so nothing is written
 //! to earwig's data directory); only processes this test starts are
 //! stopped.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::net::TcpListener;
 use std::path::PathBuf;

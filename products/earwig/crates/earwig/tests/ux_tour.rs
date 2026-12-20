@@ -675,15 +675,19 @@ fn scenes(p: &mut Pass) {
         has_label(&h, "This app prints to its terminal (/dev/ttys012).")
             && has_label(
                 &h,
-                "macOS does not let another program read that. To see its output here, restart it under earwig.",
+                &format!(
+                    "{} does not let another program read that. To see its output here, restart it under earwig.",
+                    if cfg!(target_os = "linux") { "Linux" } else { "macOS" }
+                ),
             ),
     );
+    // The unified log is macOS's: on Linux there is no checkbox at all.
     p.check(
-        "the unified log is an explicitly secondary checkbox, off",
+        "the unified log is an explicitly secondary checkbox, off (macOS only)",
         has_label(
             &h,
             "Also follow the macOS unified log (os_log messages, not its output)",
-        ),
+        ) == cfg!(target_os = "macos"),
     );
     p.check(
         "no empty log table under the explanation",
@@ -778,42 +782,61 @@ fn scenes(p: &mut Pass) {
         has_text_starting(&h, "tap not started: "),
     );
 
-    // --- Enable full capture, with the fake prompt.
+    // --- Enable full capture, with the fake prompt (macOS); on Linux the
+    // dialog names the terminal command and the window asks nothing.
     click(&mut h, "Enable full capture");
-    p.check(
-        "the dialog says why the password is needed and what will change",
-        has_label(&h, earwig_core::admin::WHY_PASSWORD)
-            && has_label(&h, "What it does (once, as root):")
-            && has_label(&h, "The script that runs as root")
-            && has_label(&h, "Cancel"),
-    );
-    p.shot(&mut h, "44-enable-capture");
-    click(&mut h, "Enable (macOS asks for your password)");
-    for _ in 0..20 {
-        if has_label(&h, "Cancelled: nothing was changed.") {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        settle(&mut h);
-    }
-    p.check(
-        "cancelling macOS's prompt reports that nothing changed",
-        has_label(&h, "Cancelled: nothing was changed."),
-    );
-    {
-        let calls = prompt.0.lock().unwrap();
+    if cfg!(target_os = "macos") {
         p.check(
-            "the prompt was asked once, through osascript, with the script as an argument",
-            calls.len() == 1
-                && calls[0].0 == "/usr/bin/osascript"
-                && calls[0]
-                    .1
-                    .iter()
-                    .any(|a| a.contains("with administrator privileges")),
+            "the dialog says why the password is needed and what will change",
+            has_label(&h, earwig_core::admin::WHY_PASSWORD)
+                && has_label(&h, "What it does (once, as root):")
+                && has_label(&h, "The script that runs as root")
+                && has_label(&h, "Cancel"),
         );
+        p.shot(&mut h, "44-enable-capture");
+        click(&mut h, "Enable (macOS asks for your password)");
+        for _ in 0..20 {
+            if has_label(&h, "Cancelled: nothing was changed.") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            settle(&mut h);
+        }
+        p.check(
+            "cancelling macOS's prompt reports that nothing changed",
+            has_label(&h, "Cancelled: nothing was changed."),
+        );
+        {
+            let calls = prompt.0.lock().unwrap();
+            p.check(
+                "the prompt was asked once, through osascript, with the script as an argument",
+                calls.len() == 1
+                    && calls[0].0 == "/usr/bin/osascript"
+                    && calls[0]
+                        .1
+                        .iter()
+                        .any(|a| a.contains("with administrator privileges")),
+            );
+        }
+        p.shot(&mut h, "44b-enable-capture-cancelled");
+        click(&mut h, "Close");
+    } else {
+        p.check(
+            "Linux: the dialog says why, what changes, and the command to run in a terminal",
+            has_label(&h, earwig_core::admin::why_password())
+                && has_label(&h, "What it does (once, as root):")
+                && has_label(&h, "In a terminal, run:")
+                && has_label(&h, earwig_core::admin::TERMINAL_COMMAND)
+                && has_label(&h, "Copy the command")
+                && !has_label(&h, "Enable (macOS asks for your password)"),
+        );
+        p.shot(&mut h, "44-enable-capture-linux");
+        p.check(
+            "Linux: the window never asks for a password itself",
+            prompt.0.lock().unwrap().is_empty(),
+        );
+        click(&mut h, "Close");
     }
-    p.shot(&mut h, "44b-enable-capture-cancelled");
-    click(&mut h, "Close");
 
     // --- A program started under earwig: console, request rows, tap.
     // Named after the app `uv run` started (its project), not `uv`.

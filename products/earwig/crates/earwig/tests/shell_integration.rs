@@ -10,7 +10,7 @@
 //!   user's own values back, a stale state file sets nothing;
 //! - a shell started while the proxy is on has the variables at once;
 //! - `earwig uninstall --shell-only` leaves the rc file byte-identical.
-#![cfg(all(feature = "proxy", target_os = "macos"))]
+#![cfg(all(feature = "proxy", any(target_os = "macos", target_os = "linux")))]
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -68,8 +68,13 @@ impl World {
     fn zsh(&self) -> Zsh {
         let mut c = Command::new("/usr/bin/script");
         self.env(&mut c);
+        if cfg!(target_os = "linux") {
+            // util-linux: the command is one string after -c, the file last.
+            c.args(["-q", "-c", "/bin/zsh -i", "/dev/null"]);
+        } else {
+            c.args(["-q", "/dev/null", "/bin/zsh", "-i"]);
+        }
         let mut child = c
-            .args(["-q", "/dev/null", "/bin/zsh", "-i"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

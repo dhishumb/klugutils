@@ -453,11 +453,22 @@ pub(crate) fn run_files(hub: Arc<Hub>, opts: SessionOptions, launched: bool) {
                     UnifiedLog::Never => false,
                     UnifiedLog::Auto => tails.is_empty() && !launched && !prints_somewhere,
                 };
-                if start {
+                if start && !HAS_UNIFIED_LOG && opts.unified_log == UnifiedLog::Always {
+                    hub.notice(NoticeLevel::Info, NO_UNIFIED_LOG);
+                }
+                if start && HAS_UNIFIED_LOG {
                     start_oslog(&hub);
                 } else if !launched && tails.is_empty() {
                     if let Some(why) = output_notice(hub.pid, &out, &err) {
                         hub.notice(NoticeLevel::Warn, why);
+                    } else if !HAS_UNIFIED_LOG {
+                        hub.notice(
+                            NoticeLevel::Info,
+                            format!(
+                                "no log files open; earwig reads log files and the output of programs it starts (`earwig restart {}` runs it under earwig)",
+                                hub.pid
+                            ),
+                        );
                     } else {
                         hub.notice(
                             NoticeLevel::Info,
@@ -493,7 +504,7 @@ fn output_notice(
     })?;
     Some(match s.kind {
         StreamKind::Terminal => format!(
-            "this app prints to its terminal ({}); macOS does not let another program read that. Restart it under earwig to see its output (`earwig restart {pid}`, or Restart in the window)",
+            "this app prints to its terminal ({}); {OS_NAME} does not let another program read that. Restart it under earwig to see its output (`earwig restart {pid}`, or Restart in the window)",
             s.path.as_deref().unwrap_or("a tty")
         ),
         StreamKind::Pipe => format!(
@@ -509,8 +520,25 @@ fn output_notice(
     })
 }
 
-/// Start following the unified log, unless it already runs.
+/// Whether this platform has the unified log (`log stream`): macOS only.
+pub(crate) const HAS_UNIFIED_LOG: bool = cfg!(target_os = "macos");
+
+/// What a session says when asked for the unified log where there is none.
+pub(crate) const NO_UNIFIED_LOG: &str = "the unified log is macOS's: not available on Linux; earwig reads log files and the output of programs it starts";
+
+/// The platform's name, for notices.
+const OS_NAME: &str = if cfg!(target_os = "linux") {
+    "Linux"
+} else {
+    "macOS"
+};
+
+/// Start following the unified log, unless it already runs (or there is
+/// none here).
 pub(crate) fn start_oslog(hub: &Arc<Hub>) {
+    if !HAS_UNIFIED_LOG {
+        return;
+    }
     if hub
         .oslog
         .lock()

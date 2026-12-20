@@ -7,7 +7,7 @@
 //! interposer in this build, no Python 3.8+, or an interpreter macOS
 //! keeps DYLD_INSERT_LIBRARIES from (a protected or hardened binary).
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

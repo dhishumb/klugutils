@@ -216,7 +216,7 @@ fn traffic_table_draws_sorts_and_details_show_http() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn session_view_draws_every_tab_for_a_launched_process() {
     let opts = SessionOptions {
         connections: false,
@@ -375,7 +375,7 @@ fn flame_graph_handles_empty_and_deep_trees() {
 }
 
 #[test]
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn listener_picker_lists_own_listener() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();

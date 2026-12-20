@@ -34,8 +34,6 @@ flate2 = "1.1.11"
 httparse = "1.10.1"
 klug-paths.workspace = true
 libc = "0.2.191"
-libproc = "0.15.0"
-netstat2 = "0.11.2"
 pcap = { version = "2.5.0", optional = true }
 rcgen = { version = "0.14.12", optional = true, default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23.49", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
@@ -44,6 +42,11 @@ webpki-roots = { version = "1.0.12", optional = true }
 rustc-demangle = "0.1.28"
 serde.workspace = true
 serde_json.workspace = true
+
+# libproc and sockets on macOS; Linux reads /proc (platform/linux.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+libproc = "0.15.0"
+netstat2 = "0.11.2"
 
 [dev-dependencies]
 # This crate's own tests build with the interposer on, so `cargo test -p

@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Write};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use earwig_core::install::{self, InstallPlan, InstallState};
+use earwig_core::install::{self, InstallPlan};
 use earwig_core::proxy::{self, ProxyOptions};
 use earwig_core::table::{clock, human_bytes, human_duration, human_us};
 use earwig_core::{
@@ -95,6 +95,32 @@ fn print_status(st: &install::InstallStatus) {
     let f = &st.facts;
     let yn = |b: bool| if b { "yes" } else { "no " };
     println!("{}", st.summary);
+    if f.os == "linux" {
+        println!(
+            "  {} capture helper {}",
+            yn(f.helper_installed),
+            install::HELPER
+        );
+        println!(
+            "  {} it has the raw-socket capability ({})",
+            yn(f.helper_capable),
+            install::HELPER_CAPS
+        );
+        println!("  {} {} may run it", yn(f.helper_runnable), f.user);
+        println!(
+            "  {} it is this earwig's (helper version {})",
+            yn(f.helper_current),
+            install::HELPER_VERSION
+        );
+        println!(
+            "  {} this process may capture by itself (root)",
+            yn(f.self_capable)
+        );
+        if let Some(n) = &st.next_step {
+            println!("next: {n}");
+        }
+        return;
+    }
     println!(
         "  {} group {} exists{}",
         yn(f.group_gid.is_some()),
@@ -237,7 +263,7 @@ pub fn install(
         None
     };
     let before = install::status(Some(&user));
-    if before.state == InstallState::Ready && before.facts.plist_installed {
+    if install::already_set_up(&before) {
         if json {
             return print_json(
                 &json!({ "install": before, "changed": false, "shell": shell_results }),
@@ -246,7 +272,16 @@ pub fn install(
         println!("earwig: capture already installed; {}", before.summary);
         return 0;
     }
-    if !json {
+    if !json && cfg!(target_os = "linux") {
+        eprintln!(
+            "earwig: running the install script as root via sudo (see it with `earwig install --dry-run`):"
+        );
+        eprintln!(
+            "  {} for {user}, a copy of earwig with the raw-socket capability ({})",
+            install::HELPER,
+            install::HELPER_CAPS
+        );
+    } else if !json {
         eprintln!(
             "earwig: running the install script as root via sudo (see it with `earwig install --dry-run`):"
         );
@@ -321,7 +356,7 @@ pub fn uninstall(dry_run: bool, json: bool) -> i32 {
             None
         }
     };
-    let installed = [install::PLIST, install::DIR]
+    let installed = [install::PLIST, install::DIR, install::HELPER_DIR]
         .iter()
         .any(|p| std::path::Path::new(p).exists());
     if !installed {
@@ -469,9 +504,11 @@ pub fn proxy_ca(dir: Option<std::path::PathBuf>, action: CaAction, json: bool) -
                     for r in &removed {
                         println!("removed {}", r.display());
                     }
-                    println!(
-                        "If you trusted the CA in a keychain, remove that too (see `earwig proxy ca --trust-instructions`)."
-                    );
+                    if cfg!(target_os = "macos") {
+                        println!(
+                            "If you trusted the CA in a keychain, remove that too (see `earwig proxy ca --trust-instructions`)."
+                        );
+                    }
                 }
                 0
             }

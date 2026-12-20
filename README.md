@@ -5,11 +5,14 @@ with one installer (`klug`) that builds and installs only what changed,
 keeps track of what each machine has in a small SQLite registry, and signs
 everything with one certificate.
 
-Earwig (since 2026-12-19) is macOS only and installed only where you name
-it: `./klug setup earwig`. Its packet capture is the one step in the suite
-that needs an administrator; `./klug admin earwig` shows the script and
-runs it with `sudo` on your yes (`--undo` takes it away). `klug update`
-never asks for it; `klug status` and `klug doctor` say whether it is on.
+Earwig (since 2026-12-19; on Linux too since its Linux port) is installed
+only where you name it: `./klug setup earwig`. Its packet capture is the
+one step in the suite that needs an administrator: setup and update set it
+up once, at a terminal, with `sudo` (on a Mac read access to `/dev/bpf*`;
+on Linux a capture helper with `cap_net_raw` only), and never ask again
+once it is on; `--no-admin` leaves it out. `./klug admin earwig` shows the
+script and runs it on your yes (`--undo` takes it away); `klug status` and
+`klug doctor` say whether it is on.
 
 Every product is developed here (since 2026-11-20). The plans are
 [docs/PLAN.md](docs/PLAN.md) and

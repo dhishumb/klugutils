@@ -54,11 +54,12 @@
 #   config     files are recorded by mode and sha256; directories by a listing
 #              of their top-level names, modes and sizes (contents never read)
 #   apps       .app bundles (CFBundleShortVersionString, signature)
-#   system     paths under /Library its administrator step leaves (Earwig's
-#              packet capture: the product's own script, run with sudo by
-#              the last phase of setup/update or by `klug admin earwig`):
-#              snapshot and verify record whether each exists, nothing
-#              else; klug itself never writes them
+#   system     paths its administrator step leaves (Earwig's packet capture:
+#              the product's own script, run with sudo by the last phase of
+#              setup/update or by `klug admin earwig`): under /Library on
+#              macOS, under /usr/local/lib/<t>/ on Linux, each OS checking
+#              its own; snapshot and verify record whether each exists,
+#              nothing else; klug itself never writes them
 #   platforms  where it may be selected: "macos", "linux"
 #   default_selected  false: selected only where named (`./klug setup <t>`,
 #              `klug select <t>`); true (the default): on its platforms on a
@@ -258,7 +259,7 @@ requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }
 # Developed here from the start: imported 2026-12-19 with `git subtree add`
 # from its own folder (master at 48362b7, history kept); there is no remote.
 upstream = "none: developed in products/earwig"
-tag = "v0.6.0"
+tag = "v0.7.0"
 # scripts/install.sh builds, signs (SIGN_IDENTITY; the interposer library
 # inside it too) and installs ~/.local/bin/earwig, one file. No daemon of its
 # own, no LaunchAgent, no Keychain item, no macOS privacy grant. The
@@ -286,10 +287,15 @@ upgrade = ["scripts/install.sh", "--upgrade"]
 # first start, so klug never looks there.
 config = ["$KLUG_HOME/data/earwig", "$KLUG_HOME/data/earwig/ca"]
 # `earwig install`'s script (setup/update's last phase, or `klug admin
-# earwig`): crates/earwig-core/src/install.rs.
+# earwig`): crates/earwig-core/src/install.rs. macOS: the boot job under
+# /Library. Linux: the capture helper, a root-owned copy of earwig with
+# cap_net_raw only (a capability on ~/.local/bin/earwig itself would be lost
+# at every update's swap), and its version stamp. Each OS records its own.
 system = [
     "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist",
     "/Library/Application Support/earwig/ChmodBPF",
+    "/usr/local/lib/earwig/earwig-capture",
+    "/usr/local/lib/earwig/helper-version",
 ]
-platforms = ["macos"]                            # sample, heap, leaks, /dev/bpf*, the interposer: macOS only
+platforms = ["macos", "linux"]                   # linux: /proc, packet capture through the helper, logs from files; no sample/heap/leaks, unified log or interposer; products/earwig/README.md
 default_selected = false                         # installed only where named: `./klug setup earwig`

@@ -10,6 +10,20 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-19
+
+### Added
+
+- **Linux** (X11; x86_64 and aarch64): the app list, connections, logs from files and from programs earwig starts, the Python agent, the HTTPS proxy and the shells' proxy, export and open, the keys, help and Settings, from `/proc` and libpcap. klug installs it there too (`./klug setup earwig`).
+- **Packet capture on Linux** through a capture helper: `earwig install` (sudo, at a terminal) copies earwig to `/usr/local/lib/earwig/earwig-capture`, root-owned, 0750 to your group, with the one capability `cap_net_raw`. earwig starts it, it drops every capability once the interface is open, and streams packets over a pipe until earwig goes. It is its own file, so updates never ask again. Without it capture degrades to one plain line; as root earwig captures by itself. `earwig install --status --json` gained `facts.os` and `facts.helper_*` (added fields).
+- Linux says plainly what is not there: native sampling, heap, leaks and allocation sites (macOS tools), the unified log, byte counts without capture (`nettop`) and the interposer read "not available on Linux".
+
+### Changed
+
+- The Settings key is `ctrl+,` on Linux (`⌘,` on macOS): the gear's tooltip, the help, the hint row and `earwig keys` say so.
+- `earwig proxy ca --trust-instructions` on Linux gives no command: earwig never changes system trust, and Linux's store is the whole machine's.
+- The runtime of a Linux program (Go, Rust) is read from its ELF sections, as from Mach-O ones on a Mac.
+
 ## [0.6.0] - 2026-12-19
 
 ### Added

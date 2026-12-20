@@ -52,11 +52,19 @@ pub const NODE_CAN: &str = "JavaScript is profiled through Node's inspector, for
      earwig does not keep the time of each JavaScript sample yet, so it cannot cut a window to \
      one call. The Profile tab's Capture shows the whole window (start node with --inspect, or \
      under `earwig run --node-inspect`).";
+#[cfg(not(target_os = "linux"))]
 pub const NATIVE_CAN: &str = "Native code is sampled with macOS `sample`, which reports totals \
      for a whole window and no time for each sample, so earwig cannot cut it to one call. A \
      per-call view would need a sampler that stamps each sample; earwig has none yet.";
+#[cfg(target_os = "linux")]
+pub const NATIVE_CAN: &str = "Native code is not sampled on Linux: earwig's native sampler is \
+     macOS's `sample`. Python (earwig's agent) and Node (its inspector) are profiled.";
+#[cfg(not(target_os = "linux"))]
 pub const OTHER_CAN: &str = "earwig has no profiler for this runtime that can be cut to one \
      call; `sample` sees its native frames for a whole window (Profile tab).";
+#[cfg(target_os = "linux")]
+pub const OTHER_CAN: &str = "earwig has no profiler for this runtime on Linux (native \
+     sampling is macOS's `sample`).";
 pub const NOT_SAMPLED_OFF: &str = "Not sampled during this call: profiling was off.";
 pub const NOT_SAMPLED_GAP: &str = "No sampling window covered this call (it came before \
      profiling was on, or between two windows).";

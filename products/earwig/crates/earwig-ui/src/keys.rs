@@ -147,6 +147,21 @@ pub struct Topic {
 }
 
 /// The tables topic (Traffic, Connections, Logs).
+/// The settings key: `⌘,` on macOS, `ctrl+,` elsewhere (Linux).
+pub const SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘,"
+} else {
+    "ctrl+,"
+};
+
+/// How a click selects without opening, in this platform's words.
+const SELECT_CLICK: &str = if cfg!(target_os = "macos") {
+    // Not ⇧: egui's default fonts have no glyph for it.
+    "⌘-click, shift-click"
+} else {
+    "ctrl+click, shift-click"
+};
+
 pub const TOPIC_TABLE: &str = "read a table";
 /// A Traffic row's details panes, as developer tools show a request.
 pub const TOPIC_REQUEST: &str = "read a request";
@@ -328,11 +343,7 @@ pub const TOPICS: &[Topic] = &[
         name: TOPIC_APPS,
         rows: &[
             said("click", "open the app's session"),
-            said(
-                // Not ⇧: egui's default fonts have no glyph for it.
-                "⌘-click, shift-click",
-                "select without opening (Open N opens them)",
-            ),
+            said(SELECT_CLICK, "select without opening (Open N opens them)"),
             said(
                 ":attach PID|NAME",
                 "watch a running app: its pid, or a name the list shows",
@@ -375,7 +386,7 @@ pub const TOPICS: &[Topic] = &[
                 "",
             ),
             row(
-                &[("⌘,", A::Settings, "settings")],
+                &[(SETTINGS_KEY, A::Settings, "settings")],
                 "the settings window (the gear does the same)",
                 "settings",
             ),
@@ -725,17 +736,23 @@ mod tests {
                 .map(|p| hint_line(prefix, w, p).text)
                 .collect()
         };
-        assert_eq!(
-            rows(None, 120),
-            [
-                "j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings  ? keys"
-            ]
+        #[cfg(target_os = "macos")]
+        let (wide, second_page) = (
+            "j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings  ? keys",
+            "y +copy  x +window  : command  ⌘, settings  ... 2/2  ? keys",
         );
+        // Linux: the settings key is ctrl+, (the rest is the same).
+        #[cfg(not(target_os = "macos"))]
+        let (wide, second_page) = (
+            "j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  y +copy  x +window  : command  ctrl+, settings  ? keys",
+            "y +copy  x +window  : command  ctrl+, settings  ... 2/2  ? keys",
+        );
+        assert_eq!(rows(None, 120), [wide]);
         assert_eq!(
             rows(None, 80),
             [
                 "j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  ... 1/2  ? keys",
-                "y +copy  x +window  : command  ⌘, settings  ... 2/2  ? keys",
+                second_page,
             ]
         );
         for w in [80, 120] {

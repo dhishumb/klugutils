@@ -39,6 +39,19 @@ const NOT_WRAPPERS: &[&str] = &[
     "alacritty",
     "wezterm-gui",
     "ghostty",
+    // Linux: init, the X session and its window manager, terminals.
+    "systemd",
+    "init",
+    "xinit",
+    "Xorg",
+    "dwm",
+    "tatami",
+    "xterm",
+    "st",
+    "urxvt",
+    "foot",
+    "konsole",
+    "gnome-terminal-server",
 ];
 
 const SHELLS: &[&str] = &[
@@ -52,6 +65,8 @@ const SYSTEM_PREFIXES: &[&str] = &[
     "/usr/sbin/",
     "/sbin/",
     "/Library/Apple/",
+    "/usr/lib/systemd/",
+    "/lib/systemd/",
 ];
 
 fn base(name: &str) -> &str {

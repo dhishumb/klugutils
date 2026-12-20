@@ -4,8 +4,9 @@ earwig watches what a local program does on the network, in its logs and
 on the CPU: an SDK (`earwig-core`), egui widgets (`earwig-ui`) and the
 window plus CLI (`earwig`). Read `docs/ARCHITECTURE.md` for the shape and
 `docs/DEVELOPER.md` for the gates; this file is the rules that are easy to
-get wrong. It is the eighth klugutils product (since 0.2.0): macOS only,
-and installed only on machines where it was named (`./klug setup earwig`).
+get wrong. It is the eighth klugutils product (since 0.2.0): macOS and
+(since the Linux port) Linux, and installed only on machines where it was
+named (`./klug setup earwig`).
 
 ## The loop
 
@@ -107,6 +108,21 @@ there would otherwise use (and move into) your real one.
 - The boot script carries `BOOT_SCRIPT_VERSION`; bump it whenever the
   script's text changes, or `boot_script_current` reports an old one as
   current.
+- **Linux.** `platform/linux.rs` and `proc_linux.rs` read `/proc`
+  (`platform/procfs.rs` holds the pure parsers, tested on every OS).
+  Capture without root goes through the helper (`capture_helper.rs`,
+  `install.rs`): a root-owned copy of earwig with `cap_net_raw` only, at
+  `/usr/local/lib/earwig/earwig-capture`, selected in `main` by its path.
+  A capability on `~/.local/bin/earwig` would not survive the installer's
+  swap; that is why it is a copy. Bump `HELPER_VERSION` whenever the
+  helper's stream changes (its header line carries it), or an update
+  talks to an old helper; it is what makes klug ask the password again.
+  What Linux lacks reads "not available on Linux" (`caps.rs`), with no fix
+  line. `cfg!(target_os = "macos")` decides words in shared code; keep
+  both branches tested (`build_on(linux, ..)`, `linux_trust_instructions`).
+  Check Linux with a container already installed and running (podman,
+  `--memory 6g --cpus 4`, headless): clippy and the suite; the tours
+  render with Mesa's software Vulkan. Never against megabox from here.
 - Never start the window, a proxy on a real interface, or packet capture
   on a machine you do not own the desktop of. The tours (`ui_tour`,
   `ux_tour`) are headless (egui_kittest + wgpu to PNG); keep new UI tests

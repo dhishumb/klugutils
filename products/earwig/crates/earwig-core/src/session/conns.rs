@@ -734,7 +734,7 @@ pub(crate) fn run(
     finish: Option<super::Finisher>,
 ) {
     let resolver = Resolver::new();
-    let mut nettop_ok = true;
+    let mut nettop_ok = platform::HAS_NETTOP;
     let mut warned = false;
     let mut finish = finish;
     loop {

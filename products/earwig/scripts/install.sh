@@ -5,6 +5,9 @@
 # and the Python agent are inside it and written to earwig's folder when a
 # program is started under it. No sudo, no daemon, no LaunchAgent, no
 # Keychain item, no macOS privacy grant, and no shell file is edited.
+# macOS and Linux (x86_64/aarch64; the build needs libpcap's headers:
+# `pacman -S libpcap`, `apt install libpcap-dev`). On Linux nothing is
+# signed and there is no interposer.
 #
 #   default, --upgrade  (the same: earwig runs no daemon)
 #     1. build (cargo build --locked --release -p earwig; it needs the
@@ -31,7 +34,8 @@
 #     its own variables back; removes the shell integration block
 #     (`earwig uninstall --shell-only`). earwig's folder
 #     (~/.klugutils/data/earwig, its CA included) is kept: remove it by hand
-#     for a clean slate. Packet capture under /Library is not touched (it
+#     for a clean slate. Packet capture (under /Library on macOS, the
+#     capture helper in /usr/local/lib/earwig on Linux) is not touched (it
 #     needs sudo): `./klug admin earwig --undo` first.
 #
 # Earwig 0.1.0's folder (~/Library/Application Support/earwig) is moved
@@ -84,15 +88,19 @@ warn() { printf '\033[33m⚠\033[0m %s\n' "$*" >&2; }
 
 [[ -n "${HOME:-}" ]] || { warn "HOME is not set"; exit 1; }
 OS="$(uname -s)"
-if [[ "$OS" != "Darwin" ]]; then
-    warn "earwig is macOS only for now (klug.toml platforms); nothing done on $OS"
+if [[ "$OS" != "Darwin" && "$OS" != "Linux" ]]; then
+    warn "earwig is for macOS and Linux (klug.toml platforms); nothing done on $OS"
     exit 1
 fi
 SCRATCH="${KLUG_SCRATCH:-0}"
 
 # This uid's home from the password database, never $HOME.
 passwd_home() {
-    dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p'
+    if [[ "$OS" == "Darwin" ]]; then
+        dscl . -read "/Users/$(id -un)" NFSHomeDirectory 2>/dev/null | sed -n 's/^NFSHomeDirectory: //p'
+    else
+        getent passwd "$(id -un)" 2>/dev/null | cut -d: -f6
+    fi
 }
 if [[ "$SCRATCH" == "1" ]]; then
     REAL_HOME_P="$(cd "$(passwd_home)" 2>/dev/null && pwd -P || true)"
@@ -101,7 +109,11 @@ if [[ "$SCRATCH" == "1" ]]; then
         warn "KLUG_SCRATCH=1 needs a scratch HOME, and HOME=$HOME is your real home (or it could not be told): nothing done"
         exit 1
     fi
-    info "KLUG_SCRATCH=1: scratch install into HOME=$HOME (ad-hoc signing)"
+    if [[ "$OS" == "Darwin" ]]; then
+        info "KLUG_SCRATCH=1: scratch install into HOME=$HOME (ad-hoc signing)"
+    else
+        info "KLUG_SCRATCH=1: scratch install into HOME=$HOME"
+    fi
 fi
 
 PREFIX="${PREFIX:-$HOME/.local}"
@@ -129,6 +141,10 @@ if [[ "$MODE" == "uninstall" ]]; then
     if [[ -e "/Library/LaunchDaemons/local.earwig.ChmodBPF.plist" || -e "/Library/Application Support/earwig" ]]; then
         warn "packet capture is still set up under /Library (it needs sudo to remove):"
         warn "    ./klug admin earwig --undo   (before uninstalling), or: earwig uninstall"
+    fi
+    if [[ -e "/usr/local/lib/earwig" ]]; then
+        warn "packet capture's helper is still in /usr/local/lib/earwig (it needs sudo to remove):"
+        warn "    ./klug admin earwig --undo   (before uninstalling), or: sudo rm -r /usr/local/lib/earwig"
     fi
     echo "earwig's folder is kept: $DATA_DIR (its CA included); remove it for a clean slate."
     exit 0
@@ -177,7 +193,9 @@ trap on_exit EXIT
 # signature the same as the other products'; ad hoc is fine. Never a new
 # certificate; never the real identity in a scratch run.
 IDENTITY=""
-if [[ "${EARWIG_SKIP_CODESIGN:-0}" == "1" ]]; then
+if [[ "$OS" != "Darwin" ]]; then
+    :   # Linux: nothing is signed.
+elif [[ "${EARWIG_SKIP_CODESIGN:-0}" == "1" ]]; then
     info "EARWIG_SKIP_CODESIGN=1: not signing"
 elif [[ "$SCRATCH" == "1" ]]; then
     IDENTITY="-"
@@ -194,14 +212,22 @@ SOURCE_BIN=""
 if [[ -n "${EARWIG_BIN:-}" ]]; then
     [[ -x "$EARWIG_BIN" ]] || fail "EARWIG_BIN=$EARWIG_BIN is not an executable"
     SOURCE_BIN="$EARWIG_BIN"
-    info "using the binary at $SOURCE_BIN (its interposer is signed as it was built)"
+    if [[ "$OS" == "Darwin" ]]; then
+        info "using the binary at $SOURCE_BIN (its interposer is signed as it was built)"
+    else
+        info "using the binary at $SOURCE_BIN"
+    fi
 elif [[ "${SKIP_BUILD:-0}" == "1" && -x target/release/earwig ]]; then
     SOURCE_BIN="target/release/earwig"
     info "SKIP_BUILD=1: reusing $SOURCE_BIN"
 else
     command -v cargo >/dev/null 2>&1 || fail "cargo not found (or pass EARWIG_BIN=<path>)"
-    command -v clang >/dev/null 2>&1 || command -v "${EARWIG_CLANG:-clang}" >/dev/null 2>&1 \
-        || warn "no clang: this build has no interposer (requests of programs started under earwig need capture, the tap or the proxy). xcode-select --install adds it."
+    if [[ "$OS" == "Darwin" ]]; then
+        command -v clang >/dev/null 2>&1 || command -v "${EARWIG_CLANG:-clang}" >/dev/null 2>&1 \
+            || warn "no clang: this build has no interposer (requests of programs started under earwig need capture, the tap or the proxy). xcode-select --install adds it."
+    elif ! { ldconfig -p 2>/dev/null | grep -q 'libpcap\.so'; } && ! ls /usr/lib/libpcap.so /usr/lib/*/libpcap.so /usr/lib64/libpcap.so >/dev/null 2>&1; then
+        warn "libpcap not found: the build needs it (Arch: sudo pacman -S libpcap; Debian/Ubuntu: sudo apt install libpcap-dev)"
+    fi
     info "building earwig (release; a few minutes the first time)…"
     EARWIG_SIGN_IDENTITY="$IDENTITY" cargo build --locked --release -p earwig
     SOURCE_BIN="target/release/earwig"

@@ -486,6 +486,13 @@ enum Cmd {
 }
 
 fn main() {
+    // Linux: started as the capture helper (the copy `earwig install` gave
+    // the raw-socket capability), this binary only reads packets for the
+    // earwig that started it, and does nothing else.
+    if earwig_core::capture_helper::is_helper_exe() {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        std::process::exit(earwig_core::capture_helper::helper_main(&args));
+    }
     // While there is one thread: a launcher's pipe (`detach.rs`).
     earwig::detach::take_handed_pipe();
     let cli = Cli::parse();

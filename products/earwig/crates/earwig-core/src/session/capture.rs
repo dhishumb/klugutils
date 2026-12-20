@@ -192,9 +192,199 @@ pub(crate) fn pump<T: pcap::Activated + ?Sized>(
     }
 }
 
+/// The loopback interface's name.
+const LOOPBACK: &str = if cfg!(target_os = "linux") {
+    "lo"
+} else {
+    "lo0"
+};
+
+/// Linux: one capture helper (see [`crate::capture_helper`]) reading one
+/// interface, its packets read from its standard output.
+#[cfg(target_os = "linux")]
+mod helper {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::{Child, ChildStdout, Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use super::{Attribute, Hub, Tracker, apply, lock};
+    use crate::capture::Pipeline;
+    use crate::capture_helper::{Decoder, parse_header};
+    use crate::model::now_ms;
+    use crate::net::packet::LinkType;
+
+    pub(super) struct Helper {
+        child: Child,
+        out: ChildStdout,
+        link: LinkType,
+        /// Bytes after the header line, read with it.
+        rest: Vec<u8>,
+    }
+
+    /// Wait up to `ms` for `fd` to be readable. `false` on timeout.
+    fn readable(fd: i32, ms: i32) -> bool {
+        let mut p = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        unsafe { libc::poll(&mut p, 1, ms) > 0 }
+    }
+
+    /// The helper's own words, once it has exited.
+    fn complaint(child: &mut Child) -> String {
+        let mut err = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut err);
+        }
+        let line = err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| l.strip_prefix("earwig-capture: ").unwrap_or(l).to_string());
+        line.unwrap_or_else(|| "the capture helper stopped".to_string())
+    }
+
+    fn stop(child: &mut Child) {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Start the helper on `dev` and read its header (5 s at most).
+    pub(super) fn spawn(dev: &str) -> Result<Helper, String> {
+        let mut child = Command::new(crate::install::HELPER)
+            .arg(dev)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("cannot start the capture helper: {e}"))?;
+        let Some(mut out) = child.stdout.take() else {
+            stop(&mut child);
+            return Err("the capture helper has no output".into());
+        };
+        let fd = out.as_raw_fd();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut head = Vec::new();
+        let mut buf = [0u8; 4096];
+        let nl = loop {
+            if let Some(i) = head.iter().position(|b| *b == b'\n') {
+                break i;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() || head.len() > 256 {
+                stop(&mut child);
+                return Err("the capture helper did not start".into());
+            }
+            if !readable(fd, left.as_millis().min(500) as i32) {
+                continue;
+            }
+            match out.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = child.wait();
+                    return Err(complaint(&mut child));
+                }
+                Ok(n) => head.extend_from_slice(&buf[..n]),
+            }
+        };
+        let line = String::from_utf8_lossy(&head[..=nl]).into_owned();
+        let dlt = match parse_header(&line) {
+            Ok(d) => d,
+            Err(e) => {
+                stop(&mut child);
+                return Err(e);
+            }
+        };
+        let Some(link) = LinkType::from_dlt(dlt) else {
+            stop(&mut child);
+            return Err(format!("unsupported link type {dlt}"));
+        };
+        Ok(Helper {
+            child,
+            out,
+            link,
+            rest: head[nl + 1..].to_vec(),
+        })
+    }
+
+    impl Drop for Helper {
+        fn drop(&mut self) {
+            stop(&mut self.child);
+        }
+    }
+
+    /// Read packets from the helper until `stop` says so or it ends.
+    pub(super) fn pump(
+        h: &mut Helper,
+        pipeline: &Mutex<Pipeline>,
+        attr: &mut dyn Attribute,
+        hub: &Hub,
+        tracker: &Mutex<Tracker>,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
+        let fd = h.out.as_raw_fd();
+        let mut dec = Decoder::new();
+        dec.push(&std::mem::take(&mut h.rest));
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            {
+                let mut pl = lock(pipeline);
+                while let Some((ts, data)) = dec.next_frame()? {
+                    pl.packet(ts, h.link, data, attr);
+                }
+                let outputs = pl.drain();
+                drop(pl);
+                apply(hub, tracker, outputs);
+            }
+            if stop() {
+                return Ok(());
+            }
+            if !readable(fd, 200) {
+                let outputs = {
+                    let mut pl = lock(pipeline);
+                    pl.tick(now_ms());
+                    pl.drain()
+                };
+                apply(hub, tracker, outputs);
+                continue;
+            }
+            match h.out.read(&mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = h.child.wait();
+                    return Err(complaint(&mut h.child));
+                }
+                Ok(n) => dec.push(&buf[..n]),
+            }
+        }
+    }
+}
+
+/// How one interface is read: libpcap in this process, or (Linux) the
+/// capture helper.
+enum Source {
+    Pcap(pcap::Capture<pcap::Active>),
+    #[cfg(target_os = "linux")]
+    Helper(helper::Helper),
+}
+
+/// Open `dev` the way this machine allows: in this process when it may
+/// capture, else through the capture helper (Linux).
+fn open_source(device: &str) -> Result<Source, String> {
+    #[cfg(target_os = "linux")]
+    if !platform::self_can_capture() && platform::helper_usable() {
+        return helper::spawn(device).map(Source::Helper);
+    }
+    open(device).map(Source::Pcap)
+}
+
 fn open(device: &str) -> Result<pcap::Capture<pcap::Active>, String> {
     let mut cap = pcap::Capture::from_device(device)
         .map_err(|e| e.to_string())?
+        .promisc(false)
         .immediate_mode(true)
         .snaplen(65_535)
         .buffer_size(4 << 20)
@@ -215,7 +405,7 @@ pub(crate) fn start(
     ids: Arc<AtomicU64>,
     opts: PipelineOptions,
 ) -> Option<Finisher> {
-    let mut devices = vec!["lo0".to_string()];
+    let mut devices = vec![LOOPBACK.to_string()];
     if let Some(d) = platform::default_interface()
         && !devices.contains(&d)
     {
@@ -226,7 +416,7 @@ pub(crate) fn start(
     let mut threads: Vec<JoinHandle<()>> = Vec::new();
     let mut opened = Vec::new();
     for dev in devices {
-        let mut cap = match open(&dev) {
+        let mut source = match open_source(&dev) {
             Ok(c) => c,
             Err(e) => {
                 hub.notice(
@@ -251,7 +441,14 @@ pub(crate) fn start(
                 let mut attr =
                     LiveAttr::new(Arc::clone(&hub2), Arc::clone(&tracker2), lookup, true);
                 let stop = || done2.load(Ordering::Acquire) || hub2.stopping();
-                if let Err(e) = pump(&mut cap, &pipeline2, &mut attr, &hub2, &tracker2, &stop) {
+                let res = match &mut source {
+                    Source::Pcap(cap) => pump(cap, &pipeline2, &mut attr, &hub2, &tracker2, &stop),
+                    #[cfg(target_os = "linux")]
+                    Source::Helper(h) => {
+                        helper::pump(h, &pipeline2, &mut attr, &hub2, &tracker2, &stop)
+                    }
+                };
+                if let Err(e) = res {
                     hub2.notice(
                         NoticeLevel::Warn,
                         format!("packet capture on {dev} stopped: {e}"),

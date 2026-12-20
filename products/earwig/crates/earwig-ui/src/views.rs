@@ -1674,7 +1674,9 @@ impl SessionView {
         let attached = !info.launched && self.recorded.is_none();
         let mut action = None;
         if attached && let Some(o) = self.overview.latest(&self.session).cloned() {
-            let mut unified = live.then(|| self.session.unified_log_running());
+            // The unified log is macOS's: no checkbox for it elsewhere.
+            let mut unified =
+                (live && cfg!(target_os = "macos")).then(|| self.session.unified_log_running());
             let before = unified;
             action = logs_explainer(ui, &o, !self.logs.is_empty(), live, &mut unified);
             if unified != before {

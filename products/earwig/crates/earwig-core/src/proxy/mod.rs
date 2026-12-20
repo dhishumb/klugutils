@@ -249,8 +249,36 @@ pub fn env_vars(addr: SocketAddr, ca_cert: &Path, bundle: &Path) -> Vec<(String,
 }
 
 /// What to run, yourself, to trust earwig's CA for the whole user
-/// account (and how to undo it). earwig never runs these.
+/// account (and how to undo it). earwig never runs these. On Linux there
+/// is no per-user trust store to point at: it says so, and that the CA
+/// stays in the environment of what earwig starts and the shells that
+/// opted in.
 pub fn trust_instructions(ca_cert: &Path, common_name: Option<&str>) -> String {
+    if cfg!(target_os = "linux") {
+        linux_trust_instructions(ca_cert)
+    } else {
+        macos_trust_instructions(ca_cert, common_name)
+    }
+}
+
+/// Linux's words: system trust stays as it is.
+pub fn linux_trust_instructions(ca_cert: &Path) -> String {
+    let cert = ca_cert.display();
+    format!(
+        "earwig does not change system trust, on Linux or anywhere. `earwig run --proxy -- <cmd>`\n\
+         needs none: it gives only that process the CA ({cert})\n\
+         through environment variables, and \"HTTPS proxy for my shells\" gives it to the\n\
+         shells that opted in, the same way.\n\
+         \n\
+         Linux keeps one trust store for the whole machine (every user), so earwig\n\
+         gives no command for it: apps that ignore those variables are not decrypted.\n\
+         \n\
+         `earwig proxy ca --remove` deletes the CA files (a new CA is made on next use).\n"
+    )
+}
+
+/// macOS's words: the login keychain, and how to undo it.
+pub fn macos_trust_instructions(ca_cert: &Path, common_name: Option<&str>) -> String {
     let cert = ca_cert.display();
     let name = common_name.unwrap_or("earwig local CA");
     format!(
@@ -312,12 +340,29 @@ mod helper_tests {
         assert!(get("NO_PROXY").unwrap().contains("127.0.0.1"));
         // Never the key.
         assert!(v.iter().all(|(_, x)| !x.contains("key")));
-        let t = trust_instructions(
+        let t = macos_trust_instructions(
             Path::new("/ca/earwig-ca.pem"),
             Some("earwig local CA (box)"),
         );
         assert!(t.contains("add-trusted-cert") && t.contains("remove-trusted-cert"));
         assert!(t.contains("does not change system trust"));
+        // Linux: no command that changes trust at all.
+        let l = linux_trust_instructions(Path::new("/ca/earwig-ca.pem"));
+        assert!(l.contains("does not change system trust") && l.contains("/ca/earwig-ca.pem"));
+        for cmd in [
+            "security",
+            "update-ca-certificates",
+            "trust anchor",
+            "update-ca-trust",
+            "sudo",
+        ] {
+            assert!(!l.contains(cmd), "{cmd}");
+        }
+        let here = trust_instructions(Path::new("/ca/earwig-ca.pem"), None);
+        assert_eq!(
+            here.contains("add-trusted-cert"),
+            !cfg!(target_os = "linux")
+        );
     }
 
     #[test]

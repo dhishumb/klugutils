@@ -3,7 +3,7 @@
 //! end them cleanly, `run` takes its program and everything it started
 //! down with it, and `--export` / the export file is still written and
 //! parses. `stream` and `export` never touch the process they watch.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;

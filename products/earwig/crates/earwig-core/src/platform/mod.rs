@@ -2,8 +2,10 @@
 //! runs a system tool lives under here; the rest of the crate sees plain
 //! data.
 //!
-//! macOS is the supported platform. Other platforms compile against a stub
-//! that reports nothing, so the SDK's types and parsers stay usable.
+//! macOS (`macos.rs`, `proc_macos.rs`) and Linux (`linux.rs`,
+//! `proc_linux.rs`, reading `/proc` through the pure readers in
+//! [`procfs`]) are real. Other platforms compile against a stub that
+//! reports nothing, so the SDK's types and parsers stay usable.
 
 use std::io::Read;
 use std::net::IpAddr;
@@ -15,6 +17,9 @@ use std::time::{Duration, Instant};
 use crate::parse::NettopSocket;
 
 pub const NETTOP: &str = "/usr/bin/nettop";
+/// Whether this platform has `nettop` (per-socket byte counts). Linux
+/// has no counterpart: its sockets come from `/proc`, without bytes.
+pub const HAS_NETTOP: bool = cfg!(target_os = "macos");
 pub const LOG: &str = "/usr/bin/log";
 pub const LSOF: &str = "/usr/sbin/lsof";
 /// Stack sampler (profiling).
@@ -182,14 +187,18 @@ pub struct OpenFile {
     pub writable: bool,
 }
 
-/// Whether the BPF devices packet capture needs can be opened.
+/// Whether packet capture can open what it needs: on macOS the BPF
+/// devices; on Linux a raw packet socket, here or through the capture
+/// helper (`install::HELPER`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BpfProbe {
-    /// This device opened for reading.
+    /// This device opened for reading (Linux: how capture runs, the
+    /// helper's path or this process itself).
     Readable(String),
     /// Every device is in use by other captures, but none refused access.
     Busy,
-    /// The devices exist and this user may not open them.
+    /// The devices exist and this user may not open them (Linux: no
+    /// raw-socket capability here and no usable capture helper).
     Denied,
     /// No `/dev/bpf*` devices.
     NoDevices,
@@ -200,14 +209,21 @@ pub enum BpfProbe {
 /// Sockets of some processes, as observed by one poll.
 pub type Sockets = Vec<NettopSocket>;
 
+pub mod procfs;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod other;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use other::*;
 
 // Process details for the Overview tab, `earwig info` and restart.
@@ -215,9 +231,13 @@ pub use other::*;
 mod proc_macos;
 #[cfg(target_os = "macos")]
 pub use proc_macos::*;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+mod proc_linux;
+#[cfg(target_os = "linux")]
+pub use proc_linux::*;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod proc_other;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use proc_other::*;
 
 /// Resource figures of one process at one moment (see

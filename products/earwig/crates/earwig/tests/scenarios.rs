@@ -15,7 +15,7 @@
 //!   window lives on in its own session (the test stand-in, no window on
 //!   the screen); `--foreground` and a start with no terminal keep it
 //!   attached; a window that cannot open still says so in the terminal.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -77,7 +77,9 @@ fn old_folder(s: &Scratch) -> PathBuf {
     old
 }
 
+// 0.1.0 was macOS only, and so is its folder's move (`datadir.rs`).
 #[test]
+#[cfg(target_os = "macos")]
 fn the_old_folder_moves_on_first_start_and_its_ca_is_the_same() {
     let s = scratch("move");
     let old = old_folder(&s);
@@ -112,6 +114,7 @@ fn the_old_folder_moves_on_first_start_and_its_ca_is_the_same() {
 }
 
 #[test]
+#[cfg(target_os = "macos")]
 fn both_folders_keep_the_new_ones_and_say_so_once() {
     let s = scratch("both");
     let old = old_folder(&s);
@@ -164,7 +167,10 @@ fn a_broken_environment_never_panics_or_loses_the_old_folder() {
     klug_scenario::scratch::set_mode(&s.path("klug"), 0o500);
     let o = earwig(&s, &["proxy", "status"]);
     klug_scenario::scratch::set_mode(&s.path("klug"), 0o700);
-    assert!(text(&o.stderr).contains("not moved"), "{}", text(&o.stderr));
+    // Only macOS has an old folder to move (0.1.0 was macOS only).
+    if cfg!(target_os = "macos") {
+        assert!(text(&o.stderr).contains("not moved"), "{}", text(&o.stderr));
+    }
     assert!(old.join("ca/earwig-ca-key.pem").exists());
     s.finish();
 }

@@ -1,12 +1,20 @@
 //! Earwig's two steps after its install, and `klug admin earwig [--undo]`,
-//! the one step on a Mac that needs an administrator. Also the
-//! capture-mode line `status` and `doctor` show for Earwig.
+//! the one step that needs an administrator. Also the capture-mode line
+//! `status` and `doctor` show for Earwig.
 //!
 //! Earwig works without privileges ("reduced mode"). Packet capture for
-//! programs it did not start needs read access to `/dev/bpf*`, which its own
-//! `earwig install` gives once through `sudo`: an `access_bpf` group with
-//! the user in it, a boot script and a LaunchDaemon under `/Library`
-//! (klug.toml `system`). `klug admin earwig`:
+//! programs it did not start needs what its own `earwig install` gives once
+//! through `sudo` (klug.toml `system`, each OS its own paths):
+//!
+//! - macOS: read access to `/dev/bpf*`: an `access_bpf` group with the user
+//!   in it, a boot script and a LaunchDaemon under `/Library`;
+//! - Linux: a raw socket: a root-owned copy of earwig with `cap_net_raw`
+//!   only, that only the user's group may run, under
+//!   `/usr/local/lib/earwig/` (a capability on `~/.local/bin/earwig` itself
+//!   would be lost at every update's swap; the copy survives updates, so an
+//!   update never asks again).
+//!
+//! `klug admin earwig`:
 //!
 //! 1. asks the installed earwig what is set up (`earwig install --status
 //!    --json`, no sudo, bounded);
@@ -141,8 +149,12 @@ pub fn parse_status(text: &str) -> Capture {
     };
     let install = &v["install"];
     let facts = &install["facts"];
-    let older = facts["boot_script_installed"].as_bool() == Some(true)
-        && facts["boot_script_current"].as_bool() == Some(false);
+    // macOS: earwig's boot script differs; Linux: its capture helper does.
+    let differs = |installed: &str, current: &str| {
+        facts[installed].as_bool() == Some(true) && facts[current].as_bool() == Some(false)
+    };
+    let older = differs("boot_script_installed", "boot_script_current")
+        || differs("helper_installed", "helper_current");
     match install["state"].as_str() {
         Some("ready") if older => Capture::Older,
         Some("ready") => Capture::On,
@@ -227,12 +239,11 @@ fn stdout_of(ctx: &Ctx, bin: &Path, args: &[&str], limit: Duration) -> Result<(b
     output_of(ctx, bin, args, limit).map(|(ok, out, _)| (ok, out))
 }
 
-/// Earwig's capture state on this Mac; None where there is no question to
-/// ask (not macOS, no earwig tenant, earwig not installed).
+/// Earwig's capture state on this machine; None where there is no
+/// question to ask (not macOS or Linux, no earwig tenant, earwig not
+/// installed).
 pub fn capture(ctx: &Ctx, m: &Manifest) -> Option<Capture> {
-    if ctx.os != "macos" {
-        return None;
-    }
+    words(ctx)?;
     let bin = earwig_bin(ctx, m)?;
     Some(
         match stdout_of(ctx, &bin, &["install", "--status", "--json"], ASK_LIMIT) {
@@ -350,15 +361,16 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     }
     let m = Manifest::load(&ctx.repo)?;
     let t = m.get(TENANT)?;
-    if ctx.os != "macos" {
+    let Some(say) = words(ctx) else {
         writeln!(
             out,
-            "klug admin earwig: packet capture is set up on macOS only; nothing to do on {}",
+            "klug admin earwig: packet capture is set up on macOS and Linux only; nothing to do on {}",
             ctx.os
         )
         .map_err(w)?;
         return Ok(1);
-    }
+    };
+    let system = t.system_here(&ctx.os);
     let Some(bin) = earwig_bin(ctx, &m) else {
         writeln!(
             out,
@@ -372,8 +384,7 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     // 1. What is set up now.
     let before = capture(ctx, &m).unwrap_or(Capture::Unknown("no answer".to_string()));
     writeln!(out, "earwig: {}", before.line()).map_err(w)?;
-    let present: Vec<&String> = t
-        .system
+    let present: Vec<&&String> = system
         .iter()
         .filter(|p| Path::new(p).symlink_metadata().is_ok())
         .collect();
@@ -384,7 +395,8 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
     if undo && present.is_empty() && before == Capture::Off {
         writeln!(
             out,
-            "klug admin earwig --undo: nothing of earwig's is under /Library; nothing to undo"
+            "klug admin earwig --undo: nothing of earwig's is under {}; nothing to undo",
+            say.root
         )
         .map_err(w)?;
         return Ok(0);
@@ -429,16 +441,9 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
             "This takes back what `klug admin earwig` set up, as root (sudo, your password once):"
         )
         .map_err(w)?;
-        writeln!(
-            out,
-            "  the launchd job and boot script under /Library, your access_bpf membership, and the access_bpf group if earwig made it"
-        )
-        .map_err(w)?;
-        writeln!(
-            out,
-            "  (Wireshark's ChmodBPF, if installed, keeps the group and /dev/bpf*). The shell integration block is not touched:"
-        )
-        .map_err(w)?;
+        for l in say.undo {
+            writeln!(out, "  {l}").map_err(w)?;
+        }
         writeln!(out, "  `earwig uninstall --shell-only` removes it.").map_err(w)?;
     } else {
         writeln!(
@@ -446,19 +451,11 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
             "This lets you capture packets without sudo, for programs earwig did not start. As root (sudo, your password once):"
         )
         .map_err(w)?;
-        writeln!(
-            out,
-            "  an access_bpf group (Wireshark's, if it is there) with you in it, read access to /dev/bpf* for that group at every boot:"
-        )
-        .map_err(w)?;
-        for p in &t.system {
+        writeln!(out, "  {}", say.admin_gives).map_err(w)?;
+        for p in &system {
             writeln!(out, "    {p}").map_err(w)?;
         }
-        writeln!(
-            out,
-            "  It takes effect after you log out and back in. `./klug admin earwig --undo` takes it back."
-        )
-        .map_err(w)?;
+        writeln!(out, "  {}", say.admin_when).map_err(w)?;
     }
     writeln!(out, "\nThe script (from `{shown_bin} {}`):", args.join(" ")).map_err(w)?;
     writeln!(out, "-----").map_err(w)?;
@@ -566,14 +563,68 @@ fn machine_value(reg: &crate::registry::Registry, key: &str) -> Result<Option<St
     Ok(reg.machine(key)?.filter(|v| !v.is_empty()))
 }
 
+/// What `klug admin earwig` and the step after an install say about the
+/// administrator step, per OS.
+struct Words {
+    /// Where its `system` paths live, for "nothing ... under {root}".
+    root: &'static str,
+    /// The step after an install, capture off.
+    off: &'static str,
+    /// The step after an install, set up by an older Earwig.
+    older: &'static str,
+    /// What the script sets up (the line before the paths).
+    gives: &'static str,
+    /// `klug admin earwig`: what it changes, before the paths.
+    admin_gives: &'static str,
+    /// `klug admin earwig`: after the paths.
+    admin_when: &'static str,
+    /// `klug admin earwig --undo`: what it takes back.
+    undo: [&'static str; 2],
+}
+
+const MACOS_WORDS: Words = Words {
+    root: "/Library",
+    off: "packet capture, for programs earwig did not start, needs read access to /dev/bpf*, which macOS gives only to root. So, once, as root:",
+    older: "packet capture was set up by an older Earwig; its boot job is brought up to date, as root:",
+    gives: "an access_bpf group with you in it, and a job that lets that group read /dev/bpf* at every boot:",
+    admin_gives: "an access_bpf group (Wireshark's, if it is there) with you in it, read access to /dev/bpf* for that group at every boot:",
+    admin_when: "It takes effect after you log out and back in. `./klug admin earwig --undo` takes it back.",
+    undo: [
+        "the launchd job and boot script under /Library, your access_bpf membership, and the access_bpf group if earwig made it",
+        "(Wireshark's ChmodBPF, if installed, keeps the group and /dev/bpf*). The shell integration block is not touched:",
+    ],
+};
+
+const LINUX_WORDS: Words = Words {
+    root: "/usr/local/lib/earwig",
+    off: "packet capture, for programs earwig did not start, needs a raw socket, which Linux gives only to root or to a program with the cap_net_raw capability. So, once, as root:",
+    older: "packet capture was set up by an older Earwig; its capture helper is brought up to date, as root:",
+    gives: "a copy of earwig that may open raw sockets (cap_net_raw, nothing else), runnable by your group only; updates keep it:",
+    admin_gives: "a root-owned copy of earwig with the raw-socket capability (cap_net_raw, nothing else) that only your group may run; earwig starts it to read packets:",
+    admin_when: "It takes effect at once (attach again); updates keep it. `./klug admin earwig --undo` takes it back.",
+    undo: [
+        "the capture helper and its version stamp under /usr/local/lib/earwig, and that folder",
+        "(nothing else of the system changes: no group, no trust store). The shell integration block is not touched:",
+    ],
+};
+
+/// This OS's words; None where Earwig has no administrator step.
+fn words(ctx: &Ctx) -> Option<&'static Words> {
+    match ctx.os.as_str() {
+        "macos" => Some(&MACOS_WORDS),
+        "linux" => Some(&LINUX_WORDS),
+        _ => None,
+    }
+}
+
 /// What the ending lists when capture is left to do.
 const CAPTURE_NEED: &str =
     "earwig packet capture: `./klug admin earwig` at a terminal (your password, once)";
 
 /// The installed earwig when [`after_install`] has something to look at:
-/// macOS, Earwig among `tenants`, and installed.
+/// macOS or Linux, Earwig among `tenants`, and installed.
 fn after_install_bin(ctx: &Ctx, m: &Manifest, tenants: &[String]) -> Option<PathBuf> {
-    if ctx.os != "macos" || !tenants.iter().any(|s| s == TENANT) {
+    if words(ctx).is_none() || !tenants.iter().any(|s| s == TENANT) {
         return None;
     }
     earwig_bin(ctx, m)
@@ -602,7 +653,7 @@ pub fn after_install_applies(
 }
 
 /// After setup, update or install with Earwig among `tenants` and
-/// installed (macOS): the shell integration, then packet capture, each by
+/// installed (macOS or Linux): the shell integration, then packet capture, each by
 /// default and each only when it is not set up yet (see the module's
 /// documentation). Never fails the run: what could not be done is one line
 /// with the command that does it.
@@ -703,6 +754,9 @@ fn admin_step(
 ) -> Result<()> {
     let say = |out: &mut dyn Write, s: &str| writeln!(out, "  earwig: {s}").map_err(w);
     let need = || ctx.run.borrow_mut().need(CAPTURE_NEED);
+    let Some(words) = words(ctx) else {
+        return Ok(());
+    };
     let before = capture(ctx, m).unwrap_or(Capture::Unknown("no answer".to_string()));
     let opening = match &before {
         Capture::On => {
@@ -722,9 +776,11 @@ fn admin_step(
                 &format!("packet capture: cannot tell ({why}); `./klug admin earwig` says more"),
             );
         }
-        Capture::Off => "packet capture, for programs earwig did not start, needs read access to /dev/bpf*, which macOS gives only to root. So, once, as root:".to_string(),
-        Capture::Older => "packet capture was set up by an older Earwig; its boot job is brought up to date, as root:".to_string(),
-        Capture::Partial(s) => format!("packet capture is partly set up ({s}); the rest is done, as root:"),
+        Capture::Off => words.off.to_string(),
+        Capture::Older => words.older.to_string(),
+        Capture::Partial(s) => {
+            format!("packet capture is partly set up ({s}); the rest is done, as root:")
+        }
     };
     if !on {
         if auto.admin == Some(false) || machine_value(reg, HINT_KEY)?.is_none() {
@@ -771,13 +827,9 @@ fn admin_step(
         }
     };
     say(out, &opening)?;
-    writeln!(
-        out,
-        "    an access_bpf group with you in it, and a job that lets that group read /dev/bpf* at every boot:"
-    )
-    .map_err(w)?;
+    writeln!(out, "    {}", words.gives).map_err(w)?;
     if let Ok(t) = m.get(TENANT) {
-        for p in &t.system {
+        for p in t.system_here(&ctx.os) {
             writeln!(out, "      {p}").map_err(w)?;
         }
     }
@@ -859,5 +911,16 @@ mod tests {
         let old = r#"{"install":{"state":"ready","facts":{"boot_script_installed":true}}}"#;
         assert_eq!(parse_status(old), Capture::On);
         assert!(Capture::Off.line().contains("./klug admin earwig"));
+        // Linux: an older capture helper is "older"; one that is current, "on".
+        let linux = |installed: bool, current: bool| {
+            serde_json::json!({"install": {"state": "ready", "facts": {
+                "os": "linux", "helper_installed": installed, "helper_current": current,
+            }}})
+            .to_string()
+        };
+        assert_eq!(parse_status(&linux(true, false)), Capture::Older);
+        assert_eq!(parse_status(&linux(true, true)), Capture::On);
+        // Capable by itself (root), no helper: on, not older.
+        assert_eq!(parse_status(&linux(false, false)), Capture::On);
     }
 }

@@ -281,8 +281,13 @@ pub fn shell_proxy_panel(ui: &mut Ui, p: &ShellProxyPanel<'_>) -> Option<ShellPr
         .show(ui, |ui| {
             small(
                 ui,
-                "Only commands started from a set-up shell while the proxy runs are decrypted, \
-                 not apps already running or opened from the Finder or Dock.",
+                if cfg!(target_os = "macos") {
+                    "Only commands started from a set-up shell while the proxy runs are decrypted, \
+                     not apps already running or opened from the Finder or Dock."
+                } else {
+                    "Only commands started from a set-up shell while the proxy runs are decrypted, \
+                     not apps already running or opened from the desktop's menus."
+                },
                 None,
             );
             small(

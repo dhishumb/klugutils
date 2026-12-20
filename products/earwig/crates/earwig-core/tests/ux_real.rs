@@ -2,7 +2,7 @@
 //! pseudo-terminal (as when run from Terminal), then attached to, tapped
 //! and restarted under earwig. Only processes this test starts are
 //! stopped.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -110,8 +110,19 @@ fn start_server() -> Option<Fixture> {
     .unwrap();
     let port = free_port();
     // `script` gives the server a pseudo-terminal, as Terminal would.
-    let script = Command::new("/usr/bin/script")
-        .args(["-q", "/dev/null", python, "server.py", &port.to_string()])
+    let mut script = Command::new("/usr/bin/script");
+    if cfg!(target_os = "linux") {
+        // util-linux: the command is one string after -c, the file last.
+        script.args([
+            "-q",
+            "-c",
+            &format!("exec {python} server.py {port}"),
+            "/dev/null",
+        ]);
+    } else {
+        script.args(["-q", "/dev/null", python, "server.py", &port.to_string()]);
+    }
+    let script = script
         .current_dir(&dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -154,7 +165,12 @@ fn attach_overview_tap_and_restart_a_server_in_a_terminal() {
         "{:?}",
         o.process.stdout
     );
-    assert!(o.process.tty.as_deref().unwrap().starts_with("/dev/ttys"));
+    // A pseudo-terminal: /dev/ttysNNN on macOS, /dev/pts/N on Linux.
+    let tty = o.process.tty.as_deref().unwrap();
+    assert!(
+        tty.starts_with("/dev/ttys") || tty.starts_with("/dev/pts/"),
+        "{tty}"
+    );
     let rt = o.code.runtime.as_ref().unwrap();
     assert_eq!(rt.kind, RuntimeKind::Python);
     // The project is named after its folder, as in the listener list;

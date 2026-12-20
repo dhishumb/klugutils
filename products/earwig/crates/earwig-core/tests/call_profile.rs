@@ -13,7 +13,7 @@
 //! `EARWIG_CALL_PROFILE_EXPORT=<file>` also writes the session to that
 //! file (how `earwig-ui`'s recorded fixture was made).
 
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::io::{Read, Write};
 use std::net::TcpStream;

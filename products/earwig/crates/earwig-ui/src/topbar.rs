@@ -13,7 +13,11 @@ pub enum TopAction {
 }
 
 /// The Settings button's accessible name and tooltip.
-pub const SETTINGS_TIP: &str = "Settings (⌘,)";
+pub const SETTINGS_TIP: &str = if cfg!(target_os = "macos") {
+    "Settings (⌘,)"
+} else {
+    "Settings (ctrl+,)"
+};
 /// The Help button's tooltip.
 pub const HELP_TIP: &str = "Help: keys, commands, what earwig can see (?)";
 

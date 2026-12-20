@@ -635,6 +635,8 @@ pub fn install_facts(user: Option<&str>) -> crate::install::InstallFacts {
         devices_group_readable,
         bpf_readable: crate::install::probe_ok(&bpf_probe()),
         user,
+        os: "macos".into(),
+        ..Default::default()
     }
 }
 

@@ -77,6 +77,7 @@ pub mod aws;
 pub mod aws_ranges;
 pub mod body;
 pub mod caps;
+pub mod capture_helper;
 pub mod config;
 pub mod datadir;
 // Driven by the live capture loop, which only exists with `pcap`.
@@ -107,7 +108,7 @@ pub mod summary;
 pub mod table;
 mod tap;
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod soak_tests;
 
 pub use caps::{

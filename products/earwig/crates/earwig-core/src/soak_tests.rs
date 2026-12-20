@@ -29,6 +29,7 @@ const HOUR_MS: u64 = 3_600_000;
 const DAY_MS: u64 = 24 * HOUR_MS;
 
 /// Bytes the allocator has handed out and not had back (every zone).
+#[cfg(target_os = "macos")]
 pub(crate) fn heap_in_use() -> usize {
     #[repr(C)]
     #[derive(Default)]
@@ -45,6 +46,25 @@ pub(crate) fn heap_in_use() -> usize {
     // SAFETY: a null zone sums every zone into `m`, which outlives the call.
     unsafe { malloc_zone_statistics(std::ptr::null_mut(), &mut m) };
     m.size_in_use
+}
+
+/// Bytes the allocator has handed out and not had back: glibc's
+/// `mallinfo2` (2.33 and later), small blocks plus mapped ones.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn heap_in_use() -> usize {
+    // struct mallinfo2: ten size_t, in this order: arena, ordblks,
+    // smblks, hblks, hblkhd, usmblks, fsmblks, uordblks, fordblks,
+    // keepcost.
+    const HBLKHD: usize = 4;
+    const UORDBLKS: usize = 7;
+    #[repr(C)]
+    struct MallInfo2([usize; 10]);
+    unsafe extern "C" {
+        fn mallinfo2() -> MallInfo2;
+    }
+    // SAFETY: mallinfo2 takes nothing and returns ten size_t by value.
+    let m = unsafe { mallinfo2() }.0;
+    m[UORDBLKS] + m[HBLKHD]
 }
 
 fn mb(b: i64) -> String {

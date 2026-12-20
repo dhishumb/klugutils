@@ -252,6 +252,9 @@ impl Session {
         if !self.is_running() {
             return Err(Error::Unavailable("the session is not running".into()));
         }
+        if !super::logs::HAS_UNIFIED_LOG {
+            return Err(Error::Unavailable(super::logs::NO_UNIFIED_LOG.into()));
+        }
         super::logs::start_oslog(&self.hub);
         Ok(())
     }

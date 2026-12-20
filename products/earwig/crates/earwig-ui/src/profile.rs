@@ -899,9 +899,17 @@ impl ProfileView {
                 .width(70.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.runtime, Runtime::Auto, "auto")
-                        .on_hover_text("Node's inspector when available, else /usr/bin/sample");
+                        .on_hover_text(if cfg!(target_os = "linux") {
+                            "Node's inspector when available (native sampling is not available on Linux)"
+                        } else {
+                            "Node's inspector when available, else /usr/bin/sample"
+                        });
                     ui.selectable_value(&mut self.runtime, Runtime::Native, "native")
-                        .on_hover_text("/usr/bin/sample: native frames");
+                        .on_hover_text(if cfg!(target_os = "linux") {
+                            "native frames: not available on Linux (/usr/bin/sample is macOS's)"
+                        } else {
+                            "/usr/bin/sample: native frames"
+                        });
                     ui.selectable_value(&mut self.runtime, Runtime::Node, "node")
                         .on_hover_text("Node inspector only (start node with --inspect)");
                 });

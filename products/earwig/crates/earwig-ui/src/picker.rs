@@ -959,8 +959,10 @@ impl ListenerPicker {
             ui.label(
                 RichText::new(if open {
                     "Open: click to show its tab."
-                } else {
+                } else if cfg!(target_os = "macos") {
                     "Click to open. Cmd- or shift-click to select several."
+                } else {
+                    "Click to open. Ctrl- or shift-click to select several."
                 })
                 .weak()
                 .small(),

@@ -20,7 +20,9 @@ use std::time::{Duration, Instant};
 const RESYNC: Duration = Duration::from_secs(1);
 
 /// What the bar looks like, read from the window. Kept outside the macOS
-/// code so the decision is tested everywhere.
+/// code so the decision is tested everywhere. Elsewhere (Linux) the title
+/// bar is the window manager's and `xx` hides the tab strips only.
+#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TitleBar {
     /// In native fullscreen: AppKit owns the bar.
@@ -33,6 +35,7 @@ pub(crate) struct TitleBar {
     pub bar_hidden: Option<bool>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 impl TitleBar {
     /// Whether the window must change for its bar to be `shown`: any part
     /// that disagrees; never in native fullscreen.

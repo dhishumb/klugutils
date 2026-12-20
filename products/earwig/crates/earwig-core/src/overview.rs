@@ -1373,6 +1373,53 @@ pub fn macho_section(head: &[u8], name: &str) -> Option<(u64, u64)> {
     None
 }
 
+/// File offset and size of a section (`.go.buildinfo`, `.rodata`) in a
+/// 64-bit little-endian ELF (Linux): the header, then the section headers
+/// and their names, read with `read_at(offset, size)` (bounded: at most
+/// 4,096 sections and 1 MB of names). None for anything else.
+pub fn elf_section(read_at: &mut dyn FnMut(u64, u64) -> Vec<u8>, name: &str) -> Option<(u64, u64)> {
+    const SHDR: usize = 64;
+    let h = read_at(0, 64);
+    if h.get(0..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let le16 = |b: &[u8], o: usize| -> Option<u16> {
+        Some(u16::from_le_bytes(b.get(o..o + 2)?.try_into().ok()?))
+    };
+    let le32 = |b: &[u8], o: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(b.get(o..o + 4)?.try_into().ok()?))
+    };
+    let le64 = |b: &[u8], o: usize| -> Option<u64> {
+        Some(u64::from_le_bytes(b.get(o..o + 8)?.try_into().ok()?))
+    };
+    let shoff = le64(&h, 0x28)?;
+    let shentsize = usize::from(le16(&h, 0x3A)?);
+    let shnum = usize::from(le16(&h, 0x3C)?);
+    let shstrndx = usize::from(le16(&h, 0x3E)?);
+    if shentsize < SHDR || shnum == 0 || shnum > 4096 || shstrndx >= shnum {
+        return None;
+    }
+    let table = read_at(shoff, (shnum * shentsize) as u64);
+    // Elf64_Shdr: name u32, type u32, flags u64, addr u64, offset u64,
+    // size u64, ...
+    let header = |i: usize| -> Option<(u32, u64, u64)> {
+        let at = i * shentsize;
+        Some((
+            le32(&table, at)?,
+            le64(&table, at + 24)?,
+            le64(&table, at + 32)?,
+        ))
+    };
+    let (_, str_off, str_size) = header(shstrndx)?;
+    let names = read_at(str_off, str_size.min(1024 * 1024));
+    (0..shnum).find_map(|i| {
+        let (n, off, size) = header(i)?;
+        let start = names.get(n as usize..)?;
+        let end = start.iter().position(|b| *b == 0)?;
+        (&start[..end] == name.as_bytes()).then_some((off, size))
+    })
+}
+
 /// Debug information of a native executable: its own header, a `.dSYM`
 /// next to it, and what a profile will show as a result.
 pub fn symbols_info(exe: &Path, head: &[u8]) -> SymbolsInfo {
@@ -1934,6 +1981,63 @@ mod tests {
         let mut stripped = b.clone();
         stripped[32..36].copy_from_slice(&0u32.to_le_bytes()); // not a segment any more
         let _ = symbols_info(Path::new("/nonexistent/x"), &stripped);
+    }
+
+    /// A minimal ELF: header, `.rodata` holding a Rust marker, the
+    /// section names, and three section headers (null, .rodata,
+    /// .shstrtab).
+    fn tiny_elf() -> Vec<u8> {
+        let rodata = b"..rust_panic..";
+        let names = b"\0.rodata\0.shstrtab\0";
+        let mut b = vec![0u8; 64];
+        b[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+        let rodata_at = b.len() as u64;
+        b.extend_from_slice(rodata);
+        let names_at = b.len() as u64;
+        b.extend_from_slice(names);
+        let shoff = b.len() as u64;
+        b[0x28..0x30].copy_from_slice(&shoff.to_le_bytes());
+        b[0x3A..0x3C].copy_from_slice(&64u16.to_le_bytes());
+        b[0x3C..0x3E].copy_from_slice(&3u16.to_le_bytes());
+        b[0x3E..0x40].copy_from_slice(&2u16.to_le_bytes());
+        for (name, off, size) in [
+            (0u32, 0u64, 0u64),
+            (1, rodata_at, rodata.len() as u64),
+            (9, names_at, names.len() as u64),
+        ] {
+            let mut sh = [0u8; 64];
+            sh[0..4].copy_from_slice(&name.to_le_bytes());
+            sh[24..32].copy_from_slice(&off.to_le_bytes());
+            sh[32..40].copy_from_slice(&size.to_le_bytes());
+            b.extend_from_slice(&sh);
+        }
+        b
+    }
+
+    #[test]
+    fn elf_sections_are_found_by_name_and_junk_is_none() {
+        let b = tiny_elf();
+        let mut read = |off: u64, size: u64| -> Vec<u8> {
+            let s = (off as usize).min(b.len());
+            let e = (off.saturating_add(size) as usize).min(b.len());
+            b[s..e].to_vec()
+        };
+        let (off, size) = elf_section(&mut read, ".rodata").expect(".rodata");
+        assert!(has_rust_markers(&read(off, size)));
+        assert_eq!(elf_section(&mut read, ".go.buildinfo"), None);
+        // Mach-O, scripts and every cut of the ELF: None or a section,
+        // never a panic.
+        let mut script = |_: u64, _: u64| b"#!/bin/sh\n".to_vec();
+        assert_eq!(elf_section(&mut script, ".rodata"), None);
+        for cut in 0..b.len() {
+            let part = &b[..cut];
+            let mut read = |off: u64, size: u64| -> Vec<u8> {
+                let s = (off as usize).min(part.len());
+                let e = (off.saturating_add(size) as usize).min(part.len());
+                part[s..e].to_vec()
+            };
+            let _ = elf_section(&mut read, ".rodata");
+        }
     }
 
     #[test]

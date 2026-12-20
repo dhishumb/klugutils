@@ -199,6 +199,9 @@ pub fn logs_explainer(
     callout(ui, Tone::Info, |ui| {
         let head = where_it_goes(s);
         let why = match s.kind {
+            StreamKind::Terminal if cfg!(target_os = "linux") => {
+                "Linux does not let another program read that."
+            }
             StreamKind::Terminal => "macOS does not let another program read that.",
             StreamKind::Pipe => "earwig cannot read from another program's pipe.",
             _ => "Nothing is left to read.",
@@ -526,6 +529,42 @@ impl CaptureFlow {
             ui.add_space(4.0);
             match self {
                 CaptureFlow::Closed => {}
+                CaptureFlow::Confirm(plan) if !earwig_core::admin::IN_WINDOW => {
+                    // Linux: no prompt of the system's to show; sudo asks
+                    // in a terminal.
+                    ui.label(earwig_core::admin::why_password());
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("What it does (once, as root):").strong());
+                    for line in plan.summary() {
+                        ui.label(format!("  - {line}"));
+                    }
+                    ui.add_space(6.0);
+                    ui.label("In a terminal, run:");
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(earwig_core::admin::TERMINAL_COMMAND)
+                                .monospace()
+                                .strong(),
+                        )
+                        .selectable(true),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "(or `./klug admin earwig` from klugutils). Then attach again to capture packets.",
+                        )
+                        .weak(),
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy the command").clicked() {
+                            ui.ctx()
+                                .copy_text(earwig_core::admin::TERMINAL_COMMAND.to_string());
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                }
                 CaptureFlow::Confirm(plan) => {
                     ui.label(WHY_PASSWORD);
                     ui.add_space(6.0);

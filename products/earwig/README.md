@@ -1,7 +1,7 @@
 # earwig
 
 Watch a local app's connections, traffic, logs, CPU profile and heap on
-macOS. Pick a process listening on a local port (or start one under earwig)
+macOS, and (with less) on Linux: see [Linux](#linux). Pick a process listening on a local port (or start one under earwig)
 and see what it connects to, the HTTP it serves and sends, what it logs,
 where its time goes and how its memory grows, in sortable, filterable
 tables.
@@ -318,6 +318,43 @@ earwig is in **full mode** when it was built with the `pcap` feature (the
 `earwig` binary has it by default) and a BPF device opens. Otherwise it is
 in **reduced mode** and `earwig caps`, the window's header and the Traffic
 tab say what is missing and how to fix it.
+
+## Linux
+
+earwig builds and runs on Linux (X11; x86_64 and aarch64). The build needs
+libpcap (`sudo pacman -S libpcap`, `sudo apt install libpcap-dev`);
+`./klug setup earwig` installs it as on a Mac. What is the same, what Linux
+does its own way, and what is not there:
+
+| | macOS | Linux |
+|---|---|---|
+| Apps and connections | libproc, `nettop`, `lsof` | `/proc` (each process's own network namespace), `lsof` as a fallback |
+| Bytes per connection | `nettop` | not available on Linux |
+| Packet capture | `/dev/bpf*`, read by the `access_bpf` group | a raw socket: as root, or through the capture helper below; loopback is `lo` |
+| Logs | files, programs earwig starts, the unified log | files and programs earwig starts; the unified log is macOS's |
+| Another program's terminal | not readable | not readable either (`:restart` runs it under earwig) |
+| Profiling | `sample`, `heap`, `leaks`, `vmmap`, `malloc_history`; Python's agent; Node's inspector | Python's agent and Node's inspector; native sampling, heap, leaks and allocation sites are not available on Linux (macOS tools) |
+| In-process capture | the interposer library | not available on Linux: packet capture, the tap or the HTTPS proxy instead |
+| HTTPS proxy and its CA | per process and per opted-in shell, through environment variables | the same; system trust is never touched on either |
+| Shell integration | `~/.zshrc`, `~/.bashrc` | the same |
+| Title bar (`xx`) | hidden with the tab strips | the window manager's: `xx` hides earwig's own bars only |
+| Settings key | `⌘,` | `ctrl+,` (the help, the hint row and the gear's tooltip say so) |
+
+**Packet capture on Linux.** earwig never runs as root to watch an app.
+`earwig install` (through `sudo`, at a terminal) copies earwig to
+`/usr/local/lib/earwig/earwig-capture`, owned by root, runnable by your
+group only (0750), and gives that copy one capability, `cap_net_raw` (raw
+sockets; not `cap_net_admin`: capture is never promiscuous). earwig starts
+it to read packets: it opens the interface, drops every capability, and
+streams packets to earwig over a pipe until earwig goes. A capability on
+`~/.local/bin/earwig` itself would be lost at every update (the new build
+is a new file), so the helper is its own file and an update never asks
+again; `/usr/local/lib/earwig/helper-version` says which helper protocol it
+speaks. `earwig install --status` shows each piece; `earwig uninstall`
+removes the folder. There is no group and no re-login. The window cannot
+ask for a password on Linux: its "Enable" names the command to run in a
+terminal (`earwig install`, or `./klug admin earwig`). `setcap` comes with
+libcap (`pacman -S libcap`, `apt install libcap2-bin`).
 
 ## What it sees
 
