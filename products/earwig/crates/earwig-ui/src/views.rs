@@ -285,18 +285,20 @@ fn call_context<'a>(
 ) -> crate::detail::profile::CallContext<'a> {
     let python = in_process.map(|s| s.python.clone()).unwrap_or_default();
     let overview = session.overview();
+    let status = session.profile_status();
     let processes = crate::detail::profile::app_processes(
         (session.pid(), main_name),
         overview.as_ref(),
         if python.active() { &python.pids } else { &[] },
+        status.node_inspect,
     );
     crate::detail::profile::CallContext {
         profiles: profile.profiles(),
         heap: profile.heap(),
+        timed: python.active() || processes.iter().any(|p| p.inspector),
         processes,
-        sampling: session.profile_status().sampling,
+        sampling: status.sampling,
         live: session.is_running() && !recorded,
-        timed: python.active(),
         now_ms: earwig_core::now_ms(),
     }
 }
@@ -887,8 +889,9 @@ impl SessionView {
     /// Profile the next calls (`:profile on`, the Profile pane's button):
     /// sample window after window until stopped, with the Profile tab's
     /// window length. Only where a process times its samples (earwig's
-    /// Python agent): elsewhere a window cannot be cut to one call, so
-    /// nothing is started and the error says why.
+    /// Python agent, a node with its inspector open): elsewhere a window
+    /// cannot be cut to one call, so nothing is started and the error
+    /// says why.
     pub fn profile_calls(&mut self, on: bool) -> Result<String, String> {
         if !on {
             self.session.stop_profile();
@@ -897,9 +900,24 @@ impl SessionView {
         if !self.session.is_running() || self.recorded.is_some() {
             return Err("the program is not running".into());
         }
-        let timed = self.in_process.as_ref().is_some_and(|s| {
+        let python = self.in_process.as_ref().is_some_and(|s| {
             s.python.active() || s.python.state == earwig_core::ProbeState::Waiting
         });
+        let timed = python || {
+            let main_name = self
+                .seen_app
+                .as_ref()
+                .map(|a| a.0.clone())
+                .unwrap_or_else(|| self.title.clone());
+            crate::detail::profile::app_processes(
+                (self.session.pid(), &main_name),
+                self.session.overview().as_ref(),
+                &[],
+                self.session.profile_status().node_inspect,
+            )
+            .iter()
+            .any(|p| p.inspector)
+        };
         if !timed {
             return Err(crate::detail::profile::NO_TIMED_PROFILER.into());
         }

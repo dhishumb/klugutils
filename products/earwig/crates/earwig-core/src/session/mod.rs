@@ -111,6 +111,10 @@ pub struct ProfileStatus {
     pub alloc_sites: bool,
     /// The process was started with MallocStackLogging.
     pub malloc_stacks: bool,
+    /// The program was started with Node's inspector open in every node
+    /// process ([`ProfileOptions::node_inspect`], `earwig run
+    /// --node-inspect`).
+    pub node_inspect: bool,
 }
 
 /// When to follow the macOS unified log (`log stream --process`).
@@ -873,6 +877,7 @@ impl Session {
             leak_check: c.leaks_running,
             alloc_sites: c.alloc_running,
             malloc_stacks: c.malloc_stacks,
+            node_inspect: c.node_inspect,
         }
     }
 

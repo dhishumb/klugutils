@@ -1163,15 +1163,21 @@ pub struct ProfileSample {
     #[serde(default)]
     pub partial: bool,
     /// Each sample with its time, one timeline per process, when the
-    /// profiler gives times (earwig's Python agent): what lets one call's
-    /// stretch be cut out of the window ([`crate::profile::timeline`]).
-    /// Empty for `sample`, whose reports have totals only.
+    /// profiler gives times (earwig's Python agent, Node's inspector):
+    /// what lets one call's stretch be cut out of the window
+    /// ([`crate::profile::timeline`]). Empty for `sample`, whose reports
+    /// have totals only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub timelines: Vec<SampleTimeline>,
     /// The timelines were let go to keep memory bounded (an old window of
     /// a busy session, or one unused for a day); the totals remain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub timelines_shed: bool,
+    /// Why a window whose profiler times its samples has no timeline: the
+    /// Node inspector's clock could not be matched to earwig's for it
+    /// ([`crate::profile::node::match_clock`]). In plain words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub untimed_reason: Option<String>,
 }
 
 impl ProfileSample {
@@ -1197,6 +1203,7 @@ impl ProfileSample {
             partial: false,
             timelines: Vec::new(),
             timelines_shed: false,
+            untimed_reason: None,
         }
     }
 
@@ -1236,6 +1243,11 @@ pub struct SampleTimeline {
     pub source: ProfileSource,
     /// Wall-clock time of offset 0, microseconds since the epoch.
     pub start_us: u64,
+    /// How far the sample times may be off earwig's clock, either way:
+    /// 0 when the profiler read the wall clock itself (earwig's agent);
+    /// for Node's inspector, what matching its clock to earwig's left
+    /// open ([`crate::profile::node::match_clock`]).
+    pub clock_error_us: u64,
     /// How long sampling ran (microseconds from `start_us`).
     pub span_us: u64,
     /// Time between samples of one thread.

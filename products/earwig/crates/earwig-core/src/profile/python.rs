@@ -367,6 +367,7 @@ pub fn profile_from_agents(
         partial: false,
         timelines,
         timelines_shed: false,
+        untimed_reason: None,
     })
 }
 

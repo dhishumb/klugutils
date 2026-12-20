@@ -15,6 +15,12 @@
 //! cargo test -p earwig --test call_profile_tour -- --nocapture
 //! ```
 //!
+//! `tests/fixtures/call-profile-node.json` is the same API calling a Node
+//! service instead, its inspector open (`earwig run --node-inspect`):
+//! recorded by `one_calls_profile_across_python_and_node`
+//! (`EARWIG_CALL_PROFILE_NODE_EXPORT`) and trimmed by
+//! `record_node_call_profile_session`.
+//!
 //! Snapshots go to `$EARWIG_SHOTS_DIR`, else `target/call-profile-tour`.
 
 mod support;
@@ -35,6 +41,12 @@ type H = Harness<'static, Shell>;
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/call-profile-real.json"
+);
+
+/// The Python API calling a Node service.
+const NODE_FIXTURE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/call-profile-node.json"
 );
 
 /// The query value the recorded calls carried: never shown.
@@ -59,12 +71,35 @@ fn shots() -> PathBuf {
 #[test]
 #[ignore = "trims a fresh recording into the fixture"]
 fn record_call_profile_session() {
-    let from = std::env::var_os("EARWIG_CALL_PROFILE_EXPORT").expect("EARWIG_CALL_PROFILE_EXPORT");
+    trim_recording("EARWIG_CALL_PROFILE_EXPORT", FIXTURE);
+}
+
+/// The same for the Python and Node recording.
+#[test]
+#[ignore = "trims a fresh recording into the fixture"]
+fn record_node_call_profile_session() {
+    trim_recording("EARWIG_CALL_PROFILE_NODE_EXPORT", NODE_FIXTURE);
+}
+
+fn trim_recording(var: &str, to: &str) {
+    let from = std::env::var_os(var).unwrap_or_else(|| panic!("{var}"));
     let mut v: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&from).unwrap()).unwrap();
     let base = |p: &serde_json::Value| -> serde_json::Value {
         p.as_str()
             .map(|s| s.rsplit('/').next().unwrap_or(s).into())
+            .unwrap_or(serde_json::Value::Null)
+    };
+    // A command line by its words' last parts: `node service.js`.
+    let words = |p: &serde_json::Value| -> serde_json::Value {
+        p.as_str()
+            .map(|s| {
+                s.split_whitespace()
+                    .map(|w| w.rsplit('/').next().unwrap_or(w))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into()
+            })
             .unwrap_or(serde_json::Value::Null)
     };
     let o = &v["overview"];
@@ -76,7 +111,7 @@ fn record_call_profile_session() {
         .map(|c| {
             serde_json::json!({
                 "pid": c["pid"], "ppid": c["ppid"], "name": c["name"],
-                "command": c["name"], "executable": base(&c["executable"]),
+                "command": words(&c["command"]), "executable": base(&c["executable"]),
             })
         })
         .collect();
@@ -102,8 +137,8 @@ fn record_call_profile_session() {
     for bad in [SECRET, "/Users/", "/var/folders", "/private/"] {
         assert!(!text.contains(bad), "{bad} in the fixture");
     }
-    std::fs::write(FIXTURE, text).unwrap();
-    println!("recorded {FIXTURE}");
+    std::fs::write(to, text).unwrap();
+    println!("recorded {to}");
 }
 
 // ------------------------------------------------------------- the window
@@ -194,7 +229,8 @@ fn the_profile_pane_of_real_calls_pictured() {
         "api_crunch_for_earwig",
         "service_crunch_for_earwig",
         profile::PYTHON_CAN,
-        profile::NODE_CAN,
+        // That recording's node ran without its inspector.
+        profile::NODE_NO_INSPECTOR,
         profile::NATIVE_CAN,
     ] {
         assert!(has(&h, want), "{want}");
@@ -325,6 +361,7 @@ fn overview_processes(e: &SessionExport) -> Vec<AppProcess> {
         (e.info.process.pid, &e.info.process.name),
         e.overview.as_ref(),
         &agents,
+        false,
     )
 }
 
@@ -371,6 +408,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         runtime: RuntimeKind::Rust,
         agent: false,
         launcher: false,
+        inspector: false,
     };
     let node = AppProcess {
         pid: 502,
@@ -378,6 +416,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         runtime: RuntimeKind::Node,
         agent: false,
         launcher: false,
+        inspector: false,
     };
     let sh = AppProcess {
         pid: 500,
@@ -385,6 +424,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         runtime: RuntimeKind::Unknown,
         agent: false,
         launcher: true,
+        inspector: false,
     };
     let mut g = f.clone();
     g.pid = Some(501);
@@ -402,7 +442,8 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
     println!("--- no timed profiler ---\n{text}");
     assert!(text.contains(profile::NO_TIMED_PROFILER));
     assert!(text.contains(profile::NATIVE_CAN));
-    assert!(text.contains(profile::NODE_CAN));
+    assert!(text.contains(profile::NODE_NO_INSPECTOR));
+    assert!(!text.contains(profile::NODE_CAN));
     assert!(text.contains("Not shown: sh (pid 500)"));
     // The served process first.
     assert!(p.built.blocks[0].served && p.built.blocks[0].pid == 501);
@@ -481,4 +522,207 @@ fn the_recorded_panes_as_text() {
     println!("--- shed ---\n{text}");
     assert!(text.contains(profile::SHED), "{text}");
     assert!(!text.contains("samples in the call"));
+}
+
+// ------------------------------------------------- Python calling Node
+
+fn node_session() -> SessionExport {
+    serde_json::from_str(&std::fs::read_to_string(NODE_FIXTURE).expect("the Node fixture")).unwrap()
+}
+
+/// The `/chain` call with both the API's and the service's work by name
+/// (V8 names the handler only in some windows: see `earwig-core`'s
+/// `one_calls_profile_in_a_node_app`).
+fn named_chain(e: &SessionExport, cx: &CallContext<'_>) -> Flow {
+    let api = e.info.process.pid;
+    e.flows
+        .iter()
+        .filter(|f| path_of(f).starts_with("/chain") && f.pid == Some(api))
+        .find(|f| {
+            let t = CallBuilt::new(f, cx).text();
+            t.contains("node_crunch_for_earwig") && t.contains("api_crunch_for_earwig")
+        })
+        .cloned()
+        .expect("a call with the handler named")
+}
+
+fn recorded_cx<'a>(
+    e: &'a SessionExport,
+    profiles: &'a [earwig_core::ProfileSample],
+) -> CallContext<'a> {
+    CallContext {
+        profiles,
+        heap: &[],
+        processes: overview_processes(e),
+        sampling: false,
+        live: false,
+        timed: true,
+        now_ms: earwig_core::now_ms(),
+    }
+}
+
+/// A call through a Python API to a Node service, both profiled: one
+/// block each on the call's time axis, Node's from its inspector.
+#[test]
+fn the_profile_pane_of_a_python_and_node_call_pictured() {
+    let e = node_session();
+    let api = e.info.process.pid;
+    let chain = named_chain(&e, &recorded_cx(&e, &e.profiles));
+    let b = CallBuilt::new(&chain, &recorded_cx(&e, &e.profiles));
+    let text = b.text();
+    println!("--- Python calling Node ---\n{text}");
+    assert!(!text.contains(SECRET));
+    // The API first (it served the call), then the Node service, both
+    // with samples.
+    assert!(b.blocks[0].pid == api && b.blocks[0].served);
+    let node = b
+        .blocks
+        .iter()
+        .find(|b| b.title.contains("· Node"))
+        .expect("a Node block");
+    let js = node.slice.as_ref().expect("Node's samples in the call");
+    assert!(js.clock_error_us > 0 && js.clock_error_us <= 10_000);
+    assert_eq!(node.can, profile::NODE_CAN);
+    assert!(
+        text.contains("Times placed on earwig's clock to within ±"),
+        "{text}"
+    );
+    assert!(text.contains("service.js:"), "{text}");
+
+    let mut h = harness(e);
+    open(&mut h, |f| f.id == chain.id);
+    for want in [
+        "api_crunch_for_earwig",
+        "node_crunch_for_earwig",
+        profile::PYTHON_CAN,
+        profile::NODE_CAN,
+        "Times placed on earwig's clock to within ±",
+    ] {
+        assert!(has(&h, want), "{want}");
+    }
+    assert!(!has(&h, SECRET));
+    shot(&mut h, "call-profile-06-python-and-node");
+
+    // Node's flame graph (the second block's).
+    h.get_all_by_label("Flame graph").nth(1).unwrap().click();
+    settle(&mut h);
+    shot(&mut h, "call-profile-07-python-and-node-flame");
+
+    // The service's side of the call: Node served it.
+    let f = open(&mut h, |f| {
+        path_of(f) == "/work"
+            && f.pid != Some(api)
+            && f.direction == earwig_core::model::Direction::Inbound
+            && f.ts_ms >= chain.ts_ms
+    });
+    assert_ne!(f.pid, Some(api));
+    assert!(has(&h, "served this call"));
+    assert!(has(&h, "node_crunch_for_earwig"));
+    h.get_all_by_label("Flame graph").next().unwrap().click();
+    settle(&mut h);
+    shot(&mut h, "call-profile-08-node-call-flame");
+}
+
+/// Node blocks that cannot show samples say why: the inspector closed,
+/// open but profiling off, or a window whose clock could not be matched.
+#[test]
+fn node_blocks_say_why_they_have_no_samples() {
+    let e = node_session();
+    let chain = named_chain(&e, &recorded_cx(&e, &e.profiles));
+    let node_pid = e
+        .profiles
+        .iter()
+        .find(|p| p.source == earwig_core::ProfileSource::NodeInspector)
+        .unwrap()
+        .pid;
+
+    // A window that overlapped the call but whose clock was not matched.
+    let why = "Node's inspector answered slowly (its clock could be matched to earwig's only \
+               to within ±20 ms), so this window's JavaScript samples are not placed on calls \
+               (the Profile tab has its totals)";
+    let mut unplaced = e.profiles.clone();
+    for p in &mut unplaced {
+        if p.pid == node_pid {
+            p.timelines.clear();
+            p.untimed_reason = Some(why.into());
+        }
+    }
+    let b = CallBuilt::new(&chain, &recorded_cx(&e, &unplaced));
+    let text = b.text();
+    println!("--- unplaced ---\n{text}");
+    let node = b.blocks.iter().find(|b| b.pid == node_pid).unwrap();
+    assert!(node.slice.is_none());
+    assert_eq!(node.can, profile::NODE_CAN);
+    assert!(
+        text.contains(&format!("overlapped this call, but {why}.")),
+        "{text}"
+    );
+    // Its own reason, not "no window covered this call".
+    assert!(!text.contains(profile::NOT_SAMPLED_GAP), "{text}");
+    let mut h = pane(Pane {
+        built: b,
+        profiles: unplaced,
+        processes: overview_processes(&e),
+        sampling: false,
+        live: false,
+        timed: true,
+        asked: None,
+    });
+    assert!(has(&h, "are not placed on calls"));
+    shot(&mut h, "call-profile-09-node-window-not-placed");
+
+    // Live, the inspector open, profiling off: what it would show, and
+    // the button.
+    let node = AppProcess {
+        pid: 502,
+        name: "node".into(),
+        runtime: RuntimeKind::Node,
+        agent: false,
+        launcher: false,
+        inspector: true,
+    };
+    let mut g = chain.clone();
+    g.pid = Some(502);
+    let mut p = Pane {
+        built: CallBuilt::new(&g, &empty_cx()),
+        profiles: Vec::new(),
+        processes: vec![node.clone()],
+        sampling: false,
+        live: true,
+        timed: true,
+        asked: None,
+    };
+    p.built = CallBuilt::new(&g, &p.cx());
+    let text = p.built.text();
+    println!("--- inspector open, profiling off ---\n{text}");
+    assert!(text.contains(profile::NODE_CAN));
+    assert!(text.contains(profile::NOT_SAMPLED_OFF));
+    let mut h = pane(p);
+    assert!(has(&h, "Profile the next calls"));
+    shot(&mut h, "call-profile-10-node-profiling-off");
+
+    // The inspector closed: how to open it, and no button (nothing to
+    // profile one call at a time).
+    let closed = AppProcess {
+        inspector: false,
+        ..node
+    };
+    let mut p = Pane {
+        built: CallBuilt::new(&g, &empty_cx()),
+        profiles: Vec::new(),
+        processes: vec![closed],
+        sampling: false,
+        live: true,
+        timed: false,
+        asked: None,
+    };
+    p.built = CallBuilt::new(&g, &p.cx());
+    let text = p.built.text();
+    println!("--- inspector closed ---\n{text}");
+    assert!(text.contains(profile::NODE_NO_INSPECTOR));
+    assert!(text.contains(profile::NO_TIMED_PROFILER));
+    assert!(!text.contains(profile::NOT_SAMPLED_OFF));
+    let mut h = pane(p);
+    assert!(!has(&h, "Profile the next calls"));
+    shot(&mut h, "call-profile-11-node-inspector-closed");
 }

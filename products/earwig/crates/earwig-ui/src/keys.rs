@@ -293,8 +293,9 @@ pub const TOPICS: &[Topic] = &[
             said(
                 "Profile",
                 "what each process of the app did while the call was in flight, one block per \
-                 process on the call's time axis (Python functions when earwig started the \
-                 program and profiling was on; other runtimes say what earwig can see)",
+                 process on the call's time axis (with profiling on: Python functions when \
+                 earwig started the program, JavaScript when Node's inspector is open; other \
+                 runtimes say what earwig can see)",
             ),
             row(
                 &[("yr", A::CopyResponse, "response body")],

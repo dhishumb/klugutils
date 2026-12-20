@@ -93,6 +93,7 @@ pub fn profile_from_sample(
         partial: false,
         timelines: Vec::new(),
         timelines_shed: false,
+        untimed_reason: None,
     })
 }
 

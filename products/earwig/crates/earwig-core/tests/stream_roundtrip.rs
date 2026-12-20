@@ -76,6 +76,7 @@ fn populated_profile() -> ProfileSample {
         partial: true,
         timelines: Vec::new(),
         timelines_shed: false,
+        untimed_reason: None,
     }
 }
 

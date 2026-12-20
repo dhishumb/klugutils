@@ -213,28 +213,52 @@ pub(crate) fn start_sampling(hub: &Arc<Hub>, req: ProfileRequest) -> Result<(), 
                 && wait(&h, &guard, Duration::from_millis(100))
             {}
         }
+        let mut known: Vec<node::Inspector> = Vec::new();
+        let mut failed: Vec<u32> = Vec::new();
         loop {
             if guard.is_cancelled() || h.stopping() {
                 break;
             }
             let ports = hint_ports(&h);
-            let result = match python_agents(&h) {
-                Some(a) if req.runtime != Runtime::Native => python_window(&a, &req),
-                _ => profile::capture(h.pid, &req, &ports, &guard),
-            };
-            match result {
-                Ok(mut p) => {
-                    p.id = h.next_id();
-                    h.emit(Event::ProfileSample(Box::new(p)));
-                }
-                Err(e) => {
-                    if !guard.is_cancelled() && !h.stopping() && platform::is_alive(h.pid) {
-                        h.notice(NoticeLevel::Warn, format!("profiling failed: {e}"));
+            // Every process with a timed profiler, side by side in one
+            // window: the Python agents, and each node whose inspector
+            // is open. Otherwise one window of `sample` (or the Node
+            // error when asked for Node only).
+            let agents = python_agents(&h).filter(|_| req.runtime == Runtime::Auto);
+            if req.runtime != Runtime::Native {
+                known = node::find_inspectors(h.pid, &ports, &known);
+            }
+            let results: Vec<(u32, Result<ProfileSample, String>)> =
+                if agents.is_none() && known.is_empty() {
+                    vec![(h.pid, profile::capture(h.pid, &req, &ports, &guard))]
+                } else {
+                    timed_windows(&h, agents.as_deref(), &known, &req, &guard)
+                };
+            let mut any = false;
+            for (pid, r) in results {
+                match r {
+                    Ok(mut p) => {
+                        any = true;
+                        failed.retain(|f| *f != pid);
+                        p.id = h.next_id();
+                        h.emit(Event::ProfileSample(Box::new(p)));
                     }
-                    break;
+                    Err(e) => {
+                        // Said once per process, not every window.
+                        if !guard.is_cancelled()
+                            && !h.stopping()
+                            && platform::is_alive(h.pid)
+                            && !failed.contains(&pid)
+                        {
+                            h.notice(NoticeLevel::Warn, format!("profiling failed: {e}"));
+                        }
+                        if !failed.contains(&pid) {
+                            failed.push(pid);
+                        }
+                    }
                 }
             }
-            if !req.repeat || !wait(&h, &guard, Duration::ZERO) {
+            if !any || !req.repeat || !wait(&h, &guard, Duration::ZERO) {
                 break;
             }
         }
@@ -244,6 +268,56 @@ pub(crate) fn start_sampling(hub: &Arc<Hub>, req: ProfileRequest) -> Result<(), 
         }
     });
     Ok(())
+}
+
+/// One window of every timed profiler at once: each node's inspector on
+/// its own thread, the Python agents on this one, so a mixed app's
+/// processes are sampled over the same stretch of time. Each result
+/// names the process it is for (the agents' under the session's pid).
+fn timed_windows(
+    h: &Hub,
+    agents: Option<&AgentServer>,
+    inspectors: &[node::Inspector],
+    req: &ProfileRequest,
+    guard: &ToolGuard,
+) -> Vec<(u32, Result<ProfileSample, String>)> {
+    let interval_us = (req.interval.as_micros() as u64).max(100);
+    std::thread::scope(|s| {
+        let nodes: Vec<_> = inspectors
+            .iter()
+            .map(|insp| {
+                let handle = std::thread::Builder::new()
+                    .name("earwig-sample-node".into())
+                    .spawn_scoped(s, move || {
+                        let mut p = node::cpu_profile(insp, req.duration, interval_us, guard)?;
+                        if !platform::is_alive(insp.pid) {
+                            p.partial = true;
+                            p.warnings.push(
+                                "the process exited during this window; it covers only the \
+                                 time before"
+                                    .into(),
+                            );
+                        }
+                        Ok(p)
+                    });
+                (insp.pid, handle)
+            })
+            .collect();
+        let mut out = Vec::new();
+        if let Some(a) = agents {
+            out.push((h.pid, python_window(a, req)));
+        }
+        for (pid, handle) in nodes {
+            let r = match handle {
+                Ok(j) => j
+                    .join()
+                    .unwrap_or_else(|_| Err("the Node profiler stopped unexpectedly".into())),
+                Err(e) => Err(format!("cannot start a thread: {e}")),
+            };
+            out.push((pid, r));
+        }
+        out
+    })
 }
 
 pub(crate) fn stop_sampling(hub: &Hub) {

@@ -2,8 +2,10 @@ import json, os, subprocess, sys, time, urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 here = os.path.dirname(os.path.abspath(__file__))
-svc = subprocess.Popen([sys.executable, os.path.join(here, "service.py")],
-                       stdout=subprocess.PIPE, text=True)
+# The service: argv 2 when given (["node", "service.js"]), else service.py.
+svc_argv = json.loads(sys.argv[2]) if len(sys.argv) > 2 else [
+    sys.executable, os.path.join(here, "service.py")]
+svc = subprocess.Popen(svc_argv, stdout=subprocess.PIPE, text=True)
 svc_port = int(svc.stdout.readline().split()[-1])
 others = []
 for argv in json.loads(sys.argv[1]):

@@ -172,6 +172,12 @@ impl Sink for HubSink {
         if hub.stopping() {
             return;
         }
+        // earwig's own requests to a node's inspector (profiling it).
+        if f.direction == Direction::Inbound
+            && crate::profile::node::is_own_connection(f.local, f.remote)
+        {
+            return;
+        }
         if f.process.is_none()
             && let Some(pid) = f.pid
             && pid != hub.pid

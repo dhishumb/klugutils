@@ -68,6 +68,7 @@ impl WsClient {
         let (addr, host, path) = split_url(url)?;
         let mut stream =
             TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("{addr}: {e}"))?;
+        super::node::mark_own(&stream);
         let _ = stream.set_nodelay(true);
         stream
             .set_read_timeout(Some(timeout))

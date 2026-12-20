@@ -441,15 +441,25 @@ last.
 A block has numbers only when earwig really sampled that process while
 the call was in flight with a profiler that stamps each sample with its
 time. Today that is **earwig's Python agent, in Python programs earwig
-started** (`earwig run`, `:run`, `:restart`). Such a block shows:
+started** (`earwig run`, `:run`, `:restart`), and **Node's inspector**,
+when node was started with `--inspect` or the program with
+`earwig run --node-inspect`. earwig never opens a closed inspector. Such a
+block shows:
 
 - a lane across the call: bright where a thread of the process ran
-  Python, a thin grey line where every thread was waiting (a socket, a
-  lock, a sleep);
+  Python or JavaScript, a thin grey line where every thread was waiting
+  (a socket, a lock, a sleep; Node's `(idle)`);
 - how many samples fell in the call, busy and waiting time (thread time:
   samples × the interval), and how much of the call sampling covered;
 - the busiest functions, the app's own in colour, with their `file:line`;
 - **Flame graph**: that process's samples during the call.
+
+A Node block also says how closely its times sit on earwig's clock
+("within ±1.2ms"): V8 times samples on its own clock, which earwig
+matches to its own when each window starts and stops. When it cannot
+match them closely (the computer slept, the inspector answered slowly),
+the block says so and places none of that window's samples on calls. A
+function V8 optimized into its caller can show as the caller.
 
 Sampling is off until asked: **Profile the next calls** in the pane, or
 `:profile on`, samples window after window (the Profile tab's "Sample
@@ -464,7 +474,7 @@ for its runtime and what would make a per-call profile possible:
 | Runtime | What the block says |
 | --- | --- |
 | Python without the agent (attached, not started by earwig) | its Python functions cannot be sampled per call; `:restart` loads the agent |
-| Node.js | JavaScript is profiled through Node's inspector for a whole window; earwig does not keep each sample's time yet, so it cannot cut a window to one call (the Profile tab's Capture shows the window) |
+| Node.js, inspector closed | its JavaScript cannot be sampled, and earwig does not open the inspector in a running process; start node with `--inspect`, or the program with `earwig run --node-inspect` |
 | Rust, Go, native | macOS `sample` reports totals for a whole window and no time per sample, so earwig cannot cut it to one call |
 
 A launcher (a shell, `uv`, `npm`) that only started the others is named in

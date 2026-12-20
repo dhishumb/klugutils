@@ -3,7 +3,8 @@
 //!
 //! Only what earwig really sampled: a process whose profiler stamps each
 //! sample with its time (earwig's Python agent, in Python programs earwig
-//! started) gets the samples taken while the call was in flight
+//! started; Node's inspector, when it is open) gets the samples taken
+//! while the call was in flight
 //! ([`earwig_core::profile::timeline::slice_call`]): a lane on the shared
 //! axis, its busiest functions and a flame graph. Every other process of
 //! the app gets a block that says, in plain words, what earwig can and
@@ -39,7 +40,8 @@ pub const SAMPLING_OFF: &str = "Profiling is off. Profile the next calls (or :pr
      samples window after window until you stop it; then make the call again.";
 pub const NO_TIMED_PROFILER: &str = "No process of this program has a profiler that times its \
      samples, so calls cannot be profiled one by one. Today that is earwig's agent in Python \
-     programs earwig started: restart the program under earwig (:restart).";
+     programs earwig started (restart the program under earwig: :restart), and Node's inspector \
+     (start node with --inspect, or the program with `earwig run --node-inspect`).";
 pub const NOT_RUNNING: &str = "The program is not running: this shows what was recorded.";
 /// Python, with the agent.
 pub const PYTHON_CAN: &str = "Python functions from earwig's agent. Time in a C call (a socket \
@@ -48,10 +50,17 @@ pub const PYTHON_CAN: &str = "Python functions from earwig's agent. Time in a C 
 pub const PYTHON_NO_AGENT: &str = "earwig's agent is not in this process, so its Python \
      functions cannot be sampled per call (only its interpreter's C frames, for a whole window). \
      Restart the program under earwig (:restart) to load the agent.";
-pub const NODE_CAN: &str = "JavaScript is profiled through Node's inspector, for a whole window: \
-     earwig does not keep the time of each JavaScript sample yet, so it cannot cut a window to \
-     one call. The Profile tab's Capture shows the whole window (start node with --inspect, or \
-     under `earwig run --node-inspect`).";
+/// Node, its inspector open.
+pub const NODE_CAN: &str = "JavaScript functions from Node's inspector (V8's sampler; the main \
+     thread, not worker threads). (idle) is the event loop waiting, (program) V8's own native \
+     code, (garbage collector) the GC. A function V8 optimized into its caller can show as the \
+     caller. Each sample's time is V8's clock, placed on earwig's by timing when each window \
+     started and stopped.";
+/// Node, its inspector closed.
+pub const NODE_NO_INSPECTOR: &str = "Node's inspector is not open in this process, so its \
+     JavaScript cannot be sampled (earwig does not open it in a running process). Start node \
+     with --inspect, or the program with `earwig run --node-inspect`, then profile the next \
+     calls.";
 #[cfg(not(target_os = "linux"))]
 pub const NATIVE_CAN: &str = "Native code is sampled with macOS `sample`, which reports totals \
      for a whole window and no time for each sample, so earwig cannot cut it to one call. A \
@@ -88,18 +97,28 @@ pub struct AppProcess {
     pub agent: bool,
     /// Started another process of the list (`uv`, `npm`, a shell).
     pub launcher: bool,
+    /// Node with its inspector open: `--inspect` on its command line, or
+    /// the program started with `earwig run --node-inspect`.
+    pub inspector: bool,
 }
 
+/// One process as [`app_processes`] gathers it: name, executable,
+/// parent, command line.
+type Seen = (String, Option<String>, u32, String);
+
 /// The session's processes: the program, its children (from the latest
-/// overview), and those earwig's agent reports.
+/// overview), and those earwig's agent reports. `node_inspect`: the
+/// program was started with every node's inspector open
+/// (`earwig run --node-inspect`).
 pub fn app_processes(
     main: (u32, &str),
     overview: Option<&ProcessOverview>,
     agent_pids: &[u32],
+    node_inspect: bool,
 ) -> Vec<AppProcess> {
-    let mut by_pid: BTreeMap<u32, (String, Option<String>, u32)> = BTreeMap::new();
+    let mut by_pid: BTreeMap<u32, Seen> = BTreeMap::new();
     if main.0 != 0 {
-        by_pid.insert(main.0, (main.1.to_string(), None, 0));
+        by_pid.insert(main.0, (main.1.to_string(), None, 0, String::new()));
     }
     if let Some(o) = overview {
         let p = &o.process;
@@ -109,21 +128,30 @@ pub fn app_processes(
                 p.name.clone(),
                 p.executable.clone(),
                 p.parent.as_ref().map_or(0, |b| b.pid),
+                p.argv.join(" "),
             ),
         );
         for c in &p.children {
-            by_pid.insert(c.pid, (c.name.clone(), c.executable.clone(), c.ppid));
+            by_pid.insert(
+                c.pid,
+                (
+                    c.name.clone(),
+                    c.executable.clone(),
+                    c.ppid,
+                    c.command.clone(),
+                ),
+            );
         }
     }
     for pid in agent_pids {
         by_pid
             .entry(*pid)
-            .or_insert_with(|| ("python".to_string(), None, 0));
+            .or_insert_with(|| ("python".to_string(), None, 0, String::new()));
     }
     let parents: Vec<u32> = by_pid.values().map(|v| v.2).collect();
     by_pid
         .into_iter()
-        .map(|(pid, (name, exe, _))| {
+        .map(|(pid, (name, exe, _, command))| {
             let agent = agent_pids.contains(&pid);
             let runtime = if agent {
                 RuntimeKind::Python
@@ -132,6 +160,8 @@ pub fn app_processes(
             };
             AppProcess {
                 launcher: parents.contains(&pid) && !agent,
+                inspector: runtime == RuntimeKind::Node
+                    && (node_inspect || earwig_core::profile::node::has_inspect_flag(&command)),
                 pid,
                 name,
                 runtime,
@@ -150,7 +180,8 @@ pub struct CallContext<'a> {
     pub sampling: bool,
     /// The program runs (else: a recording, or it ended).
     pub live: bool,
-    /// A process has a profiler that times its samples (the agent).
+    /// A process has a profiler that times its samples (the agent, or
+    /// a node with its inspector open).
     pub timed: bool,
     pub now_ms: Millis,
 }
@@ -435,6 +466,10 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
             ProfileSource::NodeInspector => RuntimeKind::Node,
             _ => RuntimeKind::Python,
         };
+        let language = match runtime {
+            RuntimeKind::Node => "JavaScript",
+            _ => "Python",
+        };
         let threads = format!(
             "{} thread{}",
             s.threads,
@@ -443,7 +478,8 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
         let mut lines = vec![if s.busy() == 0 {
             format!(
                 "{} samples in the call over {threads}, every one waiting (a socket, a lock, a \
-                 sleep): this process did no Python work during the call (one sample every {})",
+                 sleep): this process did no {language} work during the call (one sample every \
+                 {})",
                 s.samples,
                 human_us(s.interval_us)
             )
@@ -479,6 +515,13 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                  samples may be missing."
                     .into(),
             );
+        }
+        if s.clock_error_us > 0 {
+            lines.push(format!(
+                "Times placed on earwig's clock to within ±{} (Node's clock, matched when each \
+                 window started and stopped).",
+                human_us(s.clock_error_us)
+            ));
         }
         if let Some(h) = heap_line(cx.heap, s.pid, start, end) {
             lines.push(h);
@@ -518,6 +561,7 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
             runtime: RuntimeKind::Unknown,
             agent: false,
             launcher: false,
+            inspector: false,
         });
     }
     rest.sort_by_key(|p| {
@@ -534,31 +578,57 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
         let windows: Vec<&earwig_core::profile::timeline::UntimedWindow> =
             slice.untimed.iter().filter(|w| w.pid == p.pid).collect();
         let mut lines = Vec::new();
+        // Why a process with a timed profiler has no samples here.
+        let not_sampled = || {
+            if slice.shed_windows > 0 {
+                SHED.to_string()
+            } else if cx.sampling || cx.profiles.iter().any(|x| !x.timelines.is_empty()) {
+                NOT_SAMPLED_GAP.to_string()
+            } else {
+                NOT_SAMPLED_OFF.to_string()
+            }
+        };
+        // A Node window that overlapped the call but could not be placed
+        // says why itself (below).
+        let unplaced = windows.iter().any(|w| w.reason.is_some());
+        let node_profiled = cx
+            .profiles
+            .iter()
+            .any(|x| x.pid == p.pid && x.source == ProfileSource::NodeInspector);
         let can = match p.runtime {
             RuntimeKind::Python if p.agent => {
-                lines.push(if slice.shed_windows > 0 {
-                    SHED.to_string()
-                } else if cx.sampling || cx.profiles.iter().any(|x| !x.timelines.is_empty()) {
-                    NOT_SAMPLED_GAP.to_string()
-                } else {
-                    NOT_SAMPLED_OFF.to_string()
-                });
+                lines.push(not_sampled());
                 PYTHON_CAN.to_string()
             }
             RuntimeKind::Python => PYTHON_NO_AGENT.to_string(),
-            RuntimeKind::Node => NODE_CAN.to_string(),
+            RuntimeKind::Node if p.inspector || node_profiled => {
+                if !unplaced {
+                    lines.push(not_sampled());
+                }
+                NODE_CAN.to_string()
+            }
+            RuntimeKind::Node => NODE_NO_INSPECTOR.to_string(),
             RuntimeKind::Rust | RuntimeKind::Go | RuntimeKind::Native | RuntimeKind::Unknown => {
                 NATIVE_CAN.to_string()
             }
             _ => OTHER_CAN.to_string(),
         };
         for w in windows {
-            lines.push(format!(
-                "A {} window from {} ({}) overlapped this call: the Profile tab shows its totals.",
-                w.source.as_str(),
-                clock(w.ts_ms),
-                human_duration(w.duration_ms)
-            ));
+            lines.push(match &w.reason {
+                Some(why) => format!(
+                    "The {} window from {} ({}) overlapped this call, but {why}.",
+                    w.source.as_str(),
+                    clock(w.ts_ms),
+                    human_duration(w.duration_ms)
+                ),
+                None => format!(
+                    "A {} window from {} ({}) overlapped this call: the Profile tab shows its \
+                     totals.",
+                    w.source.as_str(),
+                    clock(w.ts_ms),
+                    human_duration(w.duration_ms)
+                ),
+            });
         }
         out.push(Block {
             pid: p.pid,
@@ -715,7 +785,9 @@ fn block(ui: &mut Ui, b: &mut Block, span_us: u64) {
             lane(ui, s, span_us);
         }
         for l in &b.lines {
-            let warn = l.starts_with("Only ") || l.starts_with("A window stopped");
+            let warn = l.starts_with("Only ")
+                || l.starts_with("A window stopped")
+                || l.contains("are not placed on calls");
             let t = RichText::new(l);
             ui.add(egui::Label::new(if warn { t.color(Tone::Warn.of(ui)) } else { t }).wrap());
         }

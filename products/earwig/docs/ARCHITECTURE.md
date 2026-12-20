@@ -446,29 +446,60 @@ outlives it.
 earwig's agent (see [In-process helpers](#in-process-helpers)); one it
 did not start is sampled natively with a warning.
 
-**One call's profile.** Only the agent stamps its samples with their
-time: asked with `"times": true` (as `session/profile.rs::python_window`
-always does), it replies with each round's offset and the stacks it saw,
-and `profile::python` keeps them as `ProfileSample::timelines` (one
-`SampleTimeline` per process: frames, stacks, `at_us`, `stack`). The
-Traffic details' Profile pane (`earwig-ui/src/detail/profile.rs`) asks
-`profile::timeline::slice_call` for the samples between a call's first
-and last byte, per process: a call tree, functions, busy and waiting
-samples, coverage and a lane of up to 120 stretches. `sample` reports
-totals with no per-sample time, and the V8 cpuprofile's `timeDeltas` are
-not kept yet, so their windows are only named (`CallSlice::untimed`) and
-their blocks say why in words.
+**One call's profile.** Two profilers stamp their samples with their
+time, and both are kept as `ProfileSample::timelines` (one
+`SampleTimeline` per process: frames, stacks, `at_us`, `stack`):
+
+- earwig's agent, asked with `"times": true` (as
+  `session/profile.rs::python_window` always does), replies with each
+  round's offset and the stacks it saw (`profile::python`);
+- Node's inspector: the V8 cpuprofile's `samples`, `timeDeltas` and
+  `startTime` (`profile::node::timeline_from_cpuprofile`). Those times
+  are V8's clock, not the wall clock. `profile::node::match_clock` places
+  them on earwig's: V8 reads `startTime` while handling `Profiler.start`
+  and `endTime` while handling `Profiler.stop`, so each lies between
+  earwig sending the command and its answer arriving (timed before the
+  answer is parsed). The offset is the middle of where the two brackets
+  agree, its error half that overlap plus any slew of the wall clock
+  earwig measured meanwhile (wall against `Instant`, which counts like
+  V8's clock: `Brackets::slew_us`), shown on the block
+  (`SampleTimeline::clock_error_us`). Brackets that disagree by more
+  than `MAX_DRIFT_PPM` of the window, or an error over
+  `MAX_CLOCK_ERROR_US` (10 ms), keep no times and say why
+  (`ProfileSample::untimed_reason`). The middle is not where V8 reads
+  its clock: it reads early in each bracket (it starts the sampler, or
+  writes the profile, after), so placements run late, by less than the
+  stated error. The middle is the placement whose error can be promised
+  smallest, so it stays. Measured against node's wall clock at
+  millisecond edges, 270 windows under the full suite's load: the true
+  offset inside both brackets every time; typically ±400 to ±500 µs
+  stated and 300 to 440 µs late.
+
+The Traffic details' Profile pane (`earwig-ui/src/detail/profile.rs`)
+asks `profile::timeline::slice_call` for the samples between a call's
+first and last byte, per process: a call tree, functions, busy and
+waiting samples, coverage, the clock error and a lane of up to 120
+stretches. `sample` reports totals with no per-sample time, so its
+windows are only named (`CallSlice::untimed`, with the reason when a
+Node window's clock could not be matched) and their blocks say why in
+words.
 
 | Runtime | Per call | Why |
 | --- | --- | --- |
 | Python, agent (programs earwig started) | yes | the agent times each round |
 | Python, attached | no | `sample` only: no times, no Python frames |
-| Node.js | not yet | the inspector's cpuprofile has `timeDeltas`; not kept |
+| Node.js, inspector open (`--inspect`, `earwig run --node-inspect`) | yes | V8's sample times, matched to earwig's clock per window |
+| Node.js, inspector closed | no | earwig never opens it (no `SIGUSR1`) |
 | Rust, Go, native | no | `sample` totals only |
 
 "Profile the next calls" (`SessionView::profile_calls`, `:profile on`)
-starts repeat windows only where a process has the agent; elsewhere it
-says why and starts nothing.
+starts repeat windows where a process has the agent or a reachable
+inspector (`profile::node::find_inspectors`: every node under the
+program, not one that only started another), each on its own thread so
+the windows run together; elsewhere it says why and starts nothing.
+earwig's own connections to an inspector are remembered
+(`profile::node::mark_own`, 256 at most, a day unused) so the interposer
+in node does not report them as the app's requests.
 
 ### To the UI
 

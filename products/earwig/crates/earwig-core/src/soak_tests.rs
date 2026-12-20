@@ -432,6 +432,7 @@ pub(crate) fn profile(i: u64) -> ProfileSample {
         partial: false,
         timelines: Vec::new(),
         timelines_shed: false,
+        untimed_reason: None,
     }
 }
 

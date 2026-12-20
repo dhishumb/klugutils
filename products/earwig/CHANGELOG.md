@@ -10,6 +10,17 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-20
+
+### Added
+
+- **One call's profile for Node.** With Node's inspector open (`--inspect`, or `earwig run --node-inspect`), a request's Profile pane has a Node block: the busy and waiting lane, the top JavaScript functions with `file:line`, and a flame graph, on the same axis as the Python blocks of a mixed app. V8 times samples on its own clock; earwig places them on its own by timing when each window starts and stops, and the block shows the error ("within ±1.2ms"). A window whose clock cannot be matched to within 10 ms keeps its totals and says why. "Profile the next calls" and `:profile on` drive every node with its inspector open, side by side with the Python agents. earwig still never opens a closed inspector; the block says how to. Profiles gained `untimed_reason` and timelines `clock_error_us` (added fields).
+
+### Fixed
+
+- earwig's own requests to a node's inspector (`/json/list`, the debugger WebSocket) no longer show as the app's traffic when the interposer runs in node.
+- The proxy tests no longer fail now and then under load: they checked that a stopped proxy's port refused connections, and macOS can hand that port straight to another process. They now check that the proxy no longer answers and that this process no longer listens there.
+
 ## [0.7.0] - 2026-12-19
 
 ### Added

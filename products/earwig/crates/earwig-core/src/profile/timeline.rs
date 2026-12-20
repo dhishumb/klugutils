@@ -2,7 +2,9 @@
 //! flight, per process.
 //!
 //! A profiler that stamps each sample with its time (earwig's Python
-//! agent) gives a [`crate::model::SampleTimeline`] per process with every window.
+//! agent; Node's inspector, its clock matched to earwig's by
+//! [`crate::profile::node::match_clock`]) gives a
+//! [`crate::model::SampleTimeline`] per process with every window.
 //! [`slice_call`] keeps the samples between a call's first byte and its
 //! last, from every window that overlapped it, and rolls them up the way
 //! a whole window is rolled up: functions, a call tree (so the flame
@@ -12,7 +14,10 @@
 //! This is what each process was doing during the call, not a trace of
 //! the request: another request handled at the same time shows too.
 //! `sample` reports have no time per sample, so native windows have no
-//! timeline and cannot be sliced.
+//! timeline and cannot be sliced. A Node sample's time is V8's clock
+//! placed on earwig's, to within [`crate::model::SampleTimeline::clock_error_us`];
+//! a sample that close to the call's first or last byte may belong just
+//! outside it.
 //!
 //! Bounds: one timeline keeps at most [`MAX_TIMELINE_SAMPLES`] samples,
 //! and a list of profiles (the session's, the window's) holds at most
@@ -114,6 +119,9 @@ pub struct ProcessSlice {
     pub cut: bool,
     /// Windows that overlapped the call.
     pub windows: usize,
+    /// How far the samples' times may be off earwig's clock, either way
+    /// (the most of its windows; 0 for earwig's agent).
+    pub clock_error_us: u64,
 }
 
 impl ProcessSlice {
@@ -137,7 +145,8 @@ pub struct CallSlice {
     pub processes: Vec<ProcessSlice>,
     /// Windows that overlapped the call but had let their timelines go.
     pub shed_windows: usize,
-    /// Windows without timelines (`sample`, Node) that overlapped it.
+    /// Windows without timelines that overlapped it (`sample`, or a Node
+    /// window whose clock could not be matched).
     pub untimed: Vec<UntimedWindow>,
 }
 
@@ -149,6 +158,9 @@ pub struct UntimedWindow {
     pub process: Option<String>,
     pub ts_ms: Millis,
     pub duration_ms: u64,
+    /// Why its profiler's times are missing ([`ProfileSample::untimed_reason`]);
+    /// `None` for a profiler that has none (`sample`).
+    pub reason: Option<String>,
 }
 
 impl CallSlice {
@@ -215,6 +227,7 @@ struct Acc {
     lane: Vec<Bucket>,
     cut: bool,
     windows: usize,
+    clock_error_us: u64,
 }
 
 /// The samples of `profiles` taken between `start_ms` and `end_ms` (a
@@ -245,6 +258,7 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
                         process: p.process.clone(),
                         ts_ms: p.ts_ms,
                         duration_ms: p.duration_ms,
+                        reason: p.untimed_reason.clone(),
                     });
                 }
             }
@@ -270,6 +284,7 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
             acc.covered_us += to - from;
             acc.windows += 1;
             acc.cut |= t.cut;
+            acc.clock_error_us = acc.clock_error_us.max(t.clock_error_us);
             for i in 0..t.len() {
                 let at = t.start_us + u64::from(t.at_us[i]);
                 if at < start_us || at >= end_us {
@@ -324,6 +339,7 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
             lane: acc.lane,
             cut: acc.cut,
             windows: acc.windows,
+            clock_error_us: acc.clock_error_us,
         });
     }
     out.processes

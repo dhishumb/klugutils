@@ -364,6 +364,51 @@ fn earwig_ca(dir: &TempDir) -> CertificateDer<'static> {
     cert_der_from_pem(&pem).unwrap()
 }
 
+/// Whether the proxy whose CA is in `dir` answers at `addr`: it takes a
+/// CONNECT to `server` and shows a certificate that CA signed.
+fn is_this_proxy(addr: SocketAddr, dir: &TempDir, server: &Server) -> bool {
+    connect_tls(addr, server.addr.port(), &[earwig_ca(dir)], &[b"http/1.1"]).is_ok()
+}
+
+/// The stopped proxy that listened at `addr` (its CA in `dir`) is gone:
+/// it no longer answers there, and its socket is closed, not just left
+/// unserved.
+///
+/// "Nothing accepts a connection at `addr`" said the same only while the
+/// port stayed free, and under load it does not: the kernel hands a freed
+/// port to the next listener that asks for any port (macOS gives TCP
+/// ports out in turn: `net.inet.tcp.randomize_ports` is 0), and with
+/// thirty test runs at once another run's listener took it between the
+/// stop and the check (2 runs in 120). So: only this proxy can show this
+/// test's CA; and the port can be bound again, or what holds it is not
+/// this process (another test here may hold it for a moment: waited
+/// for, up to 10 s).
+fn assert_proxy_gone(addr: SocketAddr, dir: &TempDir, server: &Server) {
+    assert!(
+        !is_this_proxy(addr, dir, server),
+        "the stopped proxy still answers at {addr}"
+    );
+    let me = std::process::id();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if TcpListener::bind(addr).is_ok() {
+            return;
+        }
+        let mine = crate::platform::listen_sockets()
+            .unwrap_or_default()
+            .iter()
+            .any(|l| l.pid == me && l.port == addr.port());
+        if !mine {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "this process still listens at {addr} after the proxy stopped"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Events until `done` holds for them (or 5 s pass); flows deduplicated
 /// to their last version.
 struct Got {
@@ -797,7 +842,7 @@ fn stop_ends_open_connections_and_joins_every_thread() {
     assert_eq!(proxy.active_connections(), 0);
     assert!(!proxy.status().running);
     // The listener is closed.
-    assert!(TcpStream::connect(addr).is_err());
+    assert_proxy_gone(addr, &dir, &server);
 }
 
 #[test]
@@ -878,7 +923,7 @@ fn a_standalone_proxy_session_records_flows_and_its_export_holds_no_ca() {
     s.stop();
     assert!(wait_for(|| s.proxy_status().is_some_and(|p| !p.running)));
     assert!(s.proxy_addr().is_none());
-    assert!(TcpStream::connect(addr).is_err());
+    assert_proxy_gone(addr, &dir, &server);
 }
 
 #[test]
@@ -988,8 +1033,10 @@ fn a_shared_proxy_publishes_its_state_once_and_removes_it_when_stopped() {
     let dir = TempDir::new("shared-ca");
     let state = TempDir::new("shared-state");
     let pki = test_pki();
+    let server = tls_server(&pki);
     let s = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
     let addr = s.proxy_addr().unwrap();
+    assert!(is_this_proxy(addr, &dir, &server));
     let st = shared_status(&state.0);
     let running = st.running().expect("running").clone();
     assert_eq!(running.address, addr);
@@ -1020,7 +1067,7 @@ fn a_shared_proxy_publishes_its_state_once_and_removes_it_when_stopped() {
         }
     }
     assert!(exited, "a stopped proxy session ends with `exited`");
-    assert!(TcpStream::connect(addr).is_err());
+    assert_proxy_gone(addr, &dir, &server);
     // And the next one can start.
     let s2 = crate::Session::shared_proxy(shared_opts(&dir, &state, &pki)).unwrap();
     assert!(shared_status(&state.0).running().is_some());
