@@ -15,6 +15,148 @@ use std::time::Duration;
 
 use crate::client;
 
+/// The commands that take `--host`: a session's plain business, asked of
+/// another computer's plyd through the same `ssh <host> ply __bridge` and
+/// gate a remote window uses. Nothing here starts, stops, swaps, deletes
+/// or unlocks a daemon there.
+pub const HOST_COMMANDS: [&str; 6] = ["ls", "list", "send", "run", "rename", "close-pane"];
+
+/// `--host <host>` (or `--host=<host>`) taken out of a command's words:
+/// for `send` only among the flags before the session (the text after it
+/// is the text), for the rest only before `--` (a command's own words).
+pub fn take_host(cmd: &str, args: &[String]) -> Result<(Option<String>, Vec<String>)> {
+    let mut host = None;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut it = args.iter();
+    let mut set = |h: String| match host.replace(h) {
+        Some(_) => bail!("ply {cmd}: --host given twice"),
+        None => Ok(()),
+    };
+    while let Some(a) = it.next() {
+        let flags_over = if cmd == "send" {
+            !a.starts_with('-')
+        } else {
+            a == "--"
+        };
+        if flags_over {
+            rest.push(a.clone());
+            rest.extend(it.by_ref().cloned());
+            break;
+        }
+        if a == "--host" {
+            let h = it
+                .next()
+                .with_context(|| format!("ply {cmd}: --host needs a host"))?;
+            set(h.clone())?;
+        } else if let Some(h) = a.strip_prefix("--host=") {
+            set(h.to_string())?;
+        } else {
+            rest.push(a.clone());
+        }
+    }
+    Ok((host, rest))
+}
+
+/// `--host <name>`: a name from `[remote] hosts`, else an ssh destination.
+pub fn ssh_to(name: &str) -> Result<client::Ssh> {
+    let cfg = ply_config::load(&ply_config::default_path());
+    let host = crate::remote::resolve(name, &cfg.remote).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(client::Ssh::new(host))
+}
+
+/// How long a request to a remote plyd may take once it is through the
+/// gate: past it, the link or the host is gone.
+const REMOTE_WITHIN: Duration = Duration::from_secs(30);
+
+/// One ssh to another computer's plyd, through its gate, for a few
+/// requests; closed (ssh stopped and reaped) when dropped. Never more
+/// than the one try: a script asking is told at once what stopped it.
+pub struct Remote {
+    rt: tokio::runtime::Runtime,
+    conn: Option<client::Conn>,
+    label: String,
+}
+
+impl Remote {
+    pub fn open(ssh: &client::Ssh) -> Result<Self> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build runtime")?;
+        let label = ssh.host.label.clone();
+        match rt.block_on(client::ssh_hello(ssh)) {
+            Ok((conn, _)) => Ok(Self {
+                rt,
+                conn: Some(conn),
+                label,
+            }),
+            Err(client::Refused::Final(why) | client::Refused::Retry(why)) => {
+                bail!("can't reach {label}: {why}")
+            }
+        }
+    }
+
+    pub fn ask(&mut self, msg: &ClientMsg) -> Result<ServerMsg> {
+        let label = &self.label;
+        let conn = self.conn.as_mut().context("connection closed")?;
+        // The timer is made inside the runtime: it needs its clock.
+        match self
+            .rt
+            .block_on(async { tokio::time::timeout(REMOTE_WITHIN, conn.ask(msg)).await })
+        {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(e)) => bail!("{label}: the connection ended ({e})"),
+            Err(_) => bail!("{label}: no answer within {} s", REMOTE_WITHIN.as_secs()),
+        }
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            self.rt.block_on(conn.close());
+        }
+    }
+}
+
+/// Where a command's requests go: this computer's plyd, a fresh
+/// connection each, exactly as before `--host`; or one remote plyd over
+/// one ssh.
+pub enum Asker {
+    Here,
+    There(Box<Remote>),
+}
+
+impl Asker {
+    pub fn new(host: Option<&client::Ssh>) -> Result<Self> {
+        Ok(match host {
+            None => Asker::Here,
+            Some(ssh) => Asker::There(Box::new(Remote::open(ssh)?)),
+        })
+    }
+
+    pub fn ask(&mut self, msg: ClientMsg) -> Result<ServerMsg> {
+        match self {
+            Asker::Here => request(msg),
+            Asker::There(r) => r.ask(&msg),
+        }
+    }
+}
+
+/// The sessions of another computer's plyd (`ply ls --host`).
+pub fn remote_sessions(ssh: &client::Ssh) -> Result<Vec<SessionInfo>> {
+    match Remote::open(ssh)?.ask(&ClientMsg::ListSessions)? {
+        ServerMsg::Sessions(list) => Ok(list),
+        ServerMsg::Error(e) => bail!("daemon error: {e}"),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// One request to another computer's plyd: `ply send`, `ply rename`.
+pub fn remote_request(ssh: &client::Ssh, msg: ClientMsg) -> Result<ServerMsg> {
+    Remote::open(ssh)?.ask(&msg)
+}
+
 /// One request, one reply, over a fresh connection.
 fn request(msg: ClientMsg) -> Result<ServerMsg> {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -165,14 +307,16 @@ pub fn ls_json(list: &[SessionInfo]) -> serde_json::Value {
 
 const RUN_USAGE: &str = "usage: ply run <session> [--tab [--tiling master|manual] [--tab-title T] | \
 --split right|down|left|up [--size N%] [--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] \
-[--keep] [--new] [--no-window] [--json] -- <cmd> [args…]";
+[--keep] [--new] [--no-window] [--json] [--host H] -- <cmd> [args…]";
 
 /// `ply run`, parsed.
 #[derive(Debug, PartialEq)]
 struct RunArgs {
     session: String,
     place: RunPlace,
-    cwd: Option<std::path::PathBuf>,
+    /// As typed: made absolute here for this computer's plyd, and given
+    /// as it is to another's.
+    cwd: Option<String>,
     title: Option<String>,
     /// 3.23.0: the new tab's name (the tab bar's label, `name` of the
     /// tab in `ls --json`); a tab only. `--title` names the pane.
@@ -258,10 +402,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs> {
                 );
             }
             "--at-title" => at_title = Some(it.next().context(RUN_USAGE)?.clone()),
-            "--cwd" => {
-                let dir = it.next().context(RUN_USAGE)?;
-                out.cwd = Some(std::path::absolute(dir).context("--cwd")?);
-            }
+            "--cwd" => out.cwd = Some(it.next().context(RUN_USAGE)?.clone()),
             "--title" => out.title = Some(it.next().context(RUN_USAGE)?.clone()),
             "--tab-title" => {
                 let t = it.next().context(RUN_USAGE)?.trim().to_string();
@@ -338,9 +479,27 @@ fn is_executable(p: &std::path::Path) -> bool {
 }
 
 pub fn run(args: &[String]) -> Result<()> {
-    let a = parse_run(args)?;
+    let (host, args) = take_host("run", args)?;
+    let a = parse_run(&args)?;
+    match host {
+        None => run_here(a),
+        Some(name) => run_there(a, &ssh_to(&name)?, true),
+    }
+}
+
+/// `ply run` on this computer's plyd.
+fn run_here(a: RunArgs) -> Result<()> {
     let mut cmd = a.cmd.clone();
     cmd[0] = resolve_program(&cmd[0])?;
+    let cwd = match &a.cwd {
+        Some(dir) => Some(
+            std::path::absolute(dir)
+                .context("--cwd")?
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        None => None,
+    };
     if a.keep {
         let exe = std::env::current_exe().context("current exe")?;
         let mut wrapped = vec![
@@ -357,12 +516,57 @@ pub fn run(args: &[String]) -> Result<()> {
     let reply = request(ClientMsg::RunIn {
         session: a.session.clone(),
         create: a.create,
-        place: a.place,
-        cwd: a.cwd.map(|c| c.to_string_lossy().into_owned()),
-        title: a.title,
+        place: a.place.clone(),
+        cwd,
+        title: a.title.clone(),
         cmd,
         env,
     })?;
+    ran(a, reply, &mut Asker::Here, None)
+}
+
+/// `ply run --host`: the same request of another computer's plyd. What
+/// `run` resolves on this computer is left to that one: a bare command
+/// is found on its plyd's PATH (none of this computer's is sent), and
+/// `--cwd` must be a full path there. `--keep`'s wrapper is this
+/// computer's `ply`, so it is refused. `window`: open a remote window on
+/// the session when none is on it, as a local `run` does.
+fn run_there(a: RunArgs, ssh: &client::Ssh, window: bool) -> Result<()> {
+    if a.keep {
+        bail!(
+            "ply run: --keep with --host is not available (its wrapper is this computer's ply); leave it out, or run `ply run --keep` on {}",
+            ssh.host.label
+        );
+    }
+    if let Some(dir) = &a.cwd
+        && !dir.starts_with('/')
+    {
+        bail!("ply run: with --host, --cwd takes a full path on that computer, not {dir}");
+    }
+    let mut asker = Asker::new(Some(ssh))?;
+    let reply = asker.ask(ClientMsg::RunIn {
+        session: a.session.clone(),
+        create: a.create,
+        place: a.place.clone(),
+        cwd: a.cwd.clone(),
+        title: a.title.clone(),
+        cmd: a.cmd.clone(),
+        env: Vec::new(),
+    })?;
+    let opens = window.then_some(ssh.host.label.as_str());
+    ran(a, reply, &mut asker, Some(opens))
+}
+
+/// What `ply run` does with plyd's answer: name the tab, open a window
+/// when nobody is looking at the session, print the pane. `remote`:
+/// `None` here; `Some(Some(host))` there, a window opened on that host
+/// when one is wanted; `Some(None)` there, never a window (tests).
+fn ran(
+    a: RunArgs,
+    reply: ServerMsg,
+    asker: &mut Asker,
+    remote: Option<Option<&str>>,
+) -> Result<()> {
     let (session, pane, window, clients) = match reply {
         ServerMsg::Spawned {
             session,
@@ -377,7 +581,7 @@ pub fn run(args: &[String]) -> Result<()> {
     // the existing `RenameWindowIn`, so no protocol change; the pane is
     // already running, so a refusal is said and the run still succeeds.
     if let Some(name) = a.tab_title {
-        match request(ClientMsg::RenameWindowIn {
+        match asker.ask(ClientMsg::RenameWindowIn {
             session: session.clone(),
             index: window as usize,
             name,
@@ -391,7 +595,16 @@ pub fn run(args: &[String]) -> Result<()> {
     // Nobody is looking at the session: open a window on it, where the
     // new pane already has the focus.
     if clients == 0 && a.window {
-        crate::launch_window(&["attach".into(), session.clone()])?;
+        match remote {
+            None => crate::launch_window(&["attach".into(), session.clone()])?,
+            Some(Some(host)) => crate::launch_window(&[
+                "attach".into(),
+                "--host".into(),
+                host.into(),
+                session.clone(),
+            ])?,
+            Some(None) => {}
+        }
     }
     if a.json {
         println!(
@@ -404,9 +617,15 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-const CLOSE_USAGE: &str = "usage: ply close-pane <pane id> [--session S] [--title T]";
+const CLOSE_USAGE: &str = "usage: ply close-pane <pane id> [--session S] [--title T] [--host H]";
 
 pub fn close_pane(args: &[String]) -> Result<()> {
+    let (host, args) = take_host("close-pane", args)?;
+    let ssh = host.as_deref().map(ssh_to).transpose()?;
+    close_pane_on(&args, ssh.as_ref())
+}
+
+fn close_pane_on(args: &[String], ssh: Option<&client::Ssh>) -> Result<()> {
     let mut it = args.iter();
     let (mut pane, mut session, mut name) = (None, None, None);
     while let Some(a) = it.next() {
@@ -426,7 +645,7 @@ pub fn close_pane(args: &[String]) -> Result<()> {
         }
     }
     let pane = PaneId(pane.context(CLOSE_USAGE)?);
-    match request(ClientMsg::ClosePaneById {
+    match Asker::new(ssh)?.ask(ClientMsg::ClosePaneById {
         pane,
         session,
         name,
@@ -959,6 +1178,211 @@ fn wait_for_key() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn strs(s: &[&str]) -> Vec<String> {
+        s.iter().map(|w| w.to_string()).collect()
+    }
+
+    /// `--host` is taken from a command's flags, never from its own words:
+    /// `send`'s text, or what follows `--`.
+    #[test]
+    fn host_is_taken_from_the_flags_only() {
+        let take = |cmd: &str, a: &[&str]| take_host(cmd, &strs(a));
+        assert_eq!(
+            take("ls", &["--json", "--host", "mini"]).unwrap(),
+            (Some("mini".into()), strs(&["--json"]))
+        );
+        assert_eq!(
+            take("send", &["-n", "--host=mini", "main", "--host", "x"]).unwrap(),
+            (Some("mini".into()), strs(&["-n", "main", "--host", "x"]))
+        );
+        assert_eq!(
+            take(
+                "run",
+                &["main", "--host", "mini", "--", "ssh", "--host", "x"]
+            )
+            .unwrap(),
+            (
+                Some("mini".into()),
+                strs(&["main", "--", "ssh", "--host", "x"])
+            )
+        );
+        assert_eq!(
+            take("rename", &["a", "b"]).unwrap(),
+            (None, strs(&["a", "b"]))
+        );
+        let e = take("rename", &["a", "b", "--host"]).unwrap_err();
+        assert_eq!(e.to_string(), "ply rename: --host needs a host");
+        let e = take("ls", &["--host", "a", "--host=b"]).unwrap_err();
+        assert_eq!(e.to_string(), "ply ls: --host given twice");
+    }
+
+    /// A scratch dir for a stand-in ssh, removed on drop.
+    struct At(std::path::PathBuf);
+
+    impl Drop for At {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl At {
+        fn new(tag: &str) -> Self {
+            let dir = std::path::PathBuf::from(format!("/tmp/p{:x}g{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn runs(&self) -> usize {
+            std::fs::read_to_string(self.0.join("count"))
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        }
+    }
+
+    /// `ply <args…>`, this build's, as a script runs it: its ssh is the
+    /// stand-in in `at` (first on PATH), and everything it could touch
+    /// of this computer — home, ply's folder, runtime dir, config — is a
+    /// scratch dir. Its exit status and stdout, and its stderr.
+    fn ply_here(at: &At, args: &[&str]) -> (bool, String, String) {
+        let home = at.0.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = format!("{}:/usr/bin:/bin", at.0.display());
+        let out = std::process::Command::new(crate::scratch::workspace_bin("ply"))
+            .args(args)
+            .env_clear()
+            .env("PATH", path)
+            .env("HOME", &home)
+            .env("KLUG_HOME", home.join(".klugutils"))
+            .env("XDG_RUNTIME_DIR", &home)
+            .env("PLY_STATE_DIR", &home)
+            .env("PLY_CONFIG", home.join("config.toml"))
+            .env("ZDOTDIR", &home)
+            .env("PLY_NO_FOCUS", "1")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    /// `--host` on the plain commands, end to end: this build's `ply`
+    /// with a stand-in ssh first on PATH, which runs this build's own
+    /// `ply __bridge` against a scratch plyd. `run` starts a pane there,
+    /// `ls` lists it, `send` types into it, `rename` renames its session
+    /// and `close-pane` closes it — one ssh each, none left running, the
+    /// daemon the same one throughout. No window is opened (`--no-window`),
+    /// and this computer's plyd is never asked.
+    #[test]
+    fn the_plain_commands_reach_another_computers_plyd() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut d = rt.block_on(crate::scratch::Daemon::start("ch"));
+        let at = At::new("ci");
+        let ssh = crate::scratch::fake_ssh(&at.0, &d.dir);
+        let ok = |args: &[&str]| {
+            let (ok, out, err) = ply_here(&at, args);
+            assert!(ok, "ply {args:?}: {err}");
+            out
+        };
+
+        // run: a new session there, a pane running a command there.
+        let pane = ok(&[
+            "run",
+            "work",
+            "--new",
+            "--no-window",
+            "--host",
+            "box",
+            "--",
+            "/bin/sh",
+            "-c",
+            "sleep 60",
+        ]);
+        let pane = pane.trim().to_string();
+        assert!(pane.parse::<u64>().is_ok(), "{pane:?}");
+        assert_eq!(at.runs(), 1);
+        // The ssh it ran: the destination as given, then the bridge.
+        let argv = std::fs::read_to_string(at.0.join("argv")).unwrap();
+        assert!(argv.ends_with("box\nply\n__bridge\n"), "{argv}");
+
+        // ls, as here.
+        assert_eq!(ok(&["ls", "--host", "box"]), "* work\n");
+        let json: serde_json::Value =
+            serde_json::from_str(&ok(&["ls", "--json", "--host=box"])).unwrap();
+        assert_eq!(json[0]["name"], "work");
+        assert_eq!(json[0]["tabs"][0]["panes"][0]["id"].to_string(), pane);
+
+        // send, then rename.
+        ok(&["send", "--host", "box", "work", "true"]);
+        assert_eq!(
+            ok(&["rename", "--host", "box", "work", "job"]),
+            "renamed work -> job\n"
+        );
+        assert_eq!(ok(&["ls", "--host", "box"]), "* job\n");
+
+        // close-pane, by the id `run` printed: its only pane, so the
+        // session ends with it.
+        ok(&["close-pane", &pane, "--session", "job", "--host", "box"]);
+        let t0 = std::time::Instant::now();
+        while ok(&["ls", "--host", "box"]).contains("* job") {
+            assert!(t0.elapsed().as_secs() < 10, "the pane never closed");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        // A command that doesn't take --host says so, and runs no ssh.
+        let runs = at.runs();
+        let (ok_delete, _, err) = ply_here(&at, &["delete", "job", "--host", "box"]);
+        assert!(!ok_delete);
+        assert!(
+            err.contains("--host is for attach, ls, send, run, rename and close-pane"),
+            "{err}"
+        );
+        assert_eq!(at.runs(), runs);
+
+        // --cwd must be a path there; --keep is this computer's.
+        let rel = parse_run(&strs(&["job", "--cwd", "src", "--", "true"])).unwrap();
+        let e = run_there(rel, &ssh, false).unwrap_err().to_string();
+        assert!(
+            e.contains("--cwd takes a full path on that computer"),
+            "{e}"
+        );
+        let keep = parse_run(&strs(&["job", "--keep", "--", "true"])).unwrap();
+        let e = run_there(keep, &ssh, false).unwrap_err().to_string();
+        assert!(e.contains("--keep with --host is not available"), "{e}");
+
+        // No plyd there: said at once, after one ssh.
+        let before = at.runs();
+        std::fs::write(at.0.join("away"), "").unwrap();
+        let (ok_ls, _, err) = ply_here(&at, &["ls", "--host", "box"]);
+        assert!(!ok_ls);
+        assert!(
+            err.contains("can't reach box: no plyd running on "),
+            "{err}"
+        );
+        assert_eq!(at.runs(), before + 1);
+
+        assert!(d.alive(), "{}", d.log());
+        // Every ssh ended with its command.
+        let pid: i32 = std::fs::read_to_string(at.0.join("ssh.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "ssh left behind");
+        // Nothing of this computer's was started: no plyd socket in the
+        // scratch runtime dir the commands were given.
+        assert!(
+            !at.0.join("home/ply/sock").exists(),
+            "a plyd was started here"
+        );
+    }
 
     /// A stand-in plyd on `sock`: says hello, reads one request, and
     /// answers it with `reply` (or never, with `None`).

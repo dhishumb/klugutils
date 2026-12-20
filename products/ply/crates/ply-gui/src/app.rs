@@ -198,6 +198,9 @@ pub enum UserEvent {
     /// A remote window's reconnect attempt failed, and why; it tries
     /// again.
     RemoteRetry(String),
+    /// A remote window's host answered, with no plyd serving there (it is
+    /// restarting, most likely), and why; it waits for one a while.
+    RemoteWaiting(String),
     /// The daemon answered a reconnect as release `version` (after a
     /// hot-swap, most often). `lost`: it wouldn't serve this window, and
     /// why. Either way the window may follow it (`follow`).
@@ -2248,6 +2251,13 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(host) = &state.remote {
                     state.remote_down = true;
                     state.notice = Some((crate::remote::reconnecting(host, Some(&why)), None));
+                    state.window.request_redraw();
+                }
+            }
+            UserEvent::RemoteWaiting(why) => {
+                if let Some(host) = &state.remote {
+                    state.remote_down = true;
+                    state.notice = Some((crate::remote::waiting(host, &why), None));
                     state.window.request_redraw();
                 }
             }

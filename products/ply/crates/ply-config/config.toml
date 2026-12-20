@@ -107,7 +107,7 @@
 # masters = 1                  # master panes a tab starts with (⌘p = / ⌘p - per tab)
 
 [remote]
-# hosts = {}                   # short names for `ply attach --host <name>`: an ssh destination each; a name not here is used as a destination itself
+# hosts = {}                   # short names for `--host <name>` (ply attach, ls, send, run, rename, close-pane): an ssh destination each; a name not here is used as a destination itself
 # A host whose ssh commands don't find `ply` on their PATH (a
 # non-interactive shell's: on macOS often without ~/.local/bin) takes
 # its full path as `ply`. Example:

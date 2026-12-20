@@ -12,9 +12,48 @@ use tokio::sync::{Mutex, broadcast};
 
 use crate::mux::{Mux, ScreenDump, Session, SessionEvent};
 
+/// How far one window may fall behind the session it shows, in bytes of
+/// output queued for it and not yet written to its socket. Past it, what
+/// is queued is dropped and the window is sent a clean re-render instead
+/// (`Backlog`). A window on this machine reads as fast as plyd writes and
+/// never comes near it; one behind a slow or stalled link would otherwise
+/// hold everything its session printed since. 4 MiB is a few seconds of a
+/// `cat` over a fast link, and on a slow one the re-render is the
+/// quicker way to the current screen anyway.
+pub(crate) const BACKLOG_MAX: usize = 4 * 1024 * 1024;
+
+/// What an event costs in a backlog beyond its bytes of output: the
+/// event itself, so a flood of small ones is bounded too.
+const EVENT_COST: usize = 64;
+
+/// How long one frame may take to go out before the window is dropped:
+/// it has taken nothing in that long (a laptop asleep behind a bridge, a
+/// window frozen), and the connection, its size counted in the session and
+/// its backlog are let go. A window still there finds plyd again on its
+/// own, as after any restart, and is sent the screen as it is.
+pub(crate) const STALL_MAX: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// A connection's way out: its socket's write half, and the word that it
+/// stalled.
+pub(crate) struct Out {
+    w: Mutex<tokio::net::unix::OwnedWriteHalf>,
+    stalled: tokio::sync::Notify,
+    stall_max: std::time::Duration,
+}
+
+impl Out {
+    fn new(w: tokio::net::unix::OwnedWriteHalf) -> Arc<Self> {
+        Arc::new(Self {
+            w: Mutex::new(w),
+            stalled: tokio::sync::Notify::new(),
+            stall_max: STALL_MAX,
+        })
+    }
+}
+
 pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<()> {
     let (mut reader, writer) = stream.into_split();
-    let writer = Arc::new(Mutex::new(writer));
+    let writer = Out::new(writer);
 
     // 1. Handshake.
     let hello: ClientMsg = read_frame(&mut reader).await?;
@@ -115,7 +154,18 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
     };
 
     loop {
-        let msg: ClientMsg = match read_frame(&mut reader).await {
+        let read = tokio::select! {
+            r = read_frame(&mut reader) => r,
+            () = writer.stalled.notified() => {
+                tracing::warn!(
+                    conn = conn_id,
+                    "a window took no output for {} minutes; dropped it (its sessions keep running, and a window still there re-attaches)",
+                    writer.stall_max.as_secs() / 60
+                );
+                break;
+            }
+        };
+        let msg: ClientMsg = match read {
             Ok(m) => m,
             Err(ProtocolError::Closed) => break,
             Err(e) => {
@@ -995,7 +1045,7 @@ impl Drop for Watching {
 /// they are, so a window that attaches sees what happened before it.
 async fn pump_notices(
     mut rx: broadcast::Receiver<crate::notices::Push>,
-    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    writer: Arc<Out>,
     notices: Arc<crate::notices::Notices>,
     conn_id: u64,
 ) {
@@ -1089,141 +1139,295 @@ async fn step_aside(mux: &Arc<Mutex<Mux>>, client: &str) {
     std::process::exit(0);
 }
 
+/// One window's queue of its session's events, bounded in bytes
+/// ([`BACKLOG_MAX`]). The session's broadcast is drained into it as fast
+/// as events come, and the window's socket is written from it as fast as
+/// the window takes them; only the difference is held, and never more
+/// than the bound. Past it, everything a clean re-render covers (output,
+/// resizes, layouts, adopted panes) is dropped and the window is resynced
+/// from the daemon's screens instead; what a re-render does not say (a
+/// pane exited, the session ended, a raise, an inspect) is kept.
+#[derive(Default)]
+struct Backlog {
+    queue: std::collections::VecDeque<SessionEvent>,
+    /// What `queue` costs: its output bytes plus [`EVENT_COST`] each.
+    bytes: usize,
+    /// Something was dropped: the next thing sent is a fresh layout and
+    /// every pane's screen.
+    resync: bool,
+    /// Bytes dropped since the last resync, for the log.
+    dropped: usize,
+    /// The session's broadcast is gone: send what is queued, then stop.
+    closed: bool,
+    /// The bound; [`BACKLOG_MAX`] but in tests.
+    max: usize,
+}
+
+/// What a writer does next.
+enum Next {
+    Event(SessionEvent),
+    /// Send a clean re-render; this many bytes were dropped for it.
+    Resync(usize),
+    Wait,
+    Closed,
+}
+
+fn cost(ev: &SessionEvent) -> usize {
+    EVENT_COST
+        + match ev {
+            SessionEvent::Output { bytes, .. } => bytes.len(),
+            _ => 0,
+        }
+}
+
+/// What a clean re-render (a fresh layout, then every pane's screen at
+/// its size) makes unnecessary to send.
+fn covered_by_resync(ev: &SessionEvent) -> bool {
+    matches!(
+        ev,
+        SessionEvent::Output { .. }
+            | SessionEvent::Resized { .. }
+            | SessionEvent::Layout
+            | SessionEvent::PaneAdopted(_)
+    )
+}
+
+impl Backlog {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, ev: SessionEvent) {
+        // The supervisor turns these into marks and desktop notices, which
+        // reach windows through `pump_notices`: nothing to queue.
+        if matches!(ev, SessionEvent::Notice { .. }) {
+            return;
+        }
+        self.bytes += cost(&ev);
+        self.queue.push_back(ev);
+        if self.bytes > self.max {
+            self.fall_behind();
+        }
+    }
+
+    /// Too far behind (or the broadcast itself skipped events): drop what
+    /// a resync covers, and resync.
+    fn fall_behind(&mut self) {
+        let before = self.bytes;
+        self.queue.retain(|e| !covered_by_resync(e));
+        self.bytes = self.queue.iter().map(cost).sum();
+        if self.bytes > self.max {
+            // Only what a resync can't say, and still too much: a
+            // pathological flood of exits. The bound holds regardless.
+            self.queue.clear();
+            self.bytes = 0;
+        }
+        self.dropped += before - self.bytes;
+        self.resync = true;
+    }
+
+    fn next(&mut self) -> Next {
+        if std::mem::take(&mut self.resync) {
+            return Next::Resync(std::mem::take(&mut self.dropped));
+        }
+        match self.queue.pop_front() {
+            Some(ev) => {
+                self.bytes -= cost(&ev);
+                Next::Event(ev)
+            }
+            None if self.closed => Next::Closed,
+            None => Next::Wait,
+        }
+    }
+}
+
 /// Forward a session's events to one client. `floor` is, per pane, the
 /// sequence of the last dump this client was sent; events at or below it
 /// are already on the client's screen and are dropped, not forwarded.
+///
+/// Two halves in one task: one drains the session's broadcast into this
+/// window's [`Backlog`], the other writes the backlog to the socket. A
+/// window that stops reading stalls only the writer; the drain goes on,
+/// and the backlog, not the broadcast, is what falls behind — within its
+/// bound, then resynced. (Before, the writer read the broadcast itself:
+/// a stuck window held its session's whole broadcast, 1,024 events of up
+/// to 256 KiB, about 256 MiB.)
 async fn pump_events(
+    rx: broadcast::Receiver<SessionEvent>,
+    writer: Arc<Out>,
+    session: Arc<Mutex<Session>>,
+    conn_id: u64,
+    floor: HashMap<PaneId, u64>,
+) {
+    pump_events_within(rx, writer, session, conn_id, floor, BACKLOG_MAX).await
+}
+
+async fn pump_events_within(
     mut rx: broadcast::Receiver<SessionEvent>,
-    writer: Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    writer: Arc<Out>,
     session: Arc<Mutex<Session>>,
     conn_id: u64,
     mut floor: HashMap<PaneId, u64>,
+    max: usize,
 ) {
-    loop {
-        match rx.recv().await {
-            Ok(SessionEvent::Output { pane, seq, bytes }) => {
-                if already_replayed(&floor, pane, seq) {
-                    continue;
-                }
-                if send(&writer, &ServerMsg::PaneOutput { pane, bytes })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok(SessionEvent::Resized {
-                pane,
-                seq,
-                rows,
-                cols,
-            }) => {
-                if already_replayed(&floor, pane, seq) {
-                    continue;
-                }
-                if send(&writer, &ServerMsg::PaneResized { pane, rows, cols })
-                    .await
-                    .is_err()
-                {
-                    break;
+    let backlog = std::sync::Mutex::new(Backlog::new(max));
+    let lock = || backlog.lock().unwrap_or_else(|p| p.into_inner());
+    let ready = tokio::sync::Notify::new();
+    let drain = async {
+        loop {
+            let got = rx.recv().await;
+            {
+                let mut b = lock();
+                match got {
+                    Ok(ev) => b.push(ev),
+                    // The broadcast itself overran this window's place in
+                    // it (the drain starved): the same as falling behind.
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::warn!(conn = conn_id, skipped, "window lagged the session");
+                        b.fall_behind();
+                    }
+                    Err(broadcast::error::RecvError::Closed) => b.closed = true,
                 }
             }
-            Ok(SessionEvent::Layout) => {
-                // The broadcast carries the session default; each client
-                // gets the layout from its own point of view instead.
-                let snap = {
-                    let s = session.lock().await;
-                    // A pane gone from the session (exited, closed, moved
-                    // away) has no more events here to drop. Ids are never
-                    // reused, and one that comes back is re-floored by its
-                    // `PaneAdopted`.
-                    prune_floor(&mut floor, &s.panes);
-                    s.snapshot_for(conn_id)
-                };
-                if send(&writer, &ServerMsg::Layout(snap)).await.is_err() {
-                    break;
-                }
+            ready.notify_one();
+            if lock().closed {
+                // The writer sends what is queued, then ends the pump.
+                std::future::pending::<()>().await;
             }
-            Ok(SessionEvent::PaneAdopted(pane)) => {
-                // The pane arrives with a screenful of output already on
-                // it, so send the same clean re-render an attach would.
-                let dump = session.lock().await.panes.get(&pane).and_then(|p| p.dump());
-                match send_replays(&writer, dump.into_iter().collect()).await {
-                    Ok(f) => floor.extend(f),
-                    Err(_) => break,
-                }
-            }
-            Ok(SessionEvent::PaneExit(pane, status)) => {
-                if send(&writer, &ServerMsg::PaneExit { pane, status })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Ok(SessionEvent::Raise) => {
-                if send(&writer, &ServerMsg::Raise).await.is_err() {
-                    break;
-                }
-            }
-            Ok(SessionEvent::InspectReplica { pane, req }) => {
-                if send(&writer, &ServerMsg::InspectReplica { req, pane })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            // The supervisor turns these into marks and desktop notices,
-            // which reach windows through `pump_notices`.
-            Ok(SessionEvent::Notice { .. }) => {}
-            // Its last shell exited: the window closes on this. The
-            // connection stays up; a hang-up would read as a daemon
-            // restart, and the window would reconnect to a new session.
-            Ok(SessionEvent::Ended) => {
-                let name = session.lock().await.name.clone();
-                if send(&writer, &ServerMsg::SessionDeleted { name })
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                // We dropped output on the floor; the client's parser is
-                // now out of sync (possibly mid-escape). Resend a clean
-                // render of every pane rather than let it stay garbled.
-                // A layout change may have been among what was dropped,
-                // so the client gets a fresh one first. The dumps carry
-                // the sequence they reflect; whatever is still queued at
-                // or below it is applied on the daemon's screen already
-                // and must not land on the client's a second time.
-                tracing::warn!(skipped, "client lagged; resyncing from screen state");
-                let (snap, dumps) = {
-                    let s = session.lock().await;
-                    (s.snapshot_for(conn_id), s.screen_dumps())
-                };
-                if send(&writer, &ServerMsg::Layout(snap)).await.is_err() {
-                    return;
-                }
-                match send_replays(&writer, dumps).await {
-                    Ok(f) => floor.extend(f),
-                    Err(_) => return,
-                }
-                continue;
-            }
-            Err(broadcast::error::RecvError::Closed) => break,
         }
+    };
+    let write = async {
+        loop {
+            let next = lock().next();
+            let sent = match next {
+                Next::Wait => {
+                    ready.notified().await;
+                    continue;
+                }
+                Next::Closed => return,
+                Next::Resync(dropped) => {
+                    // The client's parser is out of step with the panes
+                    // (possibly mid-escape). Resend a clean render of every
+                    // pane rather than let it stay garbled; a layout change
+                    // may have been among what was dropped, so a fresh one
+                    // first. The dumps carry the sequence they reflect;
+                    // whatever is still queued at or below it is applied on
+                    // the daemon's screen already and must not land on the
+                    // client's a second time.
+                    tracing::warn!(
+                        conn = conn_id,
+                        dropped,
+                        "window fell behind; resyncing it from the screens"
+                    );
+                    let (snap, dumps) = {
+                        let s = session.lock().await;
+                        (s.snapshot_for(conn_id), s.screen_dumps())
+                    };
+                    match send(&writer, &ServerMsg::Layout(snap)).await {
+                        Ok(()) => send_replays(&writer, dumps).await.map(|f| floor.extend(f)),
+                        Err(e) => Err(e),
+                    }
+                }
+                Next::Event(ev) => forward(ev, &writer, &session, conn_id, &mut floor).await,
+            };
+            if sent.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = drain => {}
+        () = write => {}
     }
-    let _ = writer.lock().await.shutdown().await;
+    let _ = writer.w.lock().await.shutdown().await;
 }
 
-async fn send(
-    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
-    msg: &ServerMsg,
+/// Send one of the session's events to the window, as it applies to this
+/// window.
+async fn forward(
+    ev: SessionEvent,
+    writer: &Arc<Out>,
+    session: &Arc<Mutex<Session>>,
+    conn_id: u64,
+    floor: &mut HashMap<PaneId, u64>,
 ) -> Result<(), ProtocolError> {
-    let mut w = writer.lock().await;
-    write_frame(&mut *w, msg).await
+    match ev {
+        SessionEvent::Output { pane, seq, bytes } => {
+            if already_replayed(floor, pane, seq) {
+                return Ok(());
+            }
+            send(writer, &ServerMsg::PaneOutput { pane, bytes }).await
+        }
+        SessionEvent::Resized {
+            pane,
+            seq,
+            rows,
+            cols,
+        } => {
+            if already_replayed(floor, pane, seq) {
+                return Ok(());
+            }
+            send(writer, &ServerMsg::PaneResized { pane, rows, cols }).await
+        }
+        SessionEvent::Layout => {
+            // The broadcast carries the session default; each client
+            // gets the layout from its own point of view instead.
+            let snap = {
+                let s = session.lock().await;
+                // A pane gone from the session (exited, closed, moved
+                // away) has no more events here to drop. Ids are never
+                // reused, and one that comes back is re-floored by its
+                // `PaneAdopted`.
+                prune_floor(floor, &s.panes);
+                s.snapshot_for(conn_id)
+            };
+            send(writer, &ServerMsg::Layout(snap)).await
+        }
+        SessionEvent::PaneAdopted(pane) => {
+            // The pane arrives with a screenful of output already on
+            // it, so send the same clean re-render an attach would.
+            let dump = session.lock().await.panes.get(&pane).and_then(|p| p.dump());
+            let f = send_replays(writer, dump.into_iter().collect()).await?;
+            floor.extend(f);
+            Ok(())
+        }
+        SessionEvent::PaneExit(pane, status) => {
+            send(writer, &ServerMsg::PaneExit { pane, status }).await
+        }
+        SessionEvent::Raise => send(writer, &ServerMsg::Raise).await,
+        SessionEvent::InspectReplica { pane, req } => {
+            send(writer, &ServerMsg::InspectReplica { req, pane }).await
+        }
+        // Never queued (`Backlog::push`).
+        SessionEvent::Notice { .. } => Ok(()),
+        // Its last shell exited: the window closes on this. The
+        // connection stays up; a hang-up would read as a daemon
+        // restart, and the window would reconnect to a new session.
+        SessionEvent::Ended => {
+            let name = session.lock().await.name.clone();
+            send(writer, &ServerMsg::SessionDeleted { name }).await
+        }
+    }
+}
+
+/// Write one frame, within the connection's stall bound: a window that
+/// has taken nothing for that long is dropped (`Out::stalled` ends its
+/// handler), and every task writing to it stops.
+async fn send(writer: &Arc<Out>, msg: &ServerMsg) -> Result<(), ProtocolError> {
+    let mut w = writer.w.lock().await;
+    match tokio::time::timeout(writer.stall_max, write_frame(&mut *w, msg)).await {
+        Ok(sent) => sent,
+        Err(_) => {
+            writer.stalled.notify_one();
+            Err(ProtocolError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the window took no output",
+            )))
+        }
+    }
 }
 
 /// Send each pane's clean re-render: the size first, so the client's
@@ -1231,7 +1435,7 @@ async fn send(
 /// pane is not the window's size), then the dump. Returns the sequence
 /// each dump reflects, for `pump_events` to drop what it already covers.
 async fn send_replays(
-    writer: &Arc<Mutex<tokio::net::unix::OwnedWriteHalf>>,
+    writer: &Arc<Out>,
     dumps: Vec<ScreenDump>,
 ) -> Result<HashMap<PaneId, u64>, ProtocolError> {
     let mut floor = HashMap::with_capacity(dumps.len());
@@ -1551,5 +1755,177 @@ mod tests {
         assert!(!already_replayed(&floor, a, 8));
         // A pane the client never got a dump for has nothing to drop.
         assert!(!already_replayed(&floor, b, 1));
+    }
+
+    fn output(seq: u64, n: usize) -> SessionEvent {
+        SessionEvent::Output {
+            pane: PaneId(1),
+            seq,
+            bytes: vec![b'x'; n],
+        }
+    }
+
+    /// A backlog never holds more than its bound. Past it, what a resync
+    /// re-renders is dropped and a resync is due; what it doesn't say (a
+    /// pane exited, the session ended) is kept, in order, after it.
+    #[test]
+    fn a_backlog_is_bounded_and_falls_back_to_a_resync() {
+        let max = 64 * 1024;
+        let mut b = Backlog::new(max);
+        b.push(output(1, 1000));
+        b.push(SessionEvent::PaneExit(PaneId(2), Some(0)));
+        b.push(SessionEvent::Notice {
+            pane: PaneId(1),
+            what: crate::notices::Happened::Bell,
+        });
+        assert_eq!(b.queue.len(), 2, "a notice is never queued");
+        let mut most = 0;
+        for seq in 2..1000 {
+            b.push(output(seq, 4096));
+            most = most.max(b.bytes);
+            assert!(b.bytes <= max, "{} bytes held", b.bytes);
+        }
+        b.push(SessionEvent::Ended);
+        assert!(most > max / 2, "never came near the bound: {most}");
+        // Already behind: the resync first, with what it replaced…
+        let Next::Resync(dropped) = b.next() else {
+            panic!("no resync")
+        };
+        assert!(dropped > 999 * 4096 - max, "dropped {dropped}");
+        // …then what it can't say, in order, and whatever came since.
+        assert!(matches!(
+            b.next(),
+            Next::Event(SessionEvent::PaneExit(p, Some(0))) if p == PaneId(2)
+        ));
+        let mut rest = Vec::new();
+        while let Next::Event(e) = b.next() {
+            rest.push(e);
+        }
+        assert!(matches!(rest.last(), Some(SessionEvent::Ended)), "lost");
+        assert_eq!(b.bytes, 0);
+        assert!(matches!(b.next(), Next::Wait));
+        b.closed = true;
+        assert!(matches!(b.next(), Next::Closed));
+    }
+
+    /// A window's pump over a socket pair: the session's broadcast in,
+    /// the window's end of the socket out, a session with nothing
+    /// running (so a resync is its layout alone).
+    struct Pumped {
+        tx: broadcast::Sender<SessionEvent>,
+        window: tokio::net::UnixStream,
+        out: Arc<Out>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    fn pumped(max: usize, stall_max: std::time::Duration) -> Pumped {
+        let (window, plyd) = tokio::net::UnixStream::pair().unwrap();
+        let (_r, w) = plyd.into_split();
+        let out = Arc::new(Out {
+            w: Mutex::new(w),
+            stalled: tokio::sync::Notify::new(),
+            stall_max,
+        });
+        let (tx, rx) = broadcast::channel(SESSION_EVENT_CAPACITY_FOR_TESTS);
+        let session = Arc::new(Mutex::new(crate::mux::tests::bare_session(vec![
+            crate::mux::tests::tab("t", 1),
+        ])));
+        let task = tokio::spawn(pump_events_within(
+            rx,
+            out.clone(),
+            session,
+            7,
+            HashMap::new(),
+            max,
+        ));
+        Pumped {
+            tx,
+            window,
+            out,
+            task,
+        }
+    }
+
+    const SESSION_EVENT_CAPACITY_FOR_TESTS: usize = 1024;
+
+    /// Wait until the pump has taken every event off the broadcast: what
+    /// the window hasn't read is in its backlog now, not the broadcast's.
+    async fn drained(tx: &broadcast::Sender<SessionEvent>) {
+        let t0 = std::time::Instant::now();
+        while !tx.is_empty() {
+            assert!(t0.elapsed().as_secs() < 10, "the pump never drained");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    /// A window that stops reading while its session prints 32 MiB: the
+    /// pump drains the session's broadcast regardless, holds no more than
+    /// its bound for the window, and when the window reads again it gets
+    /// a resync (a fresh layout) and only the output since — never the
+    /// 32 MiB it missed. Before, the 1,024-event broadcast held all of it
+    /// for the stuck window (up to about 256 MiB).
+    #[tokio::test]
+    async fn a_window_that_stops_reading_is_resynced_at_the_bound() {
+        let max = 1024 * 1024;
+        let p = pumped(max, std::time::Duration::from_secs(60));
+        let chunk = 128 * 1024;
+        let n = 256u64; // 32 MiB, well within the broadcast's 1,024 events
+        for seq in 1..=n {
+            p.tx.send(output(seq, chunk)).unwrap();
+            // The pump takes each as it comes, as from a running pane:
+            // the first fills the window's socket and the writer blocks
+            // on it; the rest pile up behind.
+            tokio::task::yield_now().await;
+        }
+        p.tx.send(SessionEvent::PaneExit(PaneId(1), Some(0)))
+            .unwrap();
+        drained(&p.tx).await;
+
+        // Now read: everything until the exit.
+        let (mut r, _w) = p.window.into_split();
+        let (mut got, mut layouts) = (0usize, 0);
+        loop {
+            let msg: ServerMsg =
+                tokio::time::timeout(std::time::Duration::from_secs(10), read_frame(&mut r))
+                    .await
+                    .expect("the pump went quiet")
+                    .unwrap();
+            match msg {
+                ServerMsg::PaneOutput { bytes, .. } => got += bytes.len(),
+                ServerMsg::Layout(_) => layouts += 1,
+                ServerMsg::PaneExit { .. } => break,
+                _ => {}
+            }
+        }
+        let missed = n as usize * chunk;
+        eprintln!("{missed} bytes printed, {got} sent to the stalled window");
+        assert_eq!(layouts, 1, "no resync");
+        // What was in the socket before it filled, plus at most the bound.
+        assert!(got <= max + 4 * chunk, "{got} bytes held for the window");
+        assert!(!p.task.is_finished(), "the pump stopped");
+        p.task.abort();
+    }
+
+    /// A window that takes nothing for the stall bound is let go: its
+    /// pump stops, says the window stalled (which ends the connection's
+    /// handler), and holds nothing for it from then on.
+    #[tokio::test]
+    async fn a_window_that_takes_nothing_is_dropped() {
+        let p = pumped(1024 * 1024, std::time::Duration::from_millis(300));
+        for seq in 1..=64 {
+            p.tx.send(output(seq, 64 * 1024)).unwrap();
+            tokio::task::yield_now().await;
+        }
+        let stalled = p.out.stalled.notified();
+        tokio::time::timeout(std::time::Duration::from_secs(10), stalled)
+            .await
+            .expect("never said the window stalled");
+        tokio::time::timeout(std::time::Duration::from_secs(10), p.task)
+            .await
+            .expect("the pump kept going")
+            .unwrap();
+        // Gone from the session's broadcast: nothing more is held for it.
+        assert_eq!(p.tx.receiver_count(), 0);
+        drop(p.window);
     }
 }

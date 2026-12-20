@@ -63,7 +63,9 @@ Features at a glance:
   one session with independent focus; layouts persisted across
   restarts, panes come back with a clean prompt in their directory.
 - **Remote windows** — `ply attach --host <host>` opens a window on
-  another computer's sessions over ssh (the same ply release on both).
+  another computer's sessions over ssh (a ply of the same protocol on
+  both); `ls`, `send`, `run`, `rename` and `close-pane` take `--host`
+  too.
 - **Keymaps** — ⌘ chords by default, or `preset = "zellij"` for
   zellij's `Ctrl+p/t/n/h/s/o/g` modes; every chord overridable.
 - **GPU rendering** — wgpu textured-quad pipeline + glyphon for text,

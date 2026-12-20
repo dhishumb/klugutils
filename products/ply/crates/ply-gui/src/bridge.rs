@@ -8,11 +8,15 @@
 //! `hello_verdict` / `step_aside`). From a local window that is how an
 //! upgrade lands; from another computer it would restart someone's daemon
 //! and, with nothing newer installed, end every shell on it. So the
-//! client's `Hello` is checked here first, against this `ply` and against
-//! the release the running plyd publishes beside its socket
-//! (`<run>/version`), and plyd only ever sees a `Hello` from its own
-//! release. Every refusal is one `ServerMsg::Error` frame, then exit 1.
-//! The bridge never starts a daemon either: none running is a refusal too.
+//! client's `Hello` never reaches plyd. The gate reads the release and
+//! protocol the running plyd publishes beside its socket (`<run>/version`)
+//! and lets in a client of the same *protocol*, whatever its release: the
+//! frames past the handshake are the protocol's, and two computers updated
+//! on different days would otherwise refuse each other most of the time.
+//! plyd is then greeted with a `Hello` of its own release, so it never
+//! sees another one. Every refusal is one `ServerMsg::Error` frame, then
+//! exit 1. The bridge never starts a daemon either: none running is a
+//! refusal too.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -51,29 +55,38 @@ impl Gate {
     }
 
     fn no_plyd(&self) -> String {
-        format!(
-            "no plyd running on {} (open ply there once to start it)",
-            self.host
-        )
+        no_plyd(&self.host)
     }
 
-    /// The socket to plyd, or why this client may not have it. Nothing
-    /// is sent to plyd here.
-    pub async fn admit(&self, hello: &Hello) -> Result<UnixStream, String> {
+    /// A client of another protocol than the running plyd's: both sides
+    /// named, and which one to update. A window whose protocol is this
+    /// host's installed `ply`'s, ahead of the plyd still running, needs
+    /// only that plyd to move onto it.
+    fn other_protocol(&self, hello: &Hello, dv: &str, dp: u32) -> String {
+        let host = &self.host;
+        let (cv, cp) = (&hello.version, hello.protocol_version);
+        if cp > dp && cp == self.protocol {
+            return format!(
+                "{host} runs plyd {dv} (protocol {dp}) under ply {} (protocol {cp}), which matches this computer: type `upgrade` in a ply window on {host}, then try again",
+                self.version
+            );
+        }
+        let sides = format!(
+            "{host} runs ply {dv} (protocol {dp}) and this computer ply {cv} (protocol {cp})"
+        );
+        if cp < dp {
+            format!("{sides}: update ply here (./klug update), then try again")
+        } else {
+            format!("{sides}: update ply on {host} (./klug update there), then try again")
+        }
+    }
+
+    /// The socket to plyd and the `Hello` to greet it with (its own
+    /// release and protocol, as it published them), or why this client
+    /// may not have it. Nothing is sent to plyd here.
+    pub async fn admit(&self, hello: &Hello) -> Result<(UnixStream, Hello), String> {
         let host = &self.host;
         let ours = &self.version;
-        if hello.version != *ours {
-            return Err(format!(
-                "{host} runs ply {ours}, this window is ply {}: install the same release on both",
-                hello.version
-            ));
-        }
-        if hello.protocol_version != self.protocol {
-            return Err(format!(
-                "{host} runs ply {ours} (protocol {}), this window is ply {} (protocol {}): install the same release on both",
-                self.protocol, hello.version, hello.protocol_version
-            ));
-        }
         let Ok(sock_meta) = std::fs::metadata(&self.socket) else {
             return Err(self.no_plyd());
         };
@@ -82,36 +95,53 @@ impl Gate {
                 "{host} runs a plyd older than ply {ours} (it publishes no version): type `upgrade` in a ply window on {host}, then attach again"
             )
         };
-        match read_version(&self.version_file) {
+        let (v, p) = match read_version(&self.version_file) {
             // Written by the daemon that bound this socket, or by one a
             // swap put in its place (which keeps the socket): never older
             // than the socket. One older was left by a daemon that is
-            // gone, under one that publishes nothing.
+            // gone, under one that publishes nothing. Only a line this
+            // fresh is plyd's own word on its release, and that word is
+            // what it is greeted with: a stale one could name another
+            // release and make it step aside.
             Some((v, p, at))
                 if sock_meta
                     .modified()
                     .is_ok_and(|bound| at.is_some_and(|at| at >= bound)) =>
             {
-                if v != *ours || p != self.protocol {
-                    return Err(format!(
-                        "{host} runs plyd {v} under ply {ours}: type `upgrade` in a ply window on {host}, then attach again"
-                    ));
-                }
+                (v, p)
             }
-            // Nothing to go by: a plyd from before the version file, or
-            // none (a socket left by one that was killed). Connecting
-            // tells them apart and sends nothing.
+            // Nothing to go by: a plyd from before the version file, one
+            // starting (bound, not yet published), or none (a socket left
+            // by one that was killed). Connecting tells them apart and
+            // sends nothing.
             _ => {
                 return match UnixStream::connect(&self.socket).await {
                     Ok(_) => Err(older()),
                     Err(_) => Err(self.no_plyd()),
                 };
             }
+        };
+        if hello.protocol_version != p {
+            return Err(self.other_protocol(hello, &v, p));
         }
-        UnixStream::connect(&self.socket)
+        let sock = UnixStream::connect(&self.socket)
             .await
-            .map_err(|_| self.no_plyd())
+            .map_err(|_| self.no_plyd())?;
+        Ok((
+            sock,
+            Hello {
+                version: v,
+                protocol_version: p,
+            },
+        ))
     }
+}
+
+/// The refusal when no plyd answers on `host`. A remote window that was
+/// attached waits a while on it (`remote::waits_for_daemon`): it is also
+/// what a plyd restarting reads as.
+pub fn no_plyd(host: &str) -> String {
+    format!("no plyd running on {host} (open ply there once to start it)")
 }
 
 /// `"<version> <protocol>"` from the version file, and when it was
@@ -140,21 +170,19 @@ fn hostname() -> String {
     }
 }
 
-/// The client's first frame, as its bytes (forwarded unchanged) and as a
-/// message. `Err(None)`: the client went before saying anything.
-async fn read_hello<R: AsyncRead + Unpin>(r: &mut R) -> Result<(Vec<u8>, Hello), Option<String>> {
+/// The client's first frame, which must be its `Hello`. `Err(None)`: the
+/// client went before saying anything.
+async fn read_hello<R: AsyncRead + Unpin>(r: &mut R) -> Result<Hello, Option<String>> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len).await.map_err(|_| None)?;
     let n = u32::from_be_bytes(len) as usize;
     if n > HELLO_MAX {
         return Err(Some("expected Hello as first message".into()));
     }
-    let mut frame = Vec::with_capacity(4 + n);
-    frame.extend_from_slice(&len);
-    frame.resize(4 + n, 0);
-    r.read_exact(&mut frame[4..]).await.map_err(|_| None)?;
-    match ply_protocol::decode::<ClientMsg>(&frame[4..]) {
-        Ok(ClientMsg::Hello(h)) => Ok((frame, h)),
+    let mut body = vec![0u8; n];
+    r.read_exact(&mut body).await.map_err(|_| None)?;
+    match ply_protocol::decode::<ClientMsg>(&body) {
+        Ok(ClientMsg::Hello(h)) => Ok(h),
         _ => Err(Some("expected Hello as first message".into())),
     }
 }
@@ -166,7 +194,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let (frame, hello) = match read_hello(&mut input).await {
+    let hello = match read_hello(&mut input).await {
         Ok(h) => h,
         Err(None) => return 1,
         Err(Some(why)) => {
@@ -174,7 +202,7 @@ where
             return 1;
         }
     };
-    let sock = match gate.admit(&hello).await {
+    let (sock, as_daemon) = match gate.admit(&hello).await {
         Ok(s) => s,
         Err(why) => {
             let _ = write_frame(&mut output, &ServerMsg::Error(why)).await;
@@ -182,7 +210,12 @@ where
         }
     };
     let (mut sr, mut sw) = sock.into_split();
-    if sw.write_all(&frame).await.is_err() {
+    // plyd's own release, never the client's: the protocol matched, and
+    // another release would make it step aside.
+    if write_frame(&mut sw, &ClientMsg::Hello(as_daemon))
+        .await
+        .is_err()
+    {
         return 1;
     }
     // Bytes both ways, no framing of our own. Either side closing ends
@@ -289,67 +322,147 @@ mod tests {
         c.attached().await
     }
 
-    /// The gate: a window of another release, or of another protocol,
-    /// gets an `Error` naming both releases, and the daemon never hears
-    /// of it — same pid, same session, same pane. Forwarded, the first
-    /// `Hello` would make this daemon persist and exit.
+    /// The shell behind `pane` in session `session`, by its pid, asked on a
+    /// fresh direct connection: the same pid before and after is the same
+    /// shell, never one a restarted daemon started again.
+    async fn shell_of(d: &Daemon, session: &str) -> (PaneId, String) {
+        let mut c = d.client().await;
+        c.send(&ClientMsg::Attach {
+            session: session.into(),
+            cols: 80,
+            rows: 24,
+        })
+        .await;
+        let pane = c.attached().await;
+        c.send(&ClientMsg::SendInput {
+            pane,
+            bytes: b"printf 'PLY%s%s\\n' PID $$\n".to_vec(),
+        })
+        .await;
+        let (mut r, _w) = c.into_halves();
+        let mut out = Vec::new();
+        loop {
+            if let ServerMsg::PaneOutput { pane: p, bytes } = read_frame(&mut r).await.unwrap()
+                && p == pane
+            {
+                out.extend_from_slice(&bytes);
+            }
+            let s = String::from_utf8_lossy(&out);
+            if let Some(i) = s.find("PLYPID") {
+                let rest = &s[i + 6..];
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                if !digits.is_empty() && rest[digits.len()..].starts_with(['\r', '\n']) {
+                    return (pane, digits);
+                }
+            }
+        }
+    }
+
+    /// Same protocol is enough (decision B2): a window of another release
+    /// and this protocol is let in, and plyd is greeted as its own
+    /// release, so it never steps aside — the same daemon, the same pane,
+    /// the same shell. A window of another protocol gets one `Error`
+    /// naming both sides and which to update, and plyd hears nothing of
+    /// it. Forwarded as the window said it, the first `Hello` would make
+    /// this daemon persist and exit.
     #[tokio::test]
-    async fn bridge_refuses_other_release() {
+    async fn bridge_admits_another_release_of_the_same_protocol() {
         let mut d = Daemon::start("b1").await;
         let ours = env!("CARGO_PKG_VERSION");
+        let pid = d.pid();
         let run = async {
-            let pane = pane_of(&d, "keep").await;
+            let before = shell_of(&d, "keep").await;
             let g = gate(&d);
-            let (b, other_release) = hello_through(&g, "0.0.0-other", PROTOCOL_VERSION).await;
-            let code_release = b.task.await.unwrap();
-            let (b, other_protocol) = hello_through(&g, ours, PROTOCOL_VERSION + 1).await;
-            let code_protocol = b.task.await.unwrap();
+
+            // Another release, the same protocol: in, and served.
+            let (mut b, reply) = hello_through(&g, "0.0.0-other", PROTOCOL_VERSION).await;
+            match &reply {
+                ServerMsg::Hello(h) => assert_eq!(
+                    (h.version.as_str(), h.protocol_version),
+                    (ours, PROTOCOL_VERSION),
+                    "plyd answered as another release"
+                ),
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            write_frame(
+                &mut b.w,
+                &ClientMsg::Attach {
+                    session: "keep".into(),
+                    cols: 80,
+                    rows: 24,
+                },
+            )
+            .await
+            .unwrap();
+            let pane = loop {
+                if let ServerMsg::Attached { layout, .. } = read_frame(&mut b.r).await.unwrap() {
+                    break layout.focused;
+                }
+            };
+            assert_eq!(pane, before.0, "another pane through the bridge");
+            write_frame(
+                &mut b.w,
+                &ClientMsg::SendInput {
+                    pane,
+                    bytes: b"printf 'PLY%s\\n' OTHER\n".to_vec(),
+                },
+            )
+            .await
+            .unwrap();
+            output_until(&mut b.r, pane, "PLYOTHER").await;
+            drop(b);
+
+            // Another protocol, newer or older: refused, both sides named.
+            let (b, newer) = hello_through(&g, "9.0.0", PROTOCOL_VERSION + 1).await;
+            let code_newer = b.task.await.unwrap();
+            let (b, older) = hello_through(&g, "1.0.0", PROTOCOL_VERSION - 1).await;
+            let code_older = b.task.await.unwrap();
             // Give a daemon that was told anything time to act on it.
             tokio::time::sleep(Duration::from_millis(500)).await;
-            (
-                pane,
-                other_release,
-                code_release,
-                other_protocol,
-                code_protocol,
-            )
+            (before, newer, code_newer, older, code_older)
         };
-        let (before, other_release, code_release, other_protocol, code_protocol) =
+        let (before, newer, code_newer, older, code_older) =
             tokio::time::timeout(Duration::from_secs(30), run)
                 .await
                 .unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
         // First what matters most: the daemon, and its shells, are there.
         assert!(d.alive(), "the daemon stepped aside; log:\n{}", d.log());
-        match other_release {
+        assert_eq!(d.pid(), pid);
+        let p = PROTOCOL_VERSION;
+        match newer {
             ServerMsg::Error(e) => assert_eq!(
                 e,
                 format!(
-                    "testhost runs ply {ours}, this window is ply 0.0.0-other: install the same release on both"
+                    "testhost runs ply {ours} (protocol {p}) and this computer ply 9.0.0 (protocol {}): update ply on testhost (./klug update there), then try again",
+                    p + 1
                 )
             ),
             other => panic!("expected Error, got {other:?}"),
         }
-        assert_eq!(code_release, 1);
-        match other_protocol {
-            ServerMsg::Error(e) => {
-                assert!(e.contains(&format!("protocol {PROTOCOL_VERSION}")), "{e}");
-                assert!(
-                    e.contains(&format!("protocol {}", PROTOCOL_VERSION + 1)),
-                    "{e}"
-                );
-            }
+        assert_eq!(code_newer, 1);
+        match older {
+            ServerMsg::Error(e) => assert_eq!(
+                e,
+                format!(
+                    "testhost runs ply {ours} (protocol {p}) and this computer ply 1.0.0 (protocol {}): update ply here (./klug update), then try again",
+                    p - 1
+                )
+            ),
             other => panic!("expected Error, got {other:?}"),
         }
-        assert_eq!(code_protocol, 1);
-        let after = tokio::time::timeout(Duration::from_secs(10), pane_of(&d, "keep"))
+        assert_eq!(code_older, 1);
+        let after = tokio::time::timeout(Duration::from_secs(10), shell_of(&d, "keep"))
             .await
             .unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
-        assert_eq!(before, after, "the session's pane changed");
+        assert_eq!(before, after, "the session's pane or its shell changed");
+        assert!(d.alive(), "the daemon stepped aside; log:\n{}", d.log());
     }
 
-    /// The gate's other half: a running plyd of another release than this
-    /// `ply` (installed since, not swapped to), or one too old to say,
-    /// or none at all, is refused without a word to it.
+    /// The gate's other half, the running plyd: one of another protocol
+    /// than the window (an update installed there but not swapped to, or
+    /// not installed), one too old to say, one starting, or none at all,
+    /// is refused without a word to it. One of another release than this
+    /// `ply` but the window's protocol is served, as its own release.
     #[tokio::test]
     async fn bridge_refuses_stale_daemon() {
         let mut d = Daemon::start("b2").await;
@@ -357,23 +470,41 @@ mod tests {
             let pane = pane_of(&d, "keep").await;
             let g = gate(&d);
             let ours = env!("CARGO_PKG_VERSION");
+            let p = PROTOCOL_VERSION;
             let refused = |reply: ServerMsg| match reply {
                 ServerMsg::Error(e) => e,
                 other => panic!("expected Error, got {other:?}"),
             };
 
-            // The file names another release.
-            std::fs::write(d.version_file(), format!("0.0.1 {PROTOCOL_VERSION}\n")).unwrap();
-            let e = refused(hello_through(&g, ours, PROTOCOL_VERSION).await.1);
+            // This host's ply is another release than its plyd (installed
+            // since, not swapped to), of the same protocol: served, and
+            // plyd greeted as itself.
+            let newer_ply = Gate {
+                version: "99.0.0".into(),
+                ..g.clone()
+            };
+            match hello_through(&newer_ply, ours, p).await.1 {
+                ServerMsg::Hello(h) => assert_eq!(h.version, ours),
+                other => panic!("expected Hello, got {other:?}"),
+            }
+            // This host's ply is of the window's newer protocol, its plyd
+            // still of the old one: the plyd has to move onto it.
+            let newer_protocol = Gate {
+                version: "99.0.0".into(),
+                protocol: p + 1,
+                ..g.clone()
+            };
             assert_eq!(
-                e,
+                refused(hello_through(&newer_protocol, "99.0.0", p + 1).await.1),
                 format!(
-                    "testhost runs plyd 0.0.1 under ply {ours}: type `upgrade` in a ply window on testhost, then attach again"
+                    "testhost runs plyd {ours} (protocol {p}) under ply 99.0.0 (protocol {}), which matches this computer: type `upgrade` in a ply window on testhost, then try again",
+                    p + 1
                 )
             );
-            // Same release, other protocol (a dev build).
+            // The file names another protocol than the window's.
             std::fs::write(d.version_file(), format!("{ours} 1\n")).unwrap();
-            refused(hello_through(&g, ours, PROTOCOL_VERSION).await.1);
+            let e = refused(hello_through(&g, ours, p).await.1);
+            assert!(e.contains("(protocol 1)"), "{e}");
 
             // No file: a plyd from before it.
             std::fs::remove_file(d.version_file()).unwrap();

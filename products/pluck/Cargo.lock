@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "ply-protocol"
-version = "3.31.1"
+version = "3.32.0"
 dependencies = [
  "postcard",
  "serde",

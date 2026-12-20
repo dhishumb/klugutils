@@ -45,13 +45,17 @@ Two long-running processes plus on-demand workers:
   `ssh -T -o BatchMode=yes … H ply __bridge` instead of the Unix socket
   (`client::Transport`); the frames are the same. `ply __bridge`
   (`bridge.rs`) on H reads the window's `Hello` and refuses with one
-  `Error` frame, before connecting, unless the window, the bridge and the
-  running plyd are one release: plyd publishes `<version> <protocol>`
-  in `version` beside its socket at start and after a hot-swap adopt,
-  and removes it on shutdown (a file older than the socket is a dead
-  daemon's and is not trusted). A mismatched `Hello` must never reach a
-  plyd, which would step aside. Past the gate the bridge copies bytes
-  both ways, adding none. A remote window never starts, stops, swaps or
+  `Error` frame, before connecting, unless the window speaks the running
+  plyd's protocol: plyd publishes `<version> <protocol>` in `version`
+  beside its socket at start and after a hot-swap adopt, and removes it
+  on shutdown (a file older than the socket is a dead daemon's and is not
+  trusted). The window's own `Hello` never reaches plyd: the bridge
+  greets it with a `Hello` of plyd's own release and protocol, as the
+  file says, so a window of another release (same protocol) is served
+  and a plyd never sees a release that would make it step aside. Past
+  the gate the bridge copies bytes both ways, adding none. `ply ls`,
+  `send`, `run`, `rename` and `close-pane` take `--host` and go through
+  the same ssh and gate (`cli::Remote`), one ssh per command. A remote window never starts, stops, swaps or
   follows a daemon, never touches this machine's attach lock,
   open-windows record or last session, and refuses the actions that read
   this machine's disk for a remote pane (`remote::refusal`). A dropped
@@ -61,7 +65,11 @@ Two long-running processes plus on-demand workers:
   re-attaches the same session. A refusal is final: the bridge's, and
   ssh's own when it reads as an authentication or host-key failure
   (`remote::ssh_failure`), so a revoked key is one failed login on the
-  other machine, not thousands.
+  other machine, not thousands. The one exception is "no plyd running"
+  (or one bound and not yet publishing its release), which is how a plyd
+  restarting looks: a window that was attached waits on it for two
+  minutes from the first time it is said, at the first minute's pace
+  (`client::DAEMON_WAIT`), and a first attach still fails at once.
 
 ## Crate map
 
@@ -287,9 +295,15 @@ A pane's PTY reader thread loops on `read`, feeds the daemon-side
 publish under the one term lock, so events are in the order the
 daemon's screen saw them. `Pane::resize` publishes `Resized` the same
 way, and a dump (`Pane::dump`) records the `seq` it reflects. A client
-that attaches, or falls behind the broadcast, gets `PaneResized` +
-`PaneReplay` per pane and its connection task then drops queued events
-at or below that `seq` — nothing is applied twice. The rest is
+that attaches, or falls behind, gets `PaneResized` + `PaneReplay`
+per pane and its connection task then drops queued events at or below
+that `seq` — nothing is applied twice. Each connection drains the
+broadcast into a backlog of its own (`connection::Backlog`) and writes
+the window from it, so a window that stops reading (a stalled link
+behind a bridge) holds at most `BACKLOG_MAX` (4 MiB) of output; past
+it the queued output is dropped and the window is resynced. A frame
+that can't be written for `STALL_MAX` (5 minutes) drops the
+connection. The rest is
 forwarded as `ServerMsg::PaneOutput` / `PaneResized`, and the GUI's
 main thread feeds its per-pane `Term` replica; `PaneResized` is the
 only thing that sizes a replica, never the `Layout` that follows it.

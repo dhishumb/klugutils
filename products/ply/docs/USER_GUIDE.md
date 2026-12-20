@@ -724,13 +724,19 @@ Tailscale name).
 
 What it needs:
 
-- **The same ply release on both computers.** A window of another
-  release is refused before the remote plyd hears a word, with the two
-  versions named, e.g. `mini runs ply 3.31.0, this window is ply
-  3.30.0: install the same release on both`. Upgrade both (`./klug
-  update` on each), then attach again. A remote plyd older than the
-  `ply` installed beside it (installed since, not yet swapped to) is
-  refused too: type `upgrade` in a ply window on that computer first.
+- **A ply of the same protocol on both computers.** The two need not
+  be the same release: most releases keep the protocol, so a window
+  updated a day before the other computer still attaches, and the
+  remote plyd is greeted as its own release (it never restarts for a
+  window). Only a release that changes the protocol must reach both
+  before a window works again; until then the window is refused before
+  the remote plyd hears a word, with both sides named and which to
+  update, e.g. `mini runs ply 3.32.0 (protocol 34) and this computer ply
+  3.31.0 (protocol 33): update ply here (./klug update), then try
+  again`. If the update is installed on the other computer but its plyd
+  hasn't moved onto it yet, it says to type `upgrade` in a ply window
+  there. A ply from before this rule (3.31.x) on the other computer
+  still asks for the same release, until it is updated once.
 - **ssh that logs in without asking.** The window runs `ssh -T -o
   BatchMode=yes … <host> ply __bridge`, so a password or a host-key
   question can't be answered there: use an ssh key in your agent, or
@@ -741,7 +747,12 @@ What it needs:
   started from ssh it would have no access to that computer's keychain.
   Open ply on that computer once (or leave a window open there); until
   then the window says `no plyd running on <host> (open ply there once
-  to start it)`.
+  to start it)`. A window that was attached when that plyd stopped
+  (`restart now` there, a reboot) waits for it instead, saying `waiting
+  for plyd on <host> to start again…`, and is back as soon as it
+  answers; after two minutes without one it stops and says so. A cold
+  restart there ends that computer's shells, so the panes come back
+  with fresh ones, as they do in a window there.
 - **`ply` on the remote PATH for ssh commands.** ssh runs commands in a
   non-interactive shell, which on macOS often lacks `~/.local/bin`. If
   the window says `no \`ply\` on <host> for ssh commands`, give the full
@@ -755,6 +766,26 @@ What it needs:
 Typed in a terminal, `ply attach --host` tries the host first and, when
 something stops it, says why in that terminal (`ply: can't attach to
 mini: …`) instead of opening a window.
+
+The plain session commands take `--host` too, through the same ssh and
+the same check: `ply ls --host mini` (and `--json`), `ply send --host
+mini work 'make test'`, `ply rename --host mini old new`, `ply
+close-pane <id> --host mini` and `ply run work --host mini -- htop`.
+`ply run --host` leaves what it would look up here to the other
+computer: a bare command is found on its plyd's PATH (give a full path
+if it isn't there), `--cwd` takes a full path on that computer, and
+`--keep` is not available (its wrapper is this computer's ply). When no
+window is on the session, `ply run --host` opens a remote one, as
+`ply run` does here. Each command is one ssh, tried once: what stops it
+is said at once (`can't reach mini: …`). Other commands refuse
+`--host` rather than quietly meaning this computer.
+
+A window that stops reading — a laptop asleep or a stalled link behind
+the bridge — can't make the other computer's plyd hold its output: each
+window has at most 4 MiB queued, and one further behind is sent the
+screen as it is instead of everything it missed. One that takes nothing
+for five minutes is let go; if it is still there it re-attaches as
+after any drop.
 
 In the window the host is unmistakable: the title is `mini: ply` and the
 tab bar leads with `mini:work`. When the link drops (a laptop asleep, a
@@ -774,7 +805,7 @@ every try would be a failed login there and enough of them can get this
 computer locked out (fail2ban and the like). It says, for example,
 `mini: ssh refused this machine (me@mini: Permission denied
 (publickey).); fix access, then close this window and attach again`.
-The same for no `ply` there and for another release.
+The same for no `ply` there and for another protocol.
 
 What stays on this computer: links (⌘-click on a URL) open here, the
 clipboard is this computer's, and so are the font, theme and keys.

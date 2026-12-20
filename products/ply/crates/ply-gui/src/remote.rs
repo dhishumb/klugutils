@@ -233,6 +233,24 @@ pub fn reconnecting(host: &str, why: Option<&str>) -> String {
     }
 }
 
+/// Whether the bridge's refusal says no plyd is serving there right now:
+/// none running, or one bound but not yet saying which release it is.
+/// That is also how a plyd restarting looks from here, so a window that
+/// was attached waits on it a while ([`waiting`]) rather than stopping.
+/// Matched on the bridge's words, which a bridge of any release since
+/// remote windows began says the same way.
+pub fn waits_for_daemon(refusal: &str) -> bool {
+    refusal.starts_with("no plyd running on ") || refusal.contains("(it publishes no version)")
+}
+
+/// The notice while a remote window waits for the plyd there to start
+/// again (`restart now` there, a reboot): it stays until the window is
+/// back, or it stops waiting. Its shells are not promised: a cold restart
+/// ends them, and the layout comes back with new ones.
+pub fn waiting(host: &str, why: &str) -> String {
+    format!("waiting for plyd on {host} to start again… ({why}); a key tries again now")
+}
+
 /// The notice when a remote window can't attach, or stopped trying.
 pub fn lost(host: &str, why: &str) -> String {
     format!("{host}: {why}")
@@ -491,6 +509,29 @@ mod tests {
         assert_eq!(ssh_failure(&h, None, "").0, Again::Later);
         // The remote command ran and failed in a way not known here.
         assert_eq!(ssh_failure(&h, Some(3), "something odd").0, Again::Never);
+    }
+
+    /// No plyd there (stopped, restarting, or bound and not yet saying
+    /// its release) is what a window that was attached waits on; every
+    /// other refusal stops it, as before.
+    #[test]
+    fn only_no_plyd_there_is_waited_for() {
+        assert!(waits_for_daemon(&crate::bridge::no_plyd("mini")));
+        assert!(waits_for_daemon(
+            "mini runs a plyd older than ply 3.32.0 (it publishes no version): type `upgrade` in a ply window on mini, then attach again"
+        ));
+        for other in [
+            "mini runs ply 3.32.0 (protocol 34) and this computer ply 3.31.0 (protocol 33): update ply here (./klug update), then try again",
+            "ssh refused this machine (me@mini: Permission denied (publickey).); fix access, then close this window and attach again",
+            "no `ply` on mini for ssh commands: give its full path in [remote] hosts, e.g. …",
+            "mini runs ply 3.31.0, this window is ply 3.30.0: install the same release on both",
+        ] {
+            assert!(!waits_for_daemon(other), "{other}");
+        }
+        assert_eq!(
+            waiting("mini", &crate::bridge::no_plyd("mini")),
+            "waiting for plyd on mini to start again… (no plyd running on mini (open ply there once to start it)); a key tries again now"
+        );
     }
 
     /// The host is on the tab bar and in the title: typing into the wrong

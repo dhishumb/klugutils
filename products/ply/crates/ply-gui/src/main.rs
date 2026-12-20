@@ -149,12 +149,27 @@ fn main() -> Result<()> {
         }
     }
     match args.get(1).map(|s| s.as_str()) {
-        Some("ls") | Some("list") => {
-            if args.iter().skip(2).any(|a| a == "--json") {
-                println!("{}", cli::ls_json(&fetch_sessions()?));
-                Ok(())
-            } else {
-                run_ls()
+        Some(cmd @ ("ls" | "list")) => {
+            let (host, rest) = cli::take_host(cmd, &args[2..])?;
+            let json = rest.iter().any(|a| a == "--json");
+            match host {
+                // Another computer's: its sessions, the same lines.
+                Some(name) => {
+                    let list = cli::remote_sessions(&cli::ssh_to(&name)?)?;
+                    if json {
+                        println!("{}", cli::ls_json(&list));
+                    } else {
+                        for s in &list {
+                            println!("{}", cli::ls_line(s));
+                        }
+                    }
+                    Ok(())
+                }
+                None if json => {
+                    println!("{}", cli::ls_json(&fetch_sessions()?));
+                    Ok(())
+                }
+                None => run_ls(),
             }
         }
         Some("run") => cli::run(&args[2..]),
@@ -175,19 +190,32 @@ fn main() -> Result<()> {
             run_gui_with_mode(client::Launch::Named(name), StartupMode::AutoAttach, remote)
         }
         Some("rename") => {
-            let old = args
-                .get(2)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: ply rename <old> <new>"))?;
-            let new = args
-                .get(3)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("usage: ply rename <old> <new>"))?;
-            run_rename(old, new)
+            const USAGE: &str = "usage: ply rename [--host H] <old> <new>";
+            let (host, rest) = cli::take_host("rename", &args[2..])?;
+            let mut words = rest.into_iter();
+            let (Some(old), Some(new)) = (words.next(), words.next()) else {
+                bail!("{USAGE}");
+            };
+            match host {
+                None => run_rename(old, new),
+                Some(name) => {
+                    match cli::remote_request(
+                        &cli::ssh_to(&name)?,
+                        ClientMsg::RenameSession { old, new },
+                    )? {
+                        ServerMsg::SessionRenamed { old: o, new: n } => {
+                            println!("renamed {o} -> {n}");
+                            Ok(())
+                        }
+                        ServerMsg::Error(e) => bail!("rename failed: {e}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+                }
+            }
         }
         Some("send") => {
-            // ply send [-n] <session> <text…>
-            let mut rest: Vec<String> = args[2..].to_vec();
+            // ply send [-n] [--host H] <session> <text…>
+            let (host, mut rest) = cli::take_host("send", &args[2..])?;
             let newline = if rest.first().map(|s| s.as_str()) == Some("-n") {
                 rest.remove(0);
                 false
@@ -195,14 +223,30 @@ fn main() -> Result<()> {
                 true
             };
             if rest.len() < 2 {
-                bail!("usage: ply send [-n] <session> <text…>");
+                bail!("usage: ply send [-n] [--host H] <session> <text…>");
             }
             let session = rest.remove(0);
             let mut text = rest.join(" ");
             if newline {
                 text.push('\n');
             }
-            run_send(session, text.into_bytes())
+            match host {
+                None => run_send(session, text.into_bytes()),
+                Some(name) => {
+                    match cli::remote_request(
+                        &cli::ssh_to(&name)?,
+                        ClientMsg::SendInputTo {
+                            session,
+                            pane: None,
+                            bytes: text.into_bytes(),
+                        },
+                    )? {
+                        ServerMsg::Ack => Ok(()),
+                        ServerMsg::Error(e) => bail!("send failed: {e}"),
+                        other => bail!("unexpected response: {other:?}"),
+                    }
+                }
+            }
         }
         Some("delete") | Some("rm") => {
             let name = args
@@ -390,30 +434,33 @@ fn print_help() {
     );
     println!("    ply attach <name>         attach to / create a named session");
     println!(
-        "    ply attach --host <host> [name]  a window on another computer's session, over ssh (its plyd already running, the same ply release on both); <host>: a name in [remote] hosts or an ssh destination"
+        "    ply attach --host <host> [name]  a window on another computer's session, over ssh (its plyd already running, a ply of the same protocol on both); <host>: a name in [remote] hosts or an ssh destination"
+    );
+    println!(
+        "                              --host <host> on ls, rename, send, run and close-pane: the same, on that computer's plyd"
     );
     println!(
         "    ply -f | --foreground …   run the window attached to this terminal (logs on stderr)"
     );
     println!(
-        "    ply ls [--json]           list sessions: * running, (N windows) open on it; several share the smallest one's size (--json: tabs, panes, cwd, process; focused_at: the window you were in last)"
+        "    ply ls [--json] [--host H]  list sessions: * running, (N windows) open on it; several share the smallest one's size (--json: tabs, panes, cwd, process; focused_at: the window you were in last)"
     );
-    println!("    ply rename <old> <new>    rename a session (in-memory + on-disk state)");
+    println!("    ply rename [--host H] <old> <new>  rename a session (in-memory + on-disk state)");
     println!("    ply delete <name>         remove a session (kills shells, drops on-disk state)");
     println!(
-        "    ply send [-n] <name> <text> type text into a session's focused pane (-n: no newline)"
+        "    ply send [-n] [--host H] <name> <text>  type text into a session's focused pane (-n: no newline)"
     );
     println!(
         "    ply checkpoint [--stop] [name]  save state + config to ~/.ply/checkpoints/<name>/ (before a reboot / OS upgrade)"
     );
     println!(
-        "    ply run <name> [--tab | --split right|down [--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] -- <cmd…>"
+        "    ply run <name> [--tab | --split right|down [--at <pane id> [--at-title T]]] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] [--host H] -- <cmd…>"
     );
     println!(
-        "                              run a command in a new tab or split of a session, and show it; a --tab that closes takes its window back to the tab it was on"
+        "                              run a command in a new tab or split of a session, and show it; a --tab that closes takes its window back to the tab it was on; with --host the command is found on that computer, --cwd is a full path there, no --keep"
     );
     println!(
-        "    ply close-pane <id> [--session S] [--title T]  close a pane (SIGHUP, then SIGKILL after 5 s); refuses if it isn't in S or labelled T"
+        "    ply close-pane <id> [--session S] [--title T] [--host H]  close a pane (SIGHUP, then SIGKILL after 5 s); refuses if it isn't in S or labelled T"
     );
     println!("    ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]");
     println!(
@@ -921,7 +968,8 @@ impl AttachArgs {
     }
 }
 
-/// `--host` is `ply attach`'s alone: a command that talks to plyd would
+/// `--host` is for `ply attach` and the plain session commands
+/// ([`cli::HOST_COMMANDS`]); any other command that talks to plyd would
 /// otherwise talk to this machine's, quietly. Words after `--` are a
 /// command's own (`ply run -- ssh --host …`), and so is `ply send`'s text
 /// after the session.
@@ -929,7 +977,7 @@ fn refuse_host_elsewhere(args: &[String]) -> Result<()> {
     let Some(cmd) = args.get(1).map(String::as_str) else {
         return Ok(());
     };
-    if matches!(cmd, "attach" | "__bridge" | "__keep") {
+    if matches!(cmd, "attach" | "__bridge" | "__keep") || cli::HOST_COMMANDS.contains(&cmd) {
         return Ok(());
     }
     let is_host = |a: &String| a == "--host" || a.starts_with("--host=");
@@ -943,7 +991,7 @@ fn refuse_host_elsewhere(args: &[String]) -> Result<()> {
     };
     if has_host {
         bail!(
-            "ply {cmd}: --host is for `ply attach` only; run `ply {cmd}` on that host (ssh <host> ply {cmd} …)"
+            "ply {cmd}: --host is for attach, ls, send, run, rename and close-pane; run `ply {cmd}` on that host (ssh <host> ply {cmd} …)"
         );
     }
     Ok(())
@@ -1086,26 +1134,36 @@ mod tests {
         assert!(parse("one two").is_err());
     }
 
-    /// `--host` anywhere but `ply attach` is refused, never quietly sent
-    /// to this machine's plyd; a command's own words are left alone.
+    /// `--host` on a command that doesn't take it is refused, never
+    /// quietly sent to this machine's plyd; a command's own words are
+    /// left alone.
     #[test]
-    fn host_is_for_attach_only() {
+    fn host_is_for_attach_and_the_plain_commands() {
         let check = |s: &str| refuse_host_elsewhere(&words(&format!("ply {s}")));
         for s in [
-            "ls --host mini",
             "delete main --host mini",
-            "rename a b --host=mini",
-            "send --host mini main hi",
-            "run main --host mini -- top",
             "daemon stop --host mini",
+            "focus-pane 3 --host mini",
+            "inspect --host=mini",
+            "store status --host mini",
         ] {
             let e = check(s).expect_err(s).to_string();
-            assert!(e.contains("--host is for `ply attach` only"), "{e}");
+            assert!(
+                e.contains("--host is for attach, ls, send, run, rename and close-pane"),
+                "{e}"
+            );
         }
         for s in [
             "attach --host mini",
+            "ls --host mini",
+            "list --json --host=mini",
+            "rename a b --host=mini",
+            "send --host mini main hi",
+            "run main --host mini -- top",
+            "close-pane 3 --host mini",
             "send main ssh --host mini",
             "run main -- ssh --host mini",
+            "delete main -- --host",
             "ls",
         ] {
             assert!(check(s).is_ok(), "{s}");

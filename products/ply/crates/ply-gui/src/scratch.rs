@@ -25,6 +25,42 @@ pub fn workspace_bin(name: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("build {name} first: cargo build --workspace"))
 }
 
+/// A stand-in for `ssh`, in `at`: it notes its arguments, how often it
+/// ran and its pid, then becomes this build's `ply __bridge` on the
+/// "remote" machine whose runtime dir is `remote` — what the real ssh
+/// runs on the far side. No network, no ssh. Once a `says` file is in
+/// `at`, it fails as ssh does instead: that on stderr, exit 255. While an
+/// `away` file is in `at`, the bridge looks for plyd in `at/empty`, where
+/// none ever runs: the host answers, its plyd doesn't (stopped, or
+/// restarting).
+pub fn fake_ssh(at: &std::path::Path, remote: &std::path::Path) -> crate::client::Ssh {
+    use std::os::unix::fs::PermissionsExt;
+    let script = at.join("ssh");
+    let ply = workspace_bin("ply");
+    std::fs::create_dir_all(at.join("empty")).unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/argv'\necho run >> '{d}/count'\necho $$ > '{d}/ssh.pid'\n\
+             if [ -f '{d}/says' ]; then cat '{d}/says' >&2; exit 255; fi\n\
+             R='{r}'; if [ -f '{d}/away' ]; then R='{d}/empty'; fi\n\
+             exec env -u HOME XDG_RUNTIME_DIR=\"$R\" PLY_STATE_DIR=\"$R\" PLY_CONFIG=\"$R/config.toml\" '{ply}' __bridge\n",
+            d = at.display(),
+            r = remote.display(),
+            ply = ply.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut ssh = crate::client::Ssh::new(crate::remote::Host {
+        label: "box".into(),
+        dest: "me@box".into(),
+        ply: "ply".into(),
+    });
+    ssh.program = script.into_os_string();
+    ssh
+}
+
 pub struct Daemon {
     child: Child,
     pub dir: PathBuf,
@@ -68,6 +104,10 @@ impl Daemon {
 
     pub fn version_file(&self) -> PathBuf {
         self.dir.join("ply/version")
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.child.id()
     }
 
     pub fn alive(&mut self) -> bool {

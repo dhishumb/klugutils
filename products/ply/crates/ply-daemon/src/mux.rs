@@ -5290,7 +5290,7 @@ pub async fn inc_masters(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An ended session's saved layout goes only from a daemon going on as
@@ -6441,7 +6441,7 @@ mod tests {
 
     /// A session with `windows` and nothing running: what `remove_pane`
     /// works on is the layout and the side maps, not the processes.
-    fn bare_session(windows: Vec<Window>) -> Session {
+    pub(crate) fn bare_session(windows: Vec<Window>) -> Session {
         Session {
             name: "bare".into(),
             windows,
@@ -6461,7 +6461,7 @@ mod tests {
         }
     }
 
-    fn tab(name: &str, first: u64) -> Window {
+    pub(crate) fn tab(name: &str, first: u64) -> Window {
         Window::with_defaults(name.into(), PaneId(first), &ply_config::Layout::default())
     }
 

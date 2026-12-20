@@ -133,8 +133,18 @@ impl Conn {
         }
     }
 
+    /// One request and its reply: a connection that never attached hears
+    /// nothing else (`ply ls --host`, `ply send --host`, …).
+    pub(crate) async fn ask(
+        &mut self,
+        msg: &ClientMsg,
+    ) -> std::result::Result<ServerMsg, ply_protocol::ProtocolError> {
+        write_frame(&mut self.writer, msg).await?;
+        read_frame(&mut self.reader).await
+    }
+
     /// Close it; a remote one's ssh is stopped and reaped.
-    async fn close(mut self) {
+    pub(crate) async fn close(mut self) {
         let _ = self.writer.shutdown().await;
         if let Some(ssh) = self.ssh.take() {
             ssh.end().await;
@@ -236,10 +246,11 @@ fn open_ssh(ssh: &Ssh) -> std::result::Result<Conn, String> {
 
 /// How a remote attempt didn't get through.
 #[derive(Debug)]
-enum Refused {
-    /// An answer, and it won't change: another release, no plyd there,
+pub(crate) enum Refused {
+    /// An answer, and it won't change: another protocol, no plyd there,
     /// no `ply` there, ssh refused this machine or its host key. Said
-    /// once; never asked again.
+    /// once; never asked again — except no plyd there, which a window
+    /// that was attached waits on a while (`reconnect_ssh`).
     Final(String),
     /// No answer (ssh couldn't connect, the link dropped): worth another
     /// try when reconnecting, on the slowing schedule.
@@ -247,10 +258,11 @@ enum Refused {
 }
 
 /// One ssh, one `Hello` through the bridge: the connection and the
-/// daemon's release, or why not. The bridge lets through only a `Hello`
-/// of the remote daemon's own release, so `VersionMismatch` can't come
-/// back; any refusal is final — never a second `Hello` to step it aside.
-async fn ssh_hello(ssh: &Ssh) -> std::result::Result<(Conn, String), Refused> {
+/// daemon's release, or why not. The bridge lets in a window of the
+/// remote daemon's protocol and greets the daemon as its own release, so
+/// `VersionMismatch` can't come back; a refusal is never answered with a
+/// second `Hello` on the same ssh.
+pub(crate) async fn ssh_hello(ssh: &Ssh) -> std::result::Result<(Conn, String), Refused> {
     let mut conn = open_ssh(ssh).map_err(Refused::Final)?;
     let dest = &ssh.host.dest;
     let reply = tokio::time::timeout(REMOTE_ANSWER, async {
@@ -262,7 +274,7 @@ async fn ssh_hello(ssh: &Ssh) -> std::result::Result<(Conn, String), Refused> {
         Ok(Ok(ServerMsg::Hello(h))) => return Ok((conn, h.version)),
         Ok(Ok(ServerMsg::Error(e))) => Refused::Final(e),
         Ok(Ok(ServerMsg::VersionMismatch { daemon, client })) => Refused::Final(format!(
-            "{dest} runs ply {daemon}, this window is ply {client}: install the same release on both"
+            "{dest}'s plyd {daemon} refused ply {client}: update the older one (./klug update), then try again"
         )),
         Ok(Ok(_)) => Refused::Final(format!("{dest} answered something other than Hello")),
         Ok(Err(_)) => match conn.ssh.as_mut() {
@@ -600,6 +612,21 @@ const REMOTE_SLOW_MAX: Duration = Duration::from_secs(60);
 /// A key in the window tries now, but no sooner than this after the
 /// last try: a held key is not an ssh per repeat.
 const POKE_MIN: Duration = Duration::from_secs(1);
+/// How long a window that was attached waits for a remote plyd that
+/// isn't running: a `restart now` there is back in seconds, a reboot in
+/// a minute or two. Longer, and nobody is starting it.
+pub(crate) const DAEMON_WAIT: Duration = Duration::from_secs(2 * 60);
+
+/// Why a remote window's reconnect attempt didn't get through, as it
+/// tries again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Down<'a> {
+    /// No answer: the network, most likely.
+    Link(&'a str),
+    /// The host answered, but no plyd is serving there: it is restarting,
+    /// or stopped. Waited on for [`DAEMON_WAIT`].
+    Daemon(&'a str),
+}
 
 /// The wait before a remote window's next reconnect attempt, after
 /// waiting `prev` (none yet: the first), the link down for `down_for`:
@@ -614,22 +641,35 @@ fn remote_delay(prev: Option<Duration>, down_for: Duration) -> Duration {
 
 /// Find a remote daemon again after the link dropped, and re-attach.
 /// Never anything but the bridge: no daemon is started or stopped from
-/// here. A refusal (another release, no plyd there, ssh refusing this
-/// machine or the host's key) is final: one ssh and no more. No answer is
-/// tried again on [`remote_delay`]'s schedule, `retrying` told why each
-/// time, until [`Pace::give_up`].
+/// here. A refusal (another protocol, ssh refusing this machine or the
+/// host's key) is final: one ssh and no more. No answer is tried again on
+/// [`remote_delay`]'s schedule, `retrying` told why each time, until
+/// [`Pace::give_up`]. No plyd there — what a plyd restarting cold looks
+/// like — is waited on, at the first minute's pace, for [`DAEMON_WAIT`]
+/// from the first time it is said; each try is a login that succeeds, so
+/// it costs the host nothing it would count against this machine.
 async fn reconnect_ssh(
     ssh: &Ssh,
     target: &Reattach,
-    retrying: &(dyn Fn(&str) + Send + Sync),
+    retrying: &(dyn Fn(Down<'_>) + Send + Sync),
 ) -> std::result::Result<(Conn, String), Lost> {
     let pace = &ssh.pace;
     let start = pace.clock.now();
     let mut last: String;
     let mut delay = None;
     let mut tried_at: Option<Duration> = None;
+    // When the host first said it has no plyd, in this episode.
+    let mut absent_since: Option<Duration> = None;
     loop {
-        let wait = remote_delay(delay, pace.clock.now().saturating_sub(start));
+        // Waiting for a plyd: as often as in the first minute down,
+        // whenever that was — but only while waiting for one. The
+        // network after that is back on its own slowing schedule.
+        let now = pace.clock.now();
+        let down_for = match absent_since {
+            Some(since) if now.saturating_sub(since) < DAEMON_WAIT => Duration::ZERO,
+            _ => now.saturating_sub(start),
+        };
+        let wait = remote_delay(delay, down_for);
         delay = Some(wait);
         tokio::select! {
             biased;
@@ -643,7 +683,8 @@ async fn reconnect_ssh(
             () = pace.clock.sleep(wait) => {}
         }
         let attempt = ssh_hello(ssh).await;
-        tried_at = Some(pace.clock.now());
+        let now = pace.clock.now();
+        tried_at = Some(now);
         match attempt {
             Ok((mut conn, daemon)) => {
                 match write_frame(&mut conn.writer, &target.first_msg()).await {
@@ -651,13 +692,24 @@ async fn reconnect_ssh(
                     Err(e) => {
                         conn.close().await;
                         last = e.to_string();
-                        retrying(&last);
+                        retrying(Down::Link(&last));
                     }
                 }
             }
+            Err(Refused::Final(why)) if crate::remote::waits_for_daemon(&why) => {
+                let since = *absent_since.get_or_insert(now);
+                if now.saturating_sub(since) >= DAEMON_WAIT {
+                    return Err(Lost::plain(anyhow::anyhow!(
+                        "{why}; waited {} minutes for it to start again; close this window and attach again",
+                        DAEMON_WAIT.as_secs() / 60
+                    )));
+                }
+                retrying(Down::Daemon(&why));
+                last = why;
+            }
             Err(Refused::Final(why)) => return Err(Lost::plain(anyhow::anyhow!(why))),
             Err(Refused::Retry(why)) => {
-                retrying(&why);
+                retrying(Down::Link(&why));
                 last = why;
             }
         }
@@ -863,8 +915,11 @@ where
             // is installed here to follow it onto.
             Transport::Ssh(ssh) => {
                 let p = post.clone();
-                let retrying = move |why: &str| {
-                    let _ = p(UserEvent::RemoteRetry(why.to_string()));
+                let retrying = move |down: Down<'_>| {
+                    let _ = p(match down {
+                        Down::Link(why) => UserEvent::RemoteRetry(why.to_string()),
+                        Down::Daemon(why) => UserEvent::RemoteWaiting(why.to_string()),
+                    });
                 };
                 match reconnect_ssh(ssh, &snapshot, &retrying).await {
                     Ok((c, daemon)) => {
@@ -1155,37 +1210,9 @@ mod tests {
         }
     }
 
-    /// A stand-in for `ssh`, in `at`: it notes its arguments, how often it
-    /// ran and its pid, then becomes this build's `ply __bridge` on the
-    /// "remote" machine whose runtime dir is `remote` — what the real ssh
-    /// runs on the far side. No network, no ssh. Once a `says` file is
-    /// in `at`, it fails as ssh does instead: that on stderr, exit 255.
+    /// The stand-in `ssh` of [`crate::scratch::fake_ssh`], in `at`.
     fn fake_ssh(at: &Scratch, remote: &std::path::Path) -> Ssh {
-        use std::os::unix::fs::PermissionsExt;
-        let script = at.0.join("ssh");
-        let ply = crate::scratch::workspace_bin("ply");
-        std::fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{d}/argv'\necho run >> '{d}/count'\necho $$ > '{d}/ssh.pid'\n\
-                 if [ -f '{d}/says' ]; then cat '{d}/says' >&2; exit 255; fi\n\
-                 exec env -u HOME XDG_RUNTIME_DIR='{r}' PLY_STATE_DIR='{r}' PLY_CONFIG='{r}/config.toml' '{ply}' __bridge\n",
-                d = at.0.display(),
-                r = remote.display(),
-                ply = ply.display()
-            ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Ssh {
-            host: Host {
-                label: "box".into(),
-                dest: "me@box".into(),
-                ply: "ply".into(),
-            },
-            program: script.into_os_string(),
-            pace: Pace::real(),
-        }
+        crate::scratch::fake_ssh(&at.0, remote)
     }
 
     /// The window's side of `drive`: what it was told, and its keys.
@@ -1206,7 +1233,9 @@ mod tests {
     /// A remote host with no plyd: the window is told so, in the bridge's
     /// words, after one ssh — no second `Hello`, and no daemon started,
     /// there or here. Starting one on another machine from here would
-    /// start it without that machine's keychain session.
+    /// start it without that machine's keychain session. A first attach
+    /// fails at once: only a window that was attached waits for a plyd
+    /// (`a_restarting_remote_daemon_is_waited_for`).
     #[tokio::test]
     async fn remote_window_never_spawns_plyd() {
         let at = Scratch::new("n");
@@ -1447,7 +1476,10 @@ mod tests {
             rows: 24,
         };
         let said = Mutex::new(Vec::new());
-        let retrying = |why: &str| said.lock().unwrap().push(why.to_string());
+        let retrying = |down: Down<'_>| match down {
+            Down::Link(why) => said.lock().unwrap().push(why.to_string()),
+            Down::Daemon(why) => panic!("no plyd? {why}"),
+        };
         let lost = tokio::time::timeout(
             Duration::from_secs(60),
             reconnect_ssh(&ssh, &target, &retrying),
@@ -1497,7 +1529,7 @@ mod tests {
         let poke = ssh.poke();
         let target = Reattach::default();
         // A key held down: a poke before every wait.
-        let retrying = |_: &str| poke.notify_one();
+        let retrying = |_: Down<'_>| poke.notify_one();
         poke.notify_one();
         let ended = tokio::time::timeout(
             Duration::from_secs(20),
@@ -1514,5 +1546,237 @@ mod tests {
         // one waits out the rest of the second since the last try.
         assert!(slept.iter().all(|&ms| ms == 1000), "{slept:?}");
         assert_eq!(at.count(), slept.len() + 1);
+    }
+
+    /// The remote plyd restarting (`restart now` there): the host answers
+    /// "no plyd running" for 30 s, then serves again. A window that was
+    /// attached waits for it, trying at the first minute's pace, and is
+    /// back on its session — not stopped at the first "no plyd".
+    #[tokio::test]
+    async fn a_restarting_remote_daemon_is_waited_for() {
+        let d = crate::scratch::Daemon::start("dw").await;
+        let at = Scratch::new("d");
+        std::fs::write(at.0.join("away"), "").unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let mut ssh = fake_ssh(&at, &d.dir);
+        ssh.pace = fake_pace(&clock, REMOTE_GIVE_UP);
+        let target = Reattach {
+            session: Some("dw".into()),
+            cols: 80,
+            rows: 24,
+        };
+        let waited = Mutex::new(Vec::new());
+        let retrying = |down: Down<'_>| match down {
+            Down::Daemon(why) => {
+                waited.lock().unwrap().push(why.to_string());
+                // Back after 30 s.
+                if clock.now() >= Duration::from_secs(30) {
+                    let _ = std::fs::remove_file(at.0.join("away"));
+                }
+            }
+            Down::Link(why) => panic!("taken for the network: {why}"),
+        };
+        let mut d = d;
+        let run = async {
+            let (mut conn, daemon) = reconnect_ssh(&ssh, &target, &retrying)
+                .await
+                .unwrap_or_else(|l| panic!("stopped waiting: {}", l.why));
+            let session = loop {
+                if let ServerMsg::Attached { session, .. } =
+                    read_frame(&mut conn.reader).await.unwrap()
+                {
+                    break session;
+                }
+            };
+            conn.close().await;
+            (daemon, session)
+        };
+        let (daemon, session) = tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
+        assert_eq!(daemon, env!("CARGO_PKG_VERSION"));
+        assert_eq!(session, "dw");
+        let waited = waited.into_inner().unwrap();
+        assert!(!waited.is_empty());
+        assert!(
+            waited.iter().all(|w| w.starts_with("no plyd running on ")),
+            "{waited:?}"
+        );
+        // 0.5 s doubling to 5 s: the try after 30 s sees it gone, the
+        // next one is in.
+        let slept = clock.slept_ms();
+        assert_eq!(
+            slept,
+            [500, 1000, 2000, 4000, 5000, 5000, 5000, 5000, 5000, 5000]
+        );
+        assert_eq!(at.count(), slept.len(), "one ssh per wait");
+        assert_eq!(waited.len(), slept.len() - 1);
+        assert!(reaped(at.ssh_pid()), "ssh left behind");
+        assert!(d.alive(), "{}", d.log());
+    }
+
+    /// A remote plyd that doesn't come back: the window waits two
+    /// minutes from the first "no plyd", then stops and says so — a host
+    /// nobody is starting a plyd on is not asked every 5 s for a day.
+    #[tokio::test]
+    async fn a_remote_daemon_that_never_comes_back_is_waited_for_two_minutes() {
+        let at = Scratch::new("v");
+        std::fs::write(at.0.join("away"), "").unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let mut ssh = fake_ssh(&at, &at.0.join("none"));
+        ssh.pace = fake_pace(&clock, REMOTE_GIVE_UP);
+        let target = Reattach::default();
+        let waits = std::sync::atomic::AtomicUsize::new(0);
+        let retrying = |down: Down<'_>| match down {
+            Down::Daemon(_) => {
+                waits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            Down::Link(why) => panic!("taken for the network: {why}"),
+        };
+        let lost = tokio::time::timeout(
+            Duration::from_secs(60),
+            reconnect_ssh(&ssh, &target, &retrying),
+        )
+        .await
+        .expect("timed out");
+        let Err(Lost { why, .. }) = lost else {
+            panic!("attached to nothing")
+        };
+        let why = why.to_string();
+        assert!(why.starts_with("no plyd running on "), "{why}");
+        assert!(
+            why.ends_with(
+                "(open ply there once to start it); waited 2 minutes for it to start again; close this window and attach again"
+            ),
+            "{why}"
+        );
+        let slept = clock.slept_ms();
+        let total: u64 = slept.iter().sum();
+        // From the first "no plyd" (at 0.5 s) to the first try two
+        // minutes after it, every 5 s at most.
+        assert!(
+            (120_500..=125_500).contains(&total),
+            "{total} ms: {slept:?}"
+        );
+        assert!(slept.iter().all(|&ms| ms <= 5000), "{slept:?}");
+        assert_eq!(at.count(), slept.len(), "one ssh per wait");
+        assert_eq!(
+            waits.load(std::sync::atomic::Ordering::Relaxed),
+            slept.len() - 1
+        );
+        assert!(reaped(at.ssh_pid()), "ssh left behind");
+    }
+
+    /// A host that said "no plyd" once and then stopped answering (its
+    /// network went too): the fast pace is for the two minutes of
+    /// waiting for a plyd only; after that it is the network's schedule
+    /// again, slowing to once a minute — not an ssh every 5 s for a day.
+    #[tokio::test]
+    async fn waiting_for_a_daemon_does_not_keep_the_network_fast() {
+        let at = Scratch::new("x");
+        std::fs::write(at.0.join("away"), "").unwrap();
+        let clock = Arc::new(FakeClock::default());
+        let mut ssh = fake_ssh(&at, &at.0.join("none"));
+        let give_up = Duration::from_secs(15 * 60);
+        ssh.pace = fake_pace(&clock, give_up);
+        let retrying = |down: Down<'_>| {
+            if let Down::Daemon(_) = down {
+                // From now on the host doesn't answer at all.
+                std::fs::write(
+                    at.0.join("says"),
+                    "ssh: connect to host box port 22: Operation timed out\n",
+                )
+                .unwrap();
+            }
+        };
+        let lost = tokio::time::timeout(
+            Duration::from_secs(60),
+            reconnect_ssh(&ssh, &Reattach::default(), &retrying),
+        )
+        .await
+        .expect("timed out");
+        let Err(Lost { why, .. }) = lost else {
+            panic!("attached to nothing")
+        };
+        assert!(
+            why.to_string().starts_with("no answer for 15 minutes"),
+            "{why}"
+        );
+        let slept = clock.slept_ms();
+        let mut t = 0;
+        let mut late = Vec::new();
+        for &ms in &slept {
+            if t <= 120_500 {
+                assert!(ms <= 5000, "slow while waiting for plyd: {slept:?}");
+            } else {
+                late.push(ms);
+            }
+            t += ms;
+        }
+        assert!(late.contains(&60_000), "never slowed: {slept:?}");
+        assert!(slept.len() < 60, "{} tries in 15 minutes", slept.len());
+    }
+
+    /// The same through the window's own loop: an attached remote window
+    /// whose plyd goes away is told it is waiting (never that the link is
+    /// down, and never that it gave up), and comes back to the same pane
+    /// when plyd answers again.
+    #[tokio::test]
+    async fn a_remote_window_says_it_waits_for_its_daemon() {
+        let d = crate::scratch::Daemon::start("dv").await;
+        let at = Scratch::new("e");
+        let clock = Arc::new(FakeClock::default());
+        let mut ssh = fake_ssh(&at, &d.dir);
+        ssh.pace = fake_pace(&clock, REMOTE_GIVE_UP);
+        let (post, mut told) = window();
+        let (_keys, commands) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(drive(
+            post,
+            commands,
+            80,
+            24,
+            Launch::Named("dv".into()),
+            true,
+            Transport::Ssh(ssh),
+        ));
+        let run = async {
+            let attached = |e: Option<UserEvent>| match e {
+                Some(UserEvent::Server(ServerMsg::Attached { layout, .. })) => Some(layout.focused),
+                Some(UserEvent::Disconnected(why)) => panic!("gave up: {why}"),
+                Some(UserEvent::RemoteRetry(why)) => panic!("taken for the network: {why}"),
+                None => panic!("drive ended"),
+                _ => None,
+            };
+            let pane = loop {
+                if let Some(p) = attached(told.recv().await) {
+                    break p;
+                }
+            };
+            std::fs::write(at.0.join("away"), "").unwrap();
+            assert_eq!(unsafe { libc::kill(at.ssh_pid(), libc::SIGKILL) }, 0);
+            let mut waiting = 0;
+            let again = loop {
+                let e = told.recv().await;
+                if let Some(UserEvent::RemoteWaiting(why)) = &e {
+                    assert!(why.starts_with("no plyd running on "), "{why}");
+                    waiting += 1;
+                    if waiting == 3 {
+                        std::fs::remove_file(at.0.join("away")).unwrap();
+                    }
+                    continue;
+                }
+                if let Some(p) = attached(e) {
+                    break p;
+                }
+            };
+            assert_eq!(again, pane, "another pane after the wait");
+            assert!(waiting >= 3, "{waiting}");
+            task.abort();
+        };
+        let mut d = d;
+        tokio::time::timeout(Duration::from_secs(60), run)
+            .await
+            .unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
+        assert!(d.alive(), "{}", d.log());
     }
 }
