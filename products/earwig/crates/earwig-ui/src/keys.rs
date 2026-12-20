@@ -247,7 +247,7 @@ pub const TOPICS: &[Topic] = &[
                     ("l", A::NextPane, "next pane"),
                 ],
                 "the details' pane to the left / right: Headers, Payload, Preview, Response, \
-                 Timing (opens the details when closed)",
+                 Timing, Profile (opens the details when closed)",
                 "pane",
             ),
             said(
@@ -274,6 +274,12 @@ pub const TOPICS: &[Topic] = &[
             said(
                 "Timing",
                 "the times earwig saw: waiting for the response, download, total",
+            ),
+            said(
+                "Profile",
+                "what each process of the app did while the call was in flight, one block per \
+                 process on the call's time axis (Python functions when earwig started the \
+                 program and profiling was on; other runtimes say what earwig can see)",
             ),
             row(
                 &[("yr", A::CopyResponse, "response body")],
@@ -351,7 +357,14 @@ pub const TOPICS: &[Topic] = &[
     },
     Topic {
         name: TOPIC_PROFILE,
-        rows: &[said("click a frame", "zoom the flame graph to it")],
+        rows: &[
+            said(
+                ":profile on|off",
+                "profile the next calls: sample window after window until off, so each call's \
+                 Profile pane has data (as the pane's Profile the next calls button)",
+            ),
+            said("click a frame", "zoom the flame graph to it"),
+        ],
     },
     Topic {
         name: TOPIC_WINDOW,
@@ -757,6 +770,8 @@ mod tests {
                 "proxy on",
                 "proxy off",
                 "export",
+                "profile on",
+                "profile off",
                 "settings",
                 "help",
             ]
@@ -769,7 +784,9 @@ mod tests {
                 vec!["restart".into(), "restart decrypt".into()]
             )
         );
-        assert_eq!(complete("p").0, "proxy o");
+        assert_eq!(complete("p").0, "pro");
+        assert_eq!(complete("prof").0, "profile o");
+        assert_eq!(complete("prox").0, "proxy o");
         assert_eq!(complete("zz"), ("zz".into(), vec![]));
     }
 

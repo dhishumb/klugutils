@@ -10,6 +10,21 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-19
+
+### Added
+
+- **A request's Profile pane**: what each process of the app was doing while the call was in flight, one block per process on the call's time axis. A Python process with earwig's agent (a program earwig started) shows the samples taken during the call: a lane of busy and waiting stretches, busy and waiting time, how much of the call sampling covered, its busiest functions and a flame graph. Every other process says in words what earwig can see for its runtime and what would make a per-call profile possible (Node.js: the inspector's samples have no time kept yet; Rust, Go, native: `sample` has totals only; Python without the agent: `:restart`). No number is shown that was not sampled. **Profile the next calls** in the pane, or `:profile on` / `:profile off`, samples window after window. `h` / `l` reach it after Timing.
+- Profiles carry per-sample times (`ProfileSample::timelines`, schema 1, added fields): code locations only, never a value. Bounded at 16 MB per session and per window, oldest windows first (said once), and let go after a day unread; the windows' totals stay.
+
+### Changed
+
+- earwig's Python agent names each thread as it runs: a request's thread that ended before the window replied was `thread 6202667008`, and threads that reused its id were counted under the first one's name.
+
+### Fixed
+
+- **`earwig proxy off` followed at once by `earwig proxy on` no longer fails** with "another earwig process is starting the shared proxy", and `stop` no longer returns while its stop request is still on disk: the owner clears the request before it removes its state, and a new start waits up to 2 s for an owner that is stopping (`proxy::tests::a_stop_request_turns_off_whoever_runs_the_shared_proxy` failed about 1 run in 5 under load).
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

@@ -75,6 +75,9 @@ pub(crate) struct Inner {
     pub(crate) in_process: Option<crate::event::InProcessStatus>,
     /// A heap snapshot's breakdown was dropped (only the newest keep it).
     heap_shed: bool,
+    /// A profile window's per-sample times were let go (the budget, or a
+    /// day old).
+    timelines_shed: bool,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
     /// What the memory bounds took that a notice has already said
@@ -91,24 +94,29 @@ impl Told {
     const LOG_ROWS: u8 = 4;
     const CONN_ROWS: u8 = 8;
     const HEAP_DETAIL: u8 = 16;
+    const TIMELINES: u8 = 32;
 }
 
+/// What the bounds have taken so far: (flow bodies, flow rows, log rows,
+/// connection rows, heap detail, profile timelines).
+type Bounds = (u64, u64, u64, u64, bool, bool);
+
 impl Inner {
-    /// What the bounds have taken so far: (flow bodies, flow rows, log
-    /// rows, connection rows, heap detail).
-    fn bounds(&self) -> (u64, u64, u64, u64, bool) {
+    /// What the bounds have taken so far ([`Bounds`]).
+    fn bounds(&self) -> Bounds {
         (
             self.flows.shed(),
             self.flows.dropped(),
             self.logs.dropped(),
             self.connections.dropped(),
             self.heap_shed,
+            self.timelines_shed,
         )
     }
 
     /// Notices for bounds that took something for the first time since
     /// `before`.
-    fn bounds_news(&mut self, before: (u64, u64, u64, u64, bool)) -> Vec<String> {
+    fn bounds_news(&mut self, before: Bounds) -> Vec<String> {
         let now = self.bounds();
         if now == before {
             return Vec::new();
@@ -167,6 +175,17 @@ impl Inner {
             format!(
                 "Heap: older snapshots keep only their totals (the newest {} keep their types)",
                 crate::model::HEAP_DETAIL_KEPT
+            ),
+        );
+        say(
+            Told::TIMELINES,
+            now.5 && !before.5,
+            &mut self.told,
+            format!(
+                "Profile: older windows let go of their per-sample times to keep memory bounded \
+                 (earwig keeps about {} MB of them, for a day); their totals stay, but calls \
+                 they covered have no Profile pane",
+                crate::profile::timeline::TIMELINE_BYTES >> 20
             ),
         );
         news
@@ -272,6 +291,7 @@ impl Hub {
                 tap: None,
                 in_process: None,
                 heap_shed: false,
+                timelines_shed: false,
                 subscribers: Vec::new(),
                 told: 0,
             }),
@@ -641,6 +661,9 @@ impl Hub {
                         g.profiles.remove(0);
                     }
                     g.profiles.push((**p).clone());
+                    if crate::profile::timeline::keep_budget(&mut g.profiles) {
+                        g.timelines_shed = true;
+                    }
                 }
             },
             Event::HeapSnapshot(h) => {
@@ -711,6 +734,23 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sweep(now);
+        // Per-sample times of a profile window: the hub's copy is for
+        // exports and new subscribers and is never read again, so a day
+        // after the window it goes (the totals stay).
+        let news = {
+            let mut g = self.lock();
+            let bounds_before = g.bounds();
+            let before = now.saturating_sub(crate::aging::UNUSED_MS);
+            if g.recorded.is_none()
+                && crate::profile::timeline::expire(&mut g.profiles, before, |p| p.ts_ms) > 0
+            {
+                g.timelines_shed = true;
+            }
+            g.bounds_news(bounds_before)
+        };
+        for n in news {
+            self.notice(NoticeLevel::Info, n);
+        }
         if self.pid != 0 {
             return;
         }
@@ -852,6 +892,62 @@ pub(crate) mod tests {
         assert_eq!(h.lock().flows.len(), 2);
         h.sweep(t0 + UNUSED_MS + 1 + SWEEP_EVERY_MS);
         assert_eq!(h.lock().flows.len(), 1);
+    }
+
+    /// A window of `pid` at `ts`, with a timeline of `samples` samples.
+    fn timed_window(id: u64, ts: Millis, samples: usize) -> Event {
+        let mut p = crate::model::ProfileSample::empty(4242, ts, crate::ProfileSource::PythonAgent);
+        p.id = id;
+        p.duration_ms = 1000;
+        let mut t = crate::model::SampleTimeline {
+            pid: 4242,
+            start_us: ts * 1000,
+            span_us: 1_000_000,
+            frames: vec![crate::model::TimedFrame::default()],
+            stacks: vec![crate::model::TimedStack {
+                thread: "MainThread".into(),
+                frames: vec![0],
+            }],
+            ..Default::default()
+        };
+        t.at_us = vec![0; samples];
+        t.stack = vec![0; samples];
+        p.timelines = vec![t];
+        Event::ProfileSample(Box::new(p))
+    }
+
+    #[test]
+    fn profile_timelines_stay_in_their_budget_and_go_after_a_day() {
+        use crate::profile::timeline::TIMELINE_BYTES;
+        let h = hub(4242, 1000, 1000);
+        // Each window holds about 3.2 MB of times: the budget keeps four.
+        for i in 0..8 {
+            h.emit(timed_window(i + 1, 1000 + i * 1000, 400_000));
+        }
+        {
+            let g = h.lock();
+            let bytes: usize = g.profiles.iter().map(|p| p.timeline_bytes()).sum();
+            assert!(bytes <= TIMELINE_BYTES, "{bytes}");
+            assert!(g.profiles[0].timelines_shed && g.profiles[0].timelines.is_empty());
+            assert!(
+                !g.profiles[7].timelines.is_empty(),
+                "the newest keeps its times"
+            );
+            assert_eq!(g.profiles.len(), 8, "the totals stay");
+        }
+        assert_eq!(notices(&h, "per-sample times"), 1, "said once");
+        // A day after the newest window, its times go too, unsaid again.
+        h.sweep(8000 + UNUSED_MS + 1);
+        assert!(h.lock().profiles.iter().all(|p| p.timelines.is_empty()));
+        assert_eq!(notices(&h, "per-sample times"), 1);
+        // A fresh hub says it when the day is what took them.
+        let h = hub(4242, 1000, 1000);
+        h.emit(timed_window(1, 1000, 10));
+        h.sweep(1000 + UNUSED_MS - 1);
+        assert!(!h.lock().profiles[0].timelines.is_empty(), "not a day yet");
+        h.sweep(1000 + UNUSED_MS + SWEEP_EVERY_MS);
+        assert!(h.lock().profiles[0].timelines.is_empty());
+        assert_eq!(notices(&h, "per-sample times"), 1);
     }
 
     #[test]

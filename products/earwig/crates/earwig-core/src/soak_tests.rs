@@ -410,6 +410,8 @@ pub(crate) fn profile(i: u64) -> ProfileSample {
         images: Vec::new(),
         warnings: Vec::new(),
         partial: false,
+        timelines: Vec::new(),
+        timelines_shed: false,
     }
 }
 

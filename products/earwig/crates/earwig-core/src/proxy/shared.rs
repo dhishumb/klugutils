@@ -621,6 +621,26 @@ impl OwnerLock {
             Err(e)
         }
     }
+
+    /// [`OwnerLock::try_acquire`], waiting up to `wait` while the holder
+    /// is on its way out: it holds the lock until just after it removed
+    /// its state file, so "no state file but the lock is held" right
+    /// after `earwig proxy off` is a proxy still stopping, not one
+    /// running. A holder with a state file (running, or starting with one
+    /// written) is not waited for.
+    pub(crate) fn acquire_soon(dir: &Path, wait: Duration) -> std::io::Result<Option<OwnerLock>> {
+        let deadline = std::time::Instant::now() + wait;
+        loop {
+            if let Some(l) = Self::try_acquire(dir)? {
+                return Ok(Some(l));
+            }
+            let stopping = matches!(read_state(dir), Ok(None));
+            if !stopping || std::time::Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -846,5 +866,41 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    /// `earwig proxy off` then `on` at once: the old owner has removed
+    /// its state file but holds the lock a moment longer. The new start
+    /// waits for it rather than failing; a running owner (state file
+    /// there) is not waited for.
+    #[test]
+    fn a_start_waits_for_an_owner_that_is_stopping_only() {
+        let t = Tmp::new("soon");
+        let dir = t.0.join("state");
+        let held = OwnerLock::try_acquire(&dir).unwrap().unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        let started = std::time::Instant::now();
+        let got = OwnerLock::acquire_soon(&dir, Duration::from_secs(5)).unwrap();
+        assert!(got.is_some(), "the stopping owner's lock was waited for");
+        assert!(started.elapsed() >= Duration::from_millis(250));
+        release.join().unwrap();
+        // A running owner: its state file names it. No wait.
+        let (ca, bundle) = files(&t);
+        let addr = "127.0.0.1:9".parse().unwrap();
+        write_state_file(
+            &dir,
+            &SharedProxyState::new(addr, std::process::id(), &ca, &bundle, ""),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(
+            OwnerLock::acquire_soon(&dir, Duration::from_secs(5))
+                .unwrap()
+                .is_none()
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(got);
     }
 }

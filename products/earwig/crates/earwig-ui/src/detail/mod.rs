@@ -1,15 +1,18 @@
 //! A Traffic row's details as panes, the way the browser's developer
-//! tools show a request: Headers, Payload, Preview, Response, Timing
+//! tools show a request: Headers, Payload, Preview, Response, Timing, and
+//! Profile, where the app's processes spent the call's time
 //! ([`DetailTab`]). `h` / `l` move between them, a click on one shows it,
 //! and the pane stays chosen as the selection moves between rows.
 //!
 //! What a row's panes show is built once for the open row ([`Built`],
-//! bounded; see [`build`]) and let go when the row closes, another row
+//! bounded; see [`build`]; the Profile pane's [`profile::CallBuilt`] only
+//! while that pane is shown) and let go when the row closes, another row
 //! opens, or the row itself is let go by the table ([`FlowDetail::release`]).
 //! Nothing is kept for rows that are not open.
 
 pub mod build;
 pub mod json;
+pub mod profile;
 
 use std::collections::HashSet;
 
@@ -39,6 +42,8 @@ pub struct FlowDetail {
     /// `view source`: the query string, form or JSON as sent.
     source_query: bool,
     source_body: bool,
+    /// The Profile pane of the open row, while it is shown.
+    call: Option<profile::CallBuilt>,
 }
 
 /// Values at these depths start unfolded.
@@ -48,13 +53,26 @@ const ROW_H: f32 = 18.0;
 impl FlowDetail {
     /// The row whose panes are built (`None`: nothing is held).
     pub fn holds(&self) -> Option<u64> {
-        self.built.as_ref().map(|b| b.id)
+        self.built
+            .as_ref()
+            .map(|b| b.id)
+            .or(self.call.as_ref().map(|c| c.id))
     }
 
     /// Let go of what the open row's panes hold (the row closed).
     pub fn release(&mut self) {
         self.built = None;
+        self.call = None;
         self.toggled = HashSet::new();
+    }
+
+    /// The Profile pane for `f`, built if it is not, or is stale. Returns
+    /// it, and the profiles whose per-sample times it read.
+    pub fn call(&mut self, f: &Flow, cx: &profile::CallContext) -> &mut profile::CallBuilt {
+        if !self.call.as_ref().is_some_and(|c| c.fresh(f, cx)) {
+            self.call = Some(profile::CallBuilt::new(f, cx));
+        }
+        self.call.as_mut().expect("built above")
     }
 
     /// The panes for `f`, built if they are not, or are for another row
@@ -78,21 +96,32 @@ impl FlowDetail {
     /// Roughly the bytes held (0 when nothing is).
     pub fn weight(&self) -> usize {
         self.built.as_ref().map_or(0, Built::weight)
+            + self.call.as_ref().map_or(0, profile::CallBuilt::weight)
             + self.toggled.len() * std::mem::size_of::<(Which, usize)>()
     }
 
     /// Draw the panes for `f`: the pane strip, then the chosen pane.
-    pub fn show(&mut self, ui: &mut Ui, f: &Flow) {
+    /// `cx` is what the Profile pane reads (the session's profiles and
+    /// processes); it returns what a click there asked for.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        f: &Flow,
+        cx: &profile::CallContext,
+    ) -> Option<profile::CallAsk> {
         self.built(f);
+        if self.tab != DetailTab::Profile {
+            // Only while the pane is shown.
+            self.call = None;
+        }
         ui.horizontal(|ui| {
             for t in DetailTab::ALL {
                 ui.selectable_value(&mut self.tab, t, t.name())
                     .on_hover_text("h / l: the pane to the left / right");
             }
         });
-        let Some(b) = self.built.take() else {
-            return;
-        };
+        let b = self.built.take()?;
+        let mut ask = None;
         for n in &b.notes {
             ui.label(RichText::new(n).color(Tone::Warn.of(ui)));
         }
@@ -124,8 +153,19 @@ impl FlowDetail {
                 body_part(ui, &b.response, None, Which::Preview, &mut self.toggled)
             }),
             DetailTab::Timing => scroll(ui, id, |ui| timing_pane(ui, &b)),
+            DetailTab::Profile => {
+                let c = self.call(f, cx);
+                scroll(ui, id, |ui| ask = profile::show(ui, c, cx));
+            }
         }
         self.built = Some(b);
+        ask
+    }
+
+    /// The profiles the open Profile pane read (to keep their per-sample
+    /// times from the day-unused sweep).
+    pub fn call_reads(&self) -> &[u64] {
+        self.call.as_ref().map_or(&[], |c| &c.read)
     }
 }
 

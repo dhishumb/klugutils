@@ -140,6 +140,10 @@ def _profile(req):
     lines = []  # per index: {line: samples}
     stacks = {}  # (thread id, tuple of indexes) -> samples
     modname = {}
+    # With "times": when each round was taken and which stacks it saw, so
+    # earwig can cut one call's stretch out of the window. Code locations
+    # only: no argument or variable is ever read.
+    timed = {"on": bool(req.get("times")), "order": {}, "at": [], "ids": [], "cut": False}
     started = time.time()
     t0 = time.perf_counter()
     end = t0 + seconds
@@ -155,7 +159,7 @@ def _profile(req):
     except Exception:
         old_switch = None
     try:
-        rounds = _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, end, interval)
+        rounds = _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, end, interval, timed)
     finally:
         if old_switch is not None:
             try:
@@ -163,18 +167,29 @@ def _profile(req):
             except Exception:
                 pass
     elapsed = time.perf_counter() - t0
-    return _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stacks)
+    return _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stacks, timed)
 
 
-def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, end, interval):
+# The most sampling rounds one window keeps the times of: past it the
+# window's totals stay whole, but its later rounds have no time ("cut").
+MAX_TIMED_ROUNDS = 100000
+
+
+def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, end, interval, timed):
     rounds = 0
+    record = timed["on"]
+    order = timed["order"]
     while True:
         now = time.perf_counter()
         if now >= end:
             break
+        ids = [] if record else None
         for tid, f in current_frames().items():
             if tid == me:
                 continue
+            # Named as it runs now: a request's thread has often ended by
+            # the time the window replies, and its id is reused.
+            name = _thread_name(tid)
             path = []
             depth = 0
             while f is not None and depth < 512:
@@ -198,8 +213,21 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, end,
                 f = f.f_back
                 depth += 1
             path.reverse()
-            key = (tid, tuple(path))
+            key = (name, tuple(path))
             stacks[key] = stacks.get(key, 0) + 1
+            if record:
+                k = order.get(key)
+                if k is None:
+                    k = len(order)
+                    order[key] = k
+                ids.append(k)
+        if record:
+            if len(timed["at"]) < MAX_TIMED_ROUNDS:
+                timed["at"].append(int((now - t0) * 1e6))
+                timed["ids"].append(ids)
+            else:
+                record = False
+                timed["cut"] = True
         rounds += 1
         left = end - time.perf_counter()
         if left <= 0:
@@ -208,22 +236,31 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, end,
     return rounds
 
 
-def _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stacks):
-    names = {}
+def _thread_name(tid):
     try:
-        for t in threading.enumerate():
-            names[t.ident] = t.name
+        t = threading._active.get(tid)
+        if t is not None:
+            return t.name
     except Exception:
         pass
+    return "thread %d" % tid
+
+
+def _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stacks, timed):
     for i, fr in enumerate(frames):
         lc = lines[i]
         if lc:
             fr[5] = max(lc, key=lc.get)
         fr[2] = _short(fr[2], fr[4])
+    # The stacks the times name come first, in the order first seen, so a
+    # round's ids index this list.
+    order = timed["order"]
+    keys = sorted(order, key=order.get) + [k for k in stacks if k not in order]
     out = []
-    for (tid, path), n in stacks.items():
-        out.append([names.get(tid) or ("thread %d" % tid), list(path), n])
-    return {
+    for key in keys:
+        name, path = key
+        out.append([name, list(path), stacks.get(key, 0)])
+    reply = {
         "t": "profile",
         "id": req.get("id"),
         "pid": os.getpid(),
@@ -234,6 +271,15 @@ def _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stack
         "frames": frames,
         "stacks": out,
     }
+    if timed["on"]:
+        reply["times"] = {
+            "start_us": int(started * 1e6),
+            "span_us": int(elapsed * 1e6),
+            "at": timed["at"],
+            "ids": timed["ids"],
+            "cut": timed["cut"],
+        }
+    return reply
 
 
 # ---- heap (tracemalloc) ---------------------------------------------------

@@ -91,6 +91,8 @@ pub fn profile_from_sample(
         images: r.images,
         warnings,
         partial: false,
+        timelines: Vec::new(),
+        timelines_shed: false,
     })
 }
 

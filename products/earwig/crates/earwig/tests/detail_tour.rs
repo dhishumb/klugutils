@@ -1,5 +1,6 @@
 //! A Traffic row's details panes (Headers, Payload, Preview, Response,
-//! Timing), driven headlessly (egui_kittest; snapshots with wgpu), from
+//! Timing; Profile has its own tour, `call_profile_tour.rs`), driven
+//! headlessly (egui_kittest; snapshots with wgpu), from
 //! a recorded session of real requests: `tests/fixtures/detail-real.json`
 //! holds the flows earwig decoded from a real Python server it started
 //! (in-process, redaction on), recorded by the ignored
@@ -549,8 +550,10 @@ fn h_and_l_move_panes_esc_closes_one_thing_and_yr_copies_the_body() {
     assert_eq!(sv(&mut h).detail_tab(), DetailTab::Response);
     typ(&mut h, "h");
     assert_eq!(sv(&mut h).detail_tab(), DetailTab::Preview);
-    // Round from the first to the last.
+    // Round from the first to the last (Profile, after Timing).
     typ(&mut h, "hhh");
+    assert_eq!(sv(&mut h).detail_tab(), DetailTab::Profile);
+    typ(&mut h, "h");
     assert_eq!(sv(&mut h).detail_tab(), DetailTab::Timing);
     // A click on a pane shows it.
     h.get_by_label("Headers").click();

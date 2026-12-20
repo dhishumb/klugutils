@@ -721,7 +721,7 @@ impl Session {
             write_state_file,
         };
         let dir = opts.state_dir.clone().unwrap_or_else(state_dir);
-        let lock = OwnerLock::try_acquire(&dir)
+        let lock = OwnerLock::acquire_soon(&dir, Duration::from_secs(2))
             .map_err(|e| Error::Proxy(format!("cannot use {}: {e}", dir.display())))?;
         let Some(lock) = lock else {
             return Err(Error::SharedProxyRunning(
@@ -747,6 +747,11 @@ impl Session {
             )));
         }
         let state = SharedProxyState::new(addr, std::process::id(), ca_cert, ca_bundle, opts.owner);
+        // A stale request (from before this proxy) names another start
+        // time and is ignored; clear it anyway, before the state file
+        // says this proxy runs: once it does, a request may name it, and
+        // clearing after would lose that request.
+        crate::proxy::shared::clear_stop_request(&dir);
         write_state_file(&dir, &state).map_err(|e| {
             Error::Proxy(format!(
                 "cannot write the state file in {}: {e}",
@@ -754,9 +759,6 @@ impl Session {
             ))
         })?;
         s.hub.lock().shared = Some(state.clone());
-        // A stale request (from before this proxy) names another start
-        // time and is ignored; clear it anyway.
-        crate::proxy::shared::clear_stop_request(&dir);
         // `earwig proxy off` (or another window) asks by file: stop when
         // a request names this proxy.
         {
@@ -773,8 +775,14 @@ impl Session {
             });
         }
         s.hub.on_stop(Box::new(move || {
-            remove_state_if(&dir, &state);
+            // The request first: `stop` (and `earwig proxy off`) report
+            // the proxy stopped as soon as the state file goes, so by
+            // then no request of this proxy may be left behind. The lock
+            // goes last, so no new owner can write its state file before
+            // this one's is removed (a start that comes in between waits
+            // for it: see `OwnerLock::acquire_soon`).
             crate::proxy::shared::clear_stop_request(&dir);
+            remove_state_if(&dir, &state);
             drop(lock);
         }));
         Ok(s)

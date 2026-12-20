@@ -4,7 +4,9 @@
 //!
 //! Newline-delimited JSON both ways. The agent starts with a `hello`
 //! ([`AgentHello`]); earwig sends `{"t":"profile","id":N,"interval_ms":5,
-//! "seconds":3}`, `{"t":"heap","id":N,"top":40,"frames":10}` or
+//! "seconds":3,"times":true}` (`times`: also when each sampling round
+//! was taken and which stacks it saw, for a call's profile),
+//! `{"t":"heap","id":N,"top":40,"frames":10}` or
 //! `{"t":"heap_stop","id":N}`; each reply carries the same `t` and `id`
 //! (or `"t":"error"` with `error`). See [`crate::profile::python`] for the
 //! replies' shape.

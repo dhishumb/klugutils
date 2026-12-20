@@ -32,6 +32,7 @@ pub mod node;
 pub mod python;
 pub mod sample;
 pub mod symbols;
+pub mod timeline;
 pub mod tree;
 mod ws;
 

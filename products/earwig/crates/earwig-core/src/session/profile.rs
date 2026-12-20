@@ -36,7 +36,7 @@ fn python_window(agents: &AgentServer, req: &ProfileRequest) -> Result<ProfileSa
     let seconds = req.duration.as_secs_f64().max(0.1);
     let ts = now_ms();
     let replies = agents.request_all(
-        |id| json!({"t": "profile", "id": id, "interval_ms": interval_ms, "seconds": seconds}),
+        |id| json!({"t": "profile", "id": id, "interval_ms": interval_ms, "seconds": seconds, "times": true}),
         req.duration + Duration::from_secs(15),
     );
     let mut ok = Vec::new();

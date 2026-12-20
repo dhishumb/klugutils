@@ -672,6 +672,9 @@ pub struct ProfileView {
     repeat: bool,
     heap_every_s: u32,
     error: Option<String>,
+    /// When a call's Profile pane last read a window's per-sample times
+    /// (at most one entry per window kept).
+    timelines_read: Vec<(u64, u64)>,
 }
 
 impl Default for ProfileView {
@@ -706,6 +709,7 @@ impl ProfileView {
             repeat: false,
             heap_every_s: 10,
             error: None,
+            timelines_read: Vec::new(),
         }
     }
 
@@ -731,6 +735,51 @@ impl ProfileView {
             self.loaded = None;
         }
         self.profiles.push(p);
+        // Per-sample times (for a call's Profile pane) within their
+        // budget: the oldest windows let theirs go first.
+        earwig_core::profile::timeline::keep_budget(&mut self.profiles);
+        let ids: Vec<u64> = self.profiles.iter().map(|p| p.id).collect();
+        self.timelines_read.retain(|(id, _)| ids.contains(id));
+    }
+
+    /// Every window kept, oldest first (a call's Profile pane reads them).
+    pub fn profiles(&self) -> &[ProfileSample] {
+        &self.profiles
+    }
+
+    /// Every heap snapshot kept, oldest first.
+    pub fn heap(&self) -> &[HeapSnapshot] {
+        &self.heap
+    }
+
+    /// A call's Profile pane read these windows' per-sample times at
+    /// `now_ms`: they stay a day from then.
+    pub fn mark_timelines_read(&mut self, ids: &[u64], now_ms: u64) {
+        for id in ids {
+            if let Some(e) = self.timelines_read.iter_mut().find(|(i, _)| i == id) {
+                e.1 = e.1.max(now_ms);
+            } else if self.timelines_read.len() < KEEP_PROFILES {
+                self.timelines_read.push((*id, now_ms));
+            }
+        }
+    }
+
+    /// Let go of the per-sample times of windows nobody has read for a
+    /// day (their totals stay). Returns how many windows let them go.
+    pub fn expire_timelines(&mut self, now_ms: u64) -> usize {
+        let before = now_ms.saturating_sub(earwig_core::aging::UNUSED_MS);
+        let read = &self.timelines_read;
+        let n = earwig_core::profile::timeline::expire(&mut self.profiles, before, |p| {
+            read.iter().find(|(i, _)| *i == p.id).map_or(0, |(_, t)| *t)
+        });
+        let ids: Vec<u64> = self
+            .profiles
+            .iter()
+            .filter(|p| !p.timelines.is_empty())
+            .map(|p| p.id)
+            .collect();
+        self.timelines_read.retain(|(id, _)| ids.contains(id));
+        n
     }
 
     pub fn add_heap(&mut self, h: HeapSnapshot) {
@@ -986,6 +1035,15 @@ impl ProfileView {
         let p = &self.profiles[i];
         for w in &p.warnings {
             ui.label(RichText::new(w).color(Tone::Warn.of(ui)));
+        }
+        if p.timelines_shed {
+            ui.label(
+                RichText::new(
+                    "This window's per-sample times were let go to keep memory bounded: its \
+                     totals stay, but calls it covered have no Profile pane.",
+                )
+                .weak(),
+            );
         }
     }
 

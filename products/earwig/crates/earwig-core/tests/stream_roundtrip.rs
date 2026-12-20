@@ -74,6 +74,8 @@ fn populated_profile() -> ProfileSample {
         images: vec![module("server", ModuleKind::Image)],
         warnings: vec!["example warning".into()],
         partial: true,
+        timelines: Vec::new(),
+        timelines_shed: false,
     }
 }
 

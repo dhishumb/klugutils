@@ -29,8 +29,9 @@ use serde_json::Value;
 
 use crate::model::{
     AllocSite, AllocSites, CallNode, CodeOrigin, Frame, Millis, ProcessInfo, ProfileSample,
-    ProfileSource, PyAllocSite, PyHeap,
+    ProfileSource, PyAllocSite, PyHeap, SampleTimeline, TimedFrame, TimedStack,
 };
+use crate::profile::timeline::MAX_TIMELINE_SAMPLES;
 use crate::profile::tree::{prune, rollup};
 
 /// What earwig knows about profiling Python here.
@@ -328,6 +329,19 @@ pub fn profile_from_agents(
          counts toward the Python function that made it",
         (interval_us / 1000).max(1)
     ));
+    let mut timelines = Vec::new();
+    for r in replies {
+        if let Some(t) = timeline_of(r) {
+            if t.cut {
+                warnings.push(format!(
+                    "pid {}: the agent stopped timing samples part way through this window (its \
+                     bound); calls after that have no per-call profile",
+                    r.pid
+                ));
+            }
+            timelines.push(t);
+        }
+    }
     let first = &replies[0];
     Ok(ProfileSample {
         pid: first.pid,
@@ -351,7 +365,90 @@ pub fn profile_from_agents(
         images: r.images,
         warnings,
         partial: false,
+        timelines,
+        timelines_shed: false,
     })
+}
+
+/// One agent's samples with their times (`"times"` in its reply), as a
+/// [`SampleTimeline`]; `None` when the reply has none. At most
+/// [`MAX_TIMELINE_SAMPLES`] samples are kept (`cut` past that); indices
+/// out of range are dropped.
+fn timeline_of(r: &AgentProfile) -> Option<SampleTimeline> {
+    let v = &r.reply;
+    let times = v.get("times")?;
+    let frames: Vec<TimedFrame> = frames_of(v)
+        .into_iter()
+        .map(|f| TimedFrame {
+            function: f.function,
+            module: f.module,
+            namespace: Some(f.namespace),
+            source: f.source,
+            origin: Some(f.origin),
+            waiting: f.waiting,
+        })
+        .collect();
+    let stacks: Vec<TimedStack> = v
+        .get("stacks")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|st| TimedStack {
+            thread: st
+                .get(0)
+                .and_then(Value::as_str)
+                .unwrap_or("thread")
+                .to_string(),
+            frames: st
+                .get(1)
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter(|i| (*i as usize) < frames.len())
+                .take(400)
+                .map(|i| i as u32)
+                .collect(),
+        })
+        .collect();
+    let mut t = SampleTimeline {
+        pid: r.pid,
+        process: format!("{} (pid {})", r.process, r.pid),
+        source: ProfileSource::PythonAgent,
+        start_us: times.get("start_us").and_then(Value::as_u64).unwrap_or(0),
+        span_us: times.get("span_us").and_then(Value::as_u64).unwrap_or(0),
+        interval_us: v
+            .get("interval_us")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .max(1),
+        cut: times.get("cut").and_then(Value::as_bool).unwrap_or(false),
+        frames,
+        stacks,
+        ..SampleTimeline::default()
+    };
+    let empty = Vec::new();
+    let at = times.get("at").and_then(Value::as_array).unwrap_or(&empty);
+    let ids = times.get("ids").and_then(Value::as_array).unwrap_or(&empty);
+    'rounds: for (a, round) in at.iter().zip(ids) {
+        let Some(a) = a.as_u64().and_then(|a| u32::try_from(a).ok()) else {
+            continue;
+        };
+        for id in round.as_array().map(Vec::as_slice).unwrap_or_default() {
+            let Some(id) = id.as_u64().filter(|i| (*i as usize) < t.stacks.len()) else {
+                continue;
+            };
+            if t.at_us.len() >= MAX_TIMELINE_SAMPLES {
+                t.cut = true;
+                break 'rounds;
+            }
+            t.at_us.push(a);
+            t.stack.push(id as u32);
+        }
+    }
+    Some(t)
 }
 
 fn frame_from(v: &Value) -> Frame {
@@ -538,6 +635,50 @@ mod tests {
         let tree = p.call_tree.unwrap();
         assert_eq!(tree.samples, 400);
         assert!(tree.children.iter().all(|t| t.thread));
+    }
+
+    #[test]
+    fn agent_times_become_a_timeline_and_garbage_is_dropped() {
+        let mut v = reply();
+        v["times"] = json!({
+            "start_us": 1_700_000_000_000_000u64, "span_us": 1_000_000, "cut": false,
+            // Round 0 saw stacks 0 and 3; round 1 an index out of range
+            // and a non-number; a time that is not a number is skipped.
+            "at": [0, 5000, "x"],
+            "ids": [[0, 3], [99, "y", 1], [2]]
+        });
+        let p = profile_from_agents(
+            &[AgentProfile {
+                pid: 4242,
+                process: "python3.13".into(),
+                reply: v,
+            }],
+            7,
+        )
+        .unwrap();
+        assert_eq!(p.timelines.len(), 1);
+        let t = &p.timelines[0];
+        assert_eq!((t.pid, t.source), (4242, ProfileSource::PythonAgent));
+        assert_eq!(t.process, "python3.13 (pid 4242)");
+        assert_eq!(t.at_us, [0, 0, 5000]);
+        assert_eq!(t.stack, [0, 3, 1]);
+        assert_eq!(t.stacks[3].thread, "worker");
+        let leaf = *t.stacks[3].frames.last().unwrap() as usize;
+        assert!(t.frames[leaf].waiting, "Condition.wait");
+        assert_eq!(t.stacks[1].frames.len(), 5);
+        assert_eq!(t.frames[2].function, "fib");
+        assert_eq!(t.frames[2].origin, Some(CodeOrigin::App));
+        // A reply without times has no timeline (older agents, `sample`).
+        let p = profile_from_agents(
+            &[AgentProfile {
+                pid: 1,
+                process: "python3".into(),
+                reply: reply(),
+            }],
+            7,
+        )
+        .unwrap();
+        assert!(p.timelines.is_empty());
     }
 
     #[test]

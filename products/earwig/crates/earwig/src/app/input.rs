@@ -266,6 +266,14 @@ impl EarwigApp {
                 self.say(Said::Note, "HTTPS proxy for my shells: off");
             }
             ("proxy", _) => self.say(Said::Note, "usage: :proxy on or :proxy off"),
+            ("profile", "on" | "off") => match session {
+                Some(s) => match s.profile_calls(arg == "on") {
+                    Ok(m) => self.say(Said::Good, m),
+                    Err(e) => self.say(Said::Bad, e),
+                },
+                None => self.say(Said::Note, "no session to profile: open one first"),
+            },
+            ("profile", _) => self.say(Said::Note, "usage: :profile on or :profile off"),
             ("export", file) => match session {
                 Some(s) => {
                     let (ok, msg) = s.export_now((!file.is_empty()).then_some(file));

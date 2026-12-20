@@ -53,7 +53,10 @@ there would otherwise use (and move into) your real one.
   hub's tap and in-process client addresses; the proxy's refused hosts;
   the Traffic details panes (`earwig-ui/src/detail/`: built for the open
   row only, each body cut at 64 KB and a JSON tree at 5,000 values, let
-  go when the row closes);
+  go when the row closes; the Profile pane too);
+  profiles' per-sample times (`profile/timeline.rs`: 16 MB per list in
+  the hub and the window, oldest windows first, and a window's times
+  nobody read for a day; `Hub::sweep`, `SessionView::expire_unused`);
   tailed log files (`session/logs.rs`); CA leaf certificates
   (`proxy/ca.rs`, also remade after 7 days); other builds' helper folders
   (`inproc::prune_helpers`). Session tables have row caps plus a 64 MB

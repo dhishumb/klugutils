@@ -2,7 +2,8 @@
 //! browser's developer tools lay out a request: Headers (General, the
 //! response's headers, the request's), Payload (query string and request
 //! body), Preview (the response rendered), Response (its text as kept)
-//! and Timing (the times earwig really has).
+//! and Timing (the times earwig really has). Profile, the sixth pane, is
+//! built from the session's profiles, not the row ([`super::profile`]).
 //!
 //! Built for the open row only ([`Built::new`]) and dropped when it
 //! closes. Every body is cut to [`SHOW_MAX`] first and a JSON tree holds
@@ -37,15 +38,18 @@ pub enum DetailTab {
     Preview,
     Response,
     Timing,
+    /// Where the app's processes spent the call's time ([`super::profile`]).
+    Profile,
 }
 
 impl DetailTab {
-    pub const ALL: [DetailTab; 5] = [
+    pub const ALL: [DetailTab; 6] = [
         DetailTab::Headers,
         DetailTab::Payload,
         DetailTab::Preview,
         DetailTab::Response,
         DetailTab::Timing,
+        DetailTab::Profile,
     ];
 
     pub fn name(self) -> &'static str {
@@ -55,6 +59,7 @@ impl DetailTab {
             DetailTab::Preview => "Preview",
             DetailTab::Response => "Response",
             DetailTab::Timing => "Timing",
+            DetailTab::Profile => "Profile",
         }
     }
 
@@ -913,6 +918,9 @@ impl Built {
                     out.push_str(&format!("  {n}\n"));
                 }
             }
+            // Built from the session's profiles, not the row:
+            // `profile::CallBuilt::text`.
+            DetailTab::Profile => {}
         }
         out
     }

@@ -223,7 +223,7 @@ left for a few seconds.
 | `gg` / `G` | first / last row |
 | `ctrl+d` / `ctrl+u` | half a page down / up |
 | `Enter` / `o` | open the row's details |
-| `h` / `l` | a Traffic row's details: the pane to the left / right (Headers, Payload, Preview, Response, Timing) |
+| `h` / `l` | a Traffic row's details: the pane to the left / right (Headers, Payload, Preview, Response, Timing, Profile) |
 | `Esc` | close the details, then clear the filter, then drop the selection: one per press, the newest first |
 | `/` | filter the table (its search box; Enter keeps the filter) |
 | `n` / `N` | next / previous row that matches the filter |
@@ -252,6 +252,7 @@ runs, Esc leaves.
 | `:restart` | restart the program under earwig (shows the plan and asks first) |
 | `:restart decrypt` | the same, with HTTPS decryption |
 | `:proxy on`, `:proxy off` | "HTTPS proxy for my shells" |
+| `:profile on`, `:profile off` | profile the next calls (the Profile pane's button): sample window after window until off |
 | `:export [FILE]` | write the session to one JSON file |
 
 The "earwig did not start this app" lines name the command beside their
@@ -399,7 +400,7 @@ message, or the gRPC status.
 #### A request's details
 
 A Traffic row's details are laid out as the browser's developer tools
-lay out a request, in five panes; `h` / `l` (or a click) moves between
+lay out a request, in six panes; `h` / `l` (or a click) moves between
 them, and the pane stays chosen as you move from row to row.
 
 | Pane | Shows |
@@ -409,6 +410,7 @@ them, and the pane stays chosen as you move from row to row.
 | **Preview** | The response rendered: JSON as a tree (an arrow folds or unfolds a value; the first two levels start open), HTML and text as text (never run, nothing it links to is loaded). An image is named with its type and size: earwig keeps a body's start as text, not its bytes, so it cannot draw it |
 | **Response** | The response body as earwig kept it, its size, whether it was chunked and whether it was cut at the capture size (16 KB). A gRPC call's response messages |
 | **Timing** | The times earwig really has: when it started, waiting for the response (request head seen to response head seen), content download, total; `<1ms` when two times fell in the same millisecond. DNS, connecting and the TLS handshake happen before earwig sees a request and are not shown as numbers |
+| **Profile** | What each process of the app was doing while the call was in flight, one block per process on the call's time axis (below) |
 
 A part earwig does not have says why in words: bodies let go by the
 memory budget (an old row of a busy session), a TLS connection it could
@@ -420,6 +422,55 @@ Credentials show as `[redacted, N chars]` in every pane and in every copy
 What the panes hold is built for the open row only and let go when it
 closes. Each body is read up to 64 KB and a JSON tree up to 5,000
 values, 64 levels deep; past that the pane says so.
+
+#### A request's Profile pane
+
+The Profile pane answers "where did this call's time go, in which
+process?" for an app made of several processes. It shows one block per
+process of the program (the program, its children, every process
+earwig's Python agent is in), on one axis: the call's first byte to its
+last.
+
+A block has numbers only when earwig really sampled that process while
+the call was in flight with a profiler that stamps each sample with its
+time. Today that is **earwig's Python agent, in Python programs earwig
+started** (`earwig run`, `:run`, `:restart`). Such a block shows:
+
+- a lane across the call: bright where a thread of the process ran
+  Python, a thin grey line where every thread was waiting (a socket, a
+  lock, a sleep);
+- how many samples fell in the call, busy and waiting time (thread time:
+  samples × the interval), and how much of the call sampling covered;
+- the busiest functions, the app's own in colour, with their `file:line`;
+- **Flame graph**: that process's samples during the call.
+
+Sampling is off until asked: **Profile the next calls** in the pane, or
+`:profile on`, samples window after window (the Profile tab's "Sample
+for" length, a sample every 5 ms) until **Stop profiling** or
+`:profile off`. Then make the call again. A sample is a code location
+(function, module, `file:line`): never an argument or a value, so a
+secret in a request does not reach a profile.
+
+Every other process says, in plain words, what earwig can and cannot see
+for its runtime and what would make a per-call profile possible:
+
+| Runtime | What the block says |
+| --- | --- |
+| Python without the agent (attached, not started by earwig) | its Python functions cannot be sampled per call; `:restart` loads the agent |
+| Node.js | JavaScript is profiled through Node's inspector for a whole window; earwig does not keep each sample's time yet, so it cannot cut a window to one call (the Profile tab's Capture shows the window) |
+| Rust, Go, native | macOS `sample` reports totals for a whole window and no time per sample, so earwig cannot cut it to one call |
+
+A launcher (a shell, `uv`, `npm`) that only started the others is named in
+a note instead of a block. With fewer than 10 busy samples a block says
+there are too few to say where the time went. When the profiler's
+per-sample times were let go (below), the block says so and the Profile
+tab keeps the window's totals.
+
+**Memory.** Per-sample times are about 8 bytes a sample. The window and
+each session keep at most 16 MB of them (about two million samples): the
+oldest windows let theirs go first, and the Profile tab says so once.
+Times nobody has read for a day go too; reading a call's pane keeps its
+windows' times another day.
 
 #### The Summary column
 

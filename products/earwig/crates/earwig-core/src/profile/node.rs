@@ -402,6 +402,8 @@ pub fn profile_from_cpuprofile(
         images: r.images,
         warnings,
         partial: false,
+        timelines: Vec::new(),
+        timelines_shed: false,
     })
 }
 

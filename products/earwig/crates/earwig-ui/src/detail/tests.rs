@@ -622,16 +622,19 @@ fn what_a_row_builds_is_bounded_and_let_go_when_it_closes() {
 fn panes_go_round_and_small_helpers_read_right() {
     let mut t = DetailTab::Headers;
     let mut seen = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..6 {
         seen.push(t.name());
         t = t.next();
     }
     assert_eq!(
         seen,
-        ["Headers", "Payload", "Preview", "Response", "Timing"]
+        [
+            "Headers", "Payload", "Preview", "Response", "Timing", "Profile"
+        ]
     );
     assert_eq!(t, DetailTab::Headers);
-    assert_eq!(DetailTab::Headers.prev(), DetailTab::Timing);
+    assert_eq!(DetailTab::Headers.prev(), DetailTab::Profile);
+    assert_eq!(DetailTab::Profile.prev(), DetailTab::Timing);
     assert_eq!(build::status_text(404), "404 Not Found");
     assert_eq!(build::status_text(599), "599");
     assert_eq!(build::percent_decode("a%20b+c%2"), "a b c%2");

@@ -274,6 +274,33 @@ fn grpc_text(out: &mut String, c: &GrpcCall) {
     }
 }
 
+/// What a call's Profile pane reads: the session's profiles, heap
+/// snapshots and processes.
+fn call_context<'a>(
+    session: &Session,
+    profile: &'a ProfileView,
+    in_process: Option<&earwig_core::InProcessStatus>,
+    main_name: &str,
+    recorded: bool,
+) -> crate::detail::profile::CallContext<'a> {
+    let python = in_process.map(|s| s.python.clone()).unwrap_or_default();
+    let overview = session.overview();
+    let processes = crate::detail::profile::app_processes(
+        (session.pid(), main_name),
+        overview.as_ref(),
+        if python.active() { &python.pids } else { &[] },
+    );
+    crate::detail::profile::CallContext {
+        profiles: profile.profiles(),
+        heap: profile.heap(),
+        processes,
+        sampling: session.profile_status().sampling,
+        live: session.is_running() && !recorded,
+        timed: python.active(),
+        now_ms: earwig_core::now_ms(),
+    }
+}
+
 /// Details of a flow: endpoints, timing, then the decoded HTTP request
 /// and response.
 pub fn flow_details(f: &Flow) -> String {
@@ -809,13 +836,84 @@ impl SessionView {
 
     /// The Traffic table, its open row's details drawn as panes.
     fn show_traffic(&mut self, ui: &mut Ui) {
+        let mut ask = None;
+        let cx = if self.detail.tab == crate::detail::DetailTab::Profile
+            && self.traffic.details_open()
+        {
+            let main_name = self
+                .seen_app
+                .as_ref()
+                .map(|a| a.0.clone())
+                .unwrap_or_else(|| self.title.clone());
+            Some(call_context(
+                &self.session,
+                &self.profile,
+                self.in_process.as_ref(),
+                &main_name,
+                self.recorded.is_some(),
+            ))
+        } else {
+            None
+        };
         let detail = &mut self.detail;
+        let empty = crate::detail::profile::CallContext {
+            profiles: &[],
+            heap: &[],
+            processes: Vec::new(),
+            sampling: false,
+            live: false,
+            timed: false,
+            now_ms: 0,
+        };
         self.traffic.show_with(
             ui,
             "traffic",
-            Some(&mut |ui: &mut Ui, f: &Flow| detail.show(ui, f)),
+            Some(&mut |ui: &mut Ui, f: &Flow| {
+                ask = detail.show(ui, f, cx.as_ref().unwrap_or(&empty));
+            }),
         );
+        drop(cx);
+        let read = self.detail.call_reads().to_vec();
+        if !read.is_empty() {
+            self.profile
+                .mark_timelines_read(&read, earwig_core::now_ms());
+        }
+        if let Some(crate::detail::profile::CallAsk::ProfileCalls(on)) = ask {
+            self.action_error = self.profile_calls(on).err();
+        }
         self.release_detail();
+    }
+
+    /// Profile the next calls (`:profile on`, the Profile pane's button):
+    /// sample window after window until stopped, with the Profile tab's
+    /// window length. Only where a process times its samples (earwig's
+    /// Python agent): elsewhere a window cannot be cut to one call, so
+    /// nothing is started and the error says why.
+    pub fn profile_calls(&mut self, on: bool) -> Result<String, String> {
+        if !on {
+            self.session.stop_profile();
+            return Ok("profiling: off".into());
+        }
+        if !self.session.is_running() || self.recorded.is_some() {
+            return Err("the program is not running".into());
+        }
+        let timed = self.in_process.as_ref().is_some_and(|s| {
+            s.python.active() || s.python.state == earwig_core::ProbeState::Waiting
+        });
+        if !timed {
+            return Err(crate::detail::profile::NO_TIMED_PROFILER.into());
+        }
+        let req = earwig_core::ProfileRequest {
+            duration: std::time::Duration::from_secs(self.profile.default_secs().into()),
+            interval: std::time::Duration::from_millis(5),
+            repeat: true,
+            runtime: earwig_core::Runtime::Auto,
+        };
+        self.session.start_profile(req).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "profiling the next calls: windows of {} s, one after another, until :profile off",
+            self.profile.default_secs()
+        ))
     }
 
     /// Let go of the panes' contents when their row is no longer open
@@ -1239,6 +1337,10 @@ impl SessionView {
     /// the tables' caps). Returns how many went.
     pub fn expire_unused(&mut self, now_ms: u64) -> usize {
         self.swept_ms = now_ms;
+        // Every live session: per-sample times nobody read for a day.
+        if self.recorded.is_none() {
+            self.profile.expire_timelines(now_ms);
+        }
         if self.session.pid() != 0 || self.ended || self.recorded.is_some() {
             return 0;
         }

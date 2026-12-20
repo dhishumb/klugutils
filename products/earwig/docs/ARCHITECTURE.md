@@ -446,6 +446,30 @@ outlives it.
 earwig's agent (see [In-process helpers](#in-process-helpers)); one it
 did not start is sampled natively with a warning.
 
+**One call's profile.** Only the agent stamps its samples with their
+time: asked with `"times": true` (as `session/profile.rs::python_window`
+always does), it replies with each round's offset and the stacks it saw,
+and `profile::python` keeps them as `ProfileSample::timelines` (one
+`SampleTimeline` per process: frames, stacks, `at_us`, `stack`). The
+Traffic details' Profile pane (`earwig-ui/src/detail/profile.rs`) asks
+`profile::timeline::slice_call` for the samples between a call's first
+and last byte, per process: a call tree, functions, busy and waiting
+samples, coverage and a lane of up to 120 stretches. `sample` reports
+totals with no per-sample time, and the V8 cpuprofile's `timeDeltas` are
+not kept yet, so their windows are only named (`CallSlice::untimed`) and
+their blocks say why in words.
+
+| Runtime | Per call | Why |
+| --- | --- | --- |
+| Python, agent (programs earwig started) | yes | the agent times each round |
+| Python, attached | no | `sample` only: no times, no Python frames |
+| Node.js | not yet | the inspector's cpuprofile has `timeDeltas`; not kept |
+| Rust, Go, native | no | `sample` totals only |
+
+"Profile the next calls" (`SessionView::profile_calls`, `:profile on`)
+starts repeat windows only where a process has the agent; elsewhere it
+says why and starts nothing.
+
 ### To the UI
 
 `SessionView::new(session)` subscribes once. `pump()` drains up to 20 000
@@ -698,6 +722,8 @@ by days.
 | AWS table (window) | 20 000 rows and about 64 MB, as traffic | proxy-only sessions |
 | heap snapshots | 1 000; the breakdown (types, size classes, regions, Python sites) kept for the first and newest 20 | user data: bound only |
 | profiles | 50 | user data: bound only |
+| profiles' per-sample times (`SampleTimeline`, hub and window) | 16 MB per list (`TIMELINE_BYTES`), 400 000 samples per process per window, the agent's 100 000 rounds per window: the oldest windows let theirs go first, said once | yes: a window's times nobody read for a day (its totals stay) |
+| a call's Profile pane (`detail::profile::CallBuilt`) | 12 blocks, 10 functions each, a call tree pruned as a window's | with its row, as the other panes |
 | rows waiting while a table is paused | the table's cap, one per row id | with the table |
 | ids hidden by Clear | the rows the table still has | with the table |
 | reverse DNS (`dns.rs`) | 8 192 names | yes |

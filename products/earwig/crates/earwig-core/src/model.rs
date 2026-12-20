@@ -1162,13 +1162,149 @@ pub struct ProfileSample {
     /// The window ended early (the process exited).
     #[serde(default)]
     pub partial: bool,
+    /// Each sample with its time, one timeline per process, when the
+    /// profiler gives times (earwig's Python agent): what lets one call's
+    /// stretch be cut out of the window ([`crate::profile::timeline`]).
+    /// Empty for `sample`, whose reports have totals only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timelines: Vec<SampleTimeline>,
+    /// The timelines were let go to keep memory bounded (an old window of
+    /// a busy session, or one unused for a day); the totals remain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timelines_shed: bool,
 }
 
 impl ProfileSample {
+    /// A window with nothing in it yet.
+    pub fn empty(pid: u32, ts_ms: Millis, source: ProfileSource) -> ProfileSample {
+        ProfileSample {
+            pid,
+            ts_ms,
+            duration_ms: 0,
+            interval_us: 0,
+            sample_count: 0,
+            functions: Vec::new(),
+            call_tree: None,
+            id: 0,
+            source,
+            process: None,
+            threads: 0,
+            waiting_samples: 0,
+            missing_symbol_samples: 0,
+            modules: Vec::new(),
+            images: Vec::new(),
+            warnings: Vec::new(),
+            partial: false,
+            timelines: Vec::new(),
+            timelines_shed: false,
+        }
+    }
+
     /// Samples where a thread was running.
     pub fn busy_samples(&self) -> u64 {
         self.sample_count.saturating_sub(self.waiting_samples)
     }
+
+    /// Roughly the bytes the timelines hold.
+    pub fn timeline_bytes(&self) -> usize {
+        self.timelines.iter().map(SampleTimeline::heap_bytes).sum()
+    }
+
+    /// Let go of the timelines (the totals stay). Returns false when
+    /// there were none.
+    pub fn shed_timelines(&mut self) -> bool {
+        if self.timelines.is_empty() {
+            return false;
+        }
+        self.timelines = Vec::new();
+        self.timelines_shed = true;
+        true
+    }
+}
+
+/// One process's samples in a window, each with its time: the frames,
+/// the distinct stacks, and for every sample when it was taken and which
+/// stack it saw. Only code locations (function, module, `file:line`):
+/// never an argument or a variable's value.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct SampleTimeline {
+    pub pid: u32,
+    /// `python3.13 (pid 4242)`.
+    pub process: String,
+    pub source: ProfileSource,
+    /// Wall-clock time of offset 0, microseconds since the epoch.
+    pub start_us: u64,
+    /// How long sampling ran (microseconds from `start_us`).
+    pub span_us: u64,
+    /// Time between samples of one thread.
+    pub interval_us: u64,
+    pub frames: Vec<TimedFrame>,
+    pub stacks: Vec<TimedStack>,
+    /// Sample `i` was taken at `start_us + at_us[i]`...
+    pub at_us: Vec<u32>,
+    /// ...and saw stack `stack[i]` (an index into `stacks`).
+    pub stack: Vec<u32>,
+    /// The profiler stopped recording times part way through the window
+    /// (its bound); later samples are in the totals only.
+    pub cut: bool,
+}
+
+impl SampleTimeline {
+    /// Roughly the bytes held.
+    pub fn heap_bytes(&self) -> usize {
+        let frames: usize = self
+            .frames
+            .iter()
+            .map(|f| {
+                f.function.len()
+                    + f.module.len()
+                    + crate::table::opt_len(&f.namespace)
+                    + crate::table::opt_len(&f.source)
+                    + std::mem::size_of::<TimedFrame>()
+            })
+            .sum();
+        let stacks: usize = self
+            .stacks
+            .iter()
+            .map(|s| s.thread.len() + s.frames.len() * 4 + std::mem::size_of::<TimedStack>())
+            .sum();
+        self.process.len() + frames + stacks + (self.at_us.len() + self.stack.len()) * 4
+    }
+
+    /// Samples kept with their time.
+    pub fn len(&self) -> usize {
+        self.at_us.len().min(self.stack.len())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// A frame of a [`SampleTimeline`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct TimedFrame {
+    pub function: String,
+    pub module: String,
+    pub namespace: Option<String>,
+    pub source: Option<String>,
+    pub origin: Option<CodeOrigin>,
+    /// A stack ending here means the thread was waiting.
+    pub waiting: bool,
+}
+
+/// A distinct stack of a [`SampleTimeline`]: its thread and its frames,
+/// outermost first (indices into `frames`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct TimedStack {
+    pub thread: String,
+    pub frames: Vec<u32>,
 }
 
 /// Live heap by type (`heap`'s class names; without MallocStackLogging
