@@ -244,8 +244,39 @@ impl eframe::App for EarwigApp {
     }
 }
 
+/// Tests only: `EARWIG_TEST_NO_WINDOW=1` makes the window process stand
+/// in for the window without opening one (it says it started, then
+/// waits, at most two minutes, to be killed); `=fail` makes it fail the
+/// way a window that cannot open does. The launch around it is the real
+/// one, so a test can check how `earwig` starts its window on a machine
+/// whose screen it must not touch.
+pub const TEST_NO_WINDOW: &str = "EARWIG_TEST_NO_WINDOW";
+
+fn stand_in(mode: &std::ffi::OsStr) -> i32 {
+    if mode == "fail" {
+        eprintln!("earwig: window failed: no display (test stand-in)");
+        return 1;
+    }
+    eprintln!(
+        "earwig: test stand-in for the window (pid {})",
+        std::process::id()
+    );
+    crate::detach::ready();
+    let until = std::time::Instant::now() + Duration::from_secs(120);
+    while std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    0
+}
+
 /// Open the window, optionally with an exported session already open.
 pub fn run(open: Option<String>) -> i32 {
+    if crate::detach::is_detached() {
+        crate::detach::trim_while_running();
+    }
+    if let Some(mode) = std::env::var_os(TEST_NO_WINDOW).filter(|m| !m.is_empty()) {
+        return stand_in(&mode);
+    }
     let viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id("earwig")
@@ -258,7 +289,11 @@ pub fn run(open: Option<String>) -> i32 {
     match eframe::run_native(
         TITLE,
         options,
-        Box::new(move |cc| Ok(Box::new(EarwigApp::new(&cc.egui_ctx, open)))),
+        Box::new(move |cc| {
+            // The window exists: a launcher waiting in a terminal can go.
+            crate::detach::ready();
+            Ok(Box::new(EarwigApp::new(&cc.egui_ctx, open)))
+        }),
     ) {
         Ok(()) => 0,
         Err(e) => {

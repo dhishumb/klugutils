@@ -10,13 +10,18 @@
 //! - the shell integration block never breaks a shell: with earwig
 //!   working, replaced by something else, failing loudly, or removed, a
 //!   shell starts, prints nothing of earwig's, and runs nothing it did
-//!   not write itself.
+//!   not write itself;
+//! - `earwig` typed in a terminal gives the prompt back at once and its
+//!   window lives on in its own session (the test stand-in, no window on
+//!   the screen); `--foreground` and a start with no terminal keep it
+//!   attached; a window that cannot open still says so in the terminal.
 #![cfg(target_os = "macos")]
 
 use std::path::{Path, PathBuf};
 use std::process::Output;
+use std::time::Instant;
 
-use klug_scenario::{Scratch, ScratchOptions, secs};
+use klug_scenario::{Scratch, ScratchOptions, TermOptions, libc, ms, procs, secs};
 
 const BIN: &str = env!("CARGO_BIN_EXE_earwig");
 
@@ -223,5 +228,186 @@ fn the_shell_block_never_breaks_a_shell() {
     // Uninstalled: the block does nothing.
     std::fs::remove_file(s.path("bin/earwig")).unwrap();
     check(&s, "removed");
+    s.finish();
+}
+
+/// The test stand-in's pid, from the text it says it with (`earwig:
+/// test stand-in for the window (pid N)`), wherever that went.
+fn stand_in_pid(text: &str) -> Option<u32> {
+    let rest = text.split("stand-in for the window (pid ").nth(1)?;
+    rest.split(')').next()?.trim().parse().ok()
+}
+
+/// Kills the window process a scenario started (by its exact pid) if the
+/// scenario ends before it does.
+struct Reap(Option<u32>);
+
+impl Drop for Reap {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            procs::signal(pid, libc::SIGKILL);
+            procs::gone_within(pid, secs(5));
+        }
+    }
+}
+
+/// A terminal wide enough that no line of earwig's wraps.
+fn wide() -> TermOptions {
+    TermOptions {
+        rows: 24,
+        cols: 400,
+        ..TermOptions::default()
+    }
+}
+
+/// A shell in a terminal running `earwig <args>` as one typing it would,
+/// then saying `prompt back: <status>` and waiting.
+const TYPED: &str = "\"$0\" \"$@\"; echo \"prompt back: $?\"; exec sleep 30";
+
+/// The reported bug (2026-12-19): `earwig` typed in a terminal held it
+/// until the window closed. It must give the prompt back at once, exit 0,
+/// and leave the window in its own session and process group, writing to
+/// its log in earwig's folder instead of the terminal, so a hang-up of
+/// the terminal's process group (Ctrl-C, closing the terminal) leaves it
+/// running. The window is the test stand-in: nothing opens on the screen.
+#[test]
+fn earwig_in_a_terminal_gives_the_prompt_back_and_the_window_lives_on() {
+    let mut s = scratch("detach");
+    s.set_env("EARWIG_TEST_NO_WINDOW", "1");
+    let log = s.path("klug/data/earwig/window.log");
+    let started = Instant::now();
+    let term = s.term(
+        Path::new("/bin/sh"),
+        &["-c", TYPED, BIN],
+        &s.path("home"),
+        &wide(),
+    );
+    let back = term.try_wait_until(secs(5), |shot| shot.contains("prompt back:"));
+    let took = started.elapsed();
+    // Found wherever it said it (the log; the terminal before the fix),
+    // so it is reaped either way.
+    let mut window = None;
+    klug_scenario::poll_until(secs(5), || {
+        let said = std::fs::read_to_string(&log).unwrap_or_default() + &term.shot().text();
+        window = stand_in_pid(&said);
+        window.is_some()
+    });
+    let mut reap = Reap(window);
+    assert!(
+        back,
+        "{}",
+        term.failure("`earwig` held the terminal: no prompt within 5 s")
+    );
+    let window = window.expect("the window process said its pid");
+    let screen = term.shot().text();
+    assert!(screen.contains("prompt back: 0"), "{screen}");
+    assert!(took < secs(5), "took {took:?}");
+    assert!(
+        screen.contains("runs on its own") && screen.contains(&log.display().to_string()),
+        "the terminal says where the window's output goes: {screen}"
+    );
+    assert!(
+        !screen.contains("test stand-in"),
+        "the window's output went to the terminal: {screen}"
+    );
+    assert!(procs::alive(window), "the window is gone: {screen}");
+
+    // Its own session and process group, not the shell's.
+    let shell = term.pid().expect("the shell's pid");
+    // SAFETY: getsid only reads the kernel's table.
+    let sid = |p: u32| unsafe { libc::getsid(p as libc::pid_t) };
+    assert_ne!(sid(window), sid(shell), "same session as the terminal");
+    assert_eq!(sid(window), window as libc::pid_t, "leads its own session");
+    let group = procs::pgid_of(shell).expect("the shell's group");
+    assert_ne!(
+        procs::pgid_of(window),
+        Some(group),
+        "same group as the shell"
+    );
+
+    // The terminal hangs up: the shell's group gets SIGHUP and the
+    // terminal closes. The window stays.
+    procs::signal_group(group, libc::SIGHUP);
+    drop(term);
+    assert!(
+        !klug_scenario::poll_until(ms(800), || !procs::alive(window)),
+        "the hang-up took the window down"
+    );
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(said.contains("test stand-in for the window"), "{said}");
+
+    // Ending it ends it, and nothing is left.
+    procs::signal(window, libc::SIGTERM);
+    assert!(procs::gone_within(window, secs(5)), "the window stayed");
+    reap.0 = None;
+    s.finish();
+}
+
+/// A window that cannot open (no display) still says why in the
+/// terminal, with a non-zero exit: the detached start does not hide it.
+#[test]
+fn a_window_that_cannot_open_says_so_in_the_terminal() {
+    let mut s = scratch("detach-fail");
+    s.set_env("EARWIG_TEST_NO_WINDOW", "fail");
+    let term = s.term(
+        Path::new("/bin/sh"),
+        &["-c", TYPED, BIN],
+        &s.path("home"),
+        &wide(),
+    );
+    term.wait_text("prompt back:", secs(5));
+    let screen = term.shot().text();
+    assert!(screen.contains("prompt back: 1"), "{screen}");
+    assert!(screen.contains("no display (test stand-in)"), "{screen}");
+    drop(term);
+    s.finish();
+}
+
+/// `--foreground` keeps today's behaviour: the window holds the terminal
+/// and writes to it. So does a start with no terminal (scripts, tests,
+/// launchers that read its output).
+#[test]
+fn foreground_and_no_terminal_keep_the_window_attached() {
+    let mut s = scratch("foreground");
+    s.set_env("EARWIG_TEST_NO_WINDOW", "1");
+    let term = s.term(
+        Path::new("/bin/sh"),
+        &["-c", TYPED, BIN, "--foreground"],
+        &s.path("home"),
+        &wide(),
+    );
+    term.wait_text("stand-in for the window", secs(5));
+    let window = stand_in_pid(&term.shot().text()).expect("pid on the terminal");
+    let reap = Reap(Some(window));
+    assert!(
+        !term.try_wait_until(ms(800), |shot| shot.contains("prompt back:")),
+        "{}",
+        term.failure("--foreground gave the prompt back")
+    );
+    drop(reap);
+    term.wait_text("prompt back:", secs(5));
+    drop(term);
+
+    // No terminal: in the foreground, its output on its own stderr.
+    let mut child = s
+        .std_command(Path::new(BIN), &[], &s.path("home"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reap = Reap(Some(child.id()));
+    std::thread::sleep(ms(800));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "with no terminal earwig left the foreground"
+    );
+    procs::signal(child.id(), libc::SIGTERM);
+    // Reaped here: its pid is no longer ours to signal.
+    reap.0 = None;
+    child.wait().unwrap();
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(err.contains("stand-in for the window"), "{err}");
     s.finish();
 }

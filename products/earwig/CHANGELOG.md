@@ -10,6 +10,12 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-19
+
+### Fixed
+
+- **`earwig` no longer holds up the terminal.** Typed in a terminal, `earwig` (and `earwig gui`, `earwig open FILE`) kept the terminal busy until the window closed, and closing the terminal took the window with it. It now launches like Ermine: earwig starts the window again in its own session, waits until the window is up and exits 0, so the prompt comes back at once (`earwig: the window runs on its own (pid N; log ...)`), and Ctrl-C or closing the terminal leaves the window open. What the window writes goes to `window.log` in earwig's folder (mode 0600), trimmed to its last 256 KiB once it passes 1 MiB, at each start and every 5 minutes. A window that cannot open still says why in the terminal, with its exit status. `--foreground` (`-f`, or `EARWIG_FOREGROUND=1`) keeps the old behaviour, as does a start with no terminal (scripts, launchers, tests); if the window cannot be started on its own, earwig says so in one line and opens it in the terminal. Only the window is affected: `stream`, `run`, `export`, `proxy` and the other commands run in the terminal as before.
+
 ## [0.3.0] - 2026-12-19
 
 `./klug setup earwig` now sets earwig up completely by default: the shell

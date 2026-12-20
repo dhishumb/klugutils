@@ -107,6 +107,7 @@ earwig/
         │   ├── main.rs        clap definitions and dispatch
         │   ├── cli.rs  cli/   one function per command
         │   ├── app.rs  app/   the window shell; app/tour.rs for the tours
+        │   ├── detach.rs      the window started from a terminal runs on its own (window.log)
         │   └── lib.rs         exposes `app` to the tests
         └── tests/             ui_tour.rs, ux_tour.rs, cli_shared_proxy.rs, support/
 ```

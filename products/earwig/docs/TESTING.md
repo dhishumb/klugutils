@@ -161,6 +161,20 @@ No other command has a test that runs the binary. For `list`, `caps`,
 `install`, the SDK functions underneath are tested; the argument
 handling and the human output in `cli.rs` are not.
 
+## The window's launch
+
+`tests/scenarios.rs` runs the real binary in a pty (`klug-scenario`) to
+check how `earwig` starts its window from a terminal (`detach.rs`): the
+prompt back within 5 s with exit 0, the window in its own session and
+process group, surviving a SIGHUP to the shell's group and the terminal
+closing, its output in `window.log`; `--foreground` and a start with no
+terminal keep it attached; a window that cannot open says so in the
+terminal. No window opens: `EARWIG_TEST_NO_WINDOW=1` makes the window
+process a stand-in (it says its pid, tells the launcher it is up and
+waits at most two minutes to be killed), `=fail` one that fails as a
+window with no display does. Each scenario kills the stand-in by its
+exact pid.
+
 ## The screenshot tours
 
 Two tests drive the real app shell (`app.rs`) and its widgets headlessly

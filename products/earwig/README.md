@@ -16,6 +16,8 @@ local proxy (`earwig run --proxy`) are decrypted in either mode.
 
 ```sh
 cargo run --release              # the window
+earwig                           # the window, on its own: the prompt comes back at once
+earwig --foreground              # the window in this terminal (its output here; -f)
 earwig list [--json]             # processes listening on local TCP ports
 earwig caps [--json]             # full or reduced mode, what is missing, how to fix it
 earwig stream <pid> [--for SECS] # events as newline-delimited JSON

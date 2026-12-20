@@ -15,13 +15,20 @@ use clap::{Parser, Subcommand, ValueEnum};
     name = "earwig",
     version,
     about = "Watch a local app's connections, traffic, logs, CPU profile and heap",
-    after_help = "With no command, opens the window."
+    after_help = "With no command, opens the window. Started from a terminal, the window \
+                  runs on its own (the prompt comes back; its output goes to window.log \
+                  in earwig's folder); --foreground keeps it in the terminal."
 )]
 struct Cli {
     /// Machine-readable output: JSON for one-shot commands, newline-delimited
     /// JSON events (schema-versioned) for `stream` and `run`.
     #[arg(long, global = true)]
     json: bool,
+
+    /// Keep the window in this terminal (its output here, the prompt back
+    /// when it closes) instead of running it on its own.
+    #[arg(short = 'f', long)]
+    foreground: bool,
 
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -223,7 +230,12 @@ struct LaunchArgs {
 #[derive(Subcommand)]
 enum Cmd {
     /// Open the window (the default).
-    Gui,
+    Gui {
+        /// Keep the window in this terminal instead of running it on its
+        /// own.
+        #[arg(short = 'f', long)]
+        foreground: bool,
+    },
     /// Processes listening on local TCP ports.
     List,
     /// What can be observed on this machine (full or reduced mode), and
@@ -381,7 +393,13 @@ enum Cmd {
         output: Option<std::path::PathBuf>,
     },
     /// Open the window with an exported session.
-    Open { file: String },
+    Open {
+        file: String,
+        /// Keep the window in this terminal instead of running it on its
+        /// own.
+        #[arg(short = 'f', long)]
+        foreground: bool,
+    },
     /// The AWS calls in an exported session: per service and operation
     /// (calls, errors, throttling, retries, time, bytes, tokens), then each
     /// call with its resource, region, error, attempt and request id.
@@ -458,10 +476,24 @@ enum Cmd {
 }
 
 fn main() {
+    // While there is one thread: a launcher's pipe (`detach.rs`).
+    earwig::detach::take_handed_pipe();
     let cli = Cli::parse();
+    // The window only: from a terminal it runs on its own and this
+    // process exits here; every other command stays in the terminal.
     let code = match cli.command {
-        None | Some(Cmd::Gui) => app::run(None),
-        Some(Cmd::Open { file }) => app::run(Some(file)),
+        None => {
+            earwig::detach::window(cli.foreground);
+            app::run(None)
+        }
+        Some(Cmd::Gui { foreground }) => {
+            earwig::detach::window(cli.foreground || foreground);
+            app::run(None)
+        }
+        Some(Cmd::Open { file, foreground }) => {
+            earwig::detach::window(cli.foreground || foreground);
+            app::run(Some(file))
+        }
         Some(Cmd::Aws { file, top }) => cli::aws_summary(&file, top, cli.json),
         Some(Cmd::List) => cli::list(cli.json),
         Some(Cmd::Caps) => cli::caps(cli.json),

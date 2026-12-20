@@ -165,7 +165,39 @@ capture. The Traffic tab's banner offers those three.
 
 ## The window
 
-`earwig` with no command opens it.
+`earwig` with no command opens it (so do `earwig gui` and `earwig open
+FILE`).
+
+Typed in a terminal, `earwig` gives the prompt back as soon as the window
+is up, as Ermine does: the window runs on its own, in its own session, so
+Ctrl-C or closing the terminal leaves it open. The terminal shows one
+line:
+
+```console
+$ earwig
+earwig: the window runs on its own (pid 4242; log ~/.klugutils/data/earwig/window.log); --foreground keeps it in this terminal
+```
+
+What the window writes goes to `window.log` in earwig's folder (see
+[Where earwig keeps files](#where-earwig-keeps-files)). A window that
+cannot open still says why in the terminal, with what it wrote and a
+non-zero exit:
+
+```console
+$ earwig
+earwig: window failed: ...
+earwig: the window did not open (exit status: 1); its output is in ~/.klugutils/data/earwig/window.log
+```
+
+`earwig --foreground` (`-f`, or `EARWIG_FOREGROUND=1`) keeps today's
+terminal-bound window: its output in the terminal, the prompt back when
+it closes. A start with no terminal on stderr (a script, a launcher that
+reads the output) stays in the foreground too. If the window cannot be
+started on its own (earwig's folder cannot be written, say), earwig says
+so in one line (`earwig: could not start the window on its own (...);
+running it in this terminal`) and opens it in the foreground. Every
+other command (`stream`, `run`, `export`, `proxy`, ...) runs in the
+terminal as before. A second `earwig` opens a second window.
 
 ### Left panel
 
@@ -778,7 +810,7 @@ with `earwig: <message>` on stderr, or `{"error": "<message>"}` with
 
 | Command | Does |
 | --- | --- |
-| `earwig` or `earwig gui` | open the window |
+| `earwig` or `earwig gui` | open the window (on its own from a terminal; `--foreground` keeps it there) |
 | `earwig list` | processes listening on local TCP ports |
 | `earwig caps` | full or reduced mode, what is missing, how to fix it |
 | `earwig info <pid>` | what a process is |
@@ -928,6 +960,9 @@ Takes the `stream` options plus `-o, --output FILE`.
 earwig open session.json
 ```
 
+Like `earwig`, the window runs on its own when started from a terminal;
+`earwig open --foreground session.json` keeps it there.
+
 ### `earwig aws <file>`
 
 ```sh
@@ -1015,10 +1050,12 @@ has stays in the old one untouched, and earwig says so once; the marker
 | `shared-proxy.lock` | held while a shared proxy runs |
 | `shared-proxy.stop` | a request to stop the shared proxy; read and removed by it, every 200 ms |
 | `shared-proxy.log` | the log of the background proxy that `earwig proxy on` starts, mode 0600 |
+| `window.log` | what a window started from a terminal writes (it runs on its own), mode 0600; trimmed to its last 256 KiB of whole lines once it passes 1 MiB, at each start and every 5 minutes while the window runs |
 | `window.json` | which groups and side-panel tool are folded, the shell proxy toggle (`shell_proxy`), how projects are named (`name_projects_by`: `folder` or `package`) |
 
 `$EARWIG_CA_DIR` (or `--ca-dir`) moves the `ca` directory.
-`$EARWIG_STATE_DIR` moves the state file, the lock and `window.json`.
+`$EARWIG_STATE_DIR` moves the state file, the lock, `window.json` and
+`window.log`.
 
 `earwig install` adds, as root: `/Library/Application Support/earwig/`
 (the boot script and two bookkeeping files) and
