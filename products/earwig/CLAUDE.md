@@ -63,10 +63,17 @@ there would otherwise use (and move into) your real one.
   all this is `soak_tests.rs` and `earwig-ui/tests/memory.rs` (ignored
   tests; `docs/ARCHITECTURE.md` "Memory"). A new cache or map gets both
   in the same change.
-- **Commented config.** earwig has no config file today (the window
-  remembers two choices in `window.json`). If one is added, every option
-  goes in it as a commented line with its default, and every new option
-  gets one in the same change.
+- **Commented config.** The window's settings are `config.toml` in the
+  state folder (`earwig-core/src/config.rs`). Every option is in
+  `OPTIONS`, and so in the template as a commented line with its default.
+  A new option gets its `OPTIONS` entry, its Settings control and its
+  `apply`/`value_text` arms in the same change. `set_value` changes one
+  value's characters and nothing else: a user's file is never rewritten.
+  `window.json` is state, not settings.
+- **No menu bar.** Settings and Help are the gear and `?` buttons plus
+  keys. Keys, the help, the hint row and `earwig keys` come from one
+  table (`earwig-ui/src/keys.rs`); a new key is placed in its topic and
+  the pinned hint rows are updated in the same change.
 - **Administrator steps are the user's.** Only `earwig install` /
   `earwig uninstall` and klug (`./klug admin earwig`, and the step after
   an install in `klug setup` / `update` / `install`, which run exactly

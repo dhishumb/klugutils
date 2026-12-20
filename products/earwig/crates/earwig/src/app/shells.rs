@@ -269,7 +269,7 @@ impl ShellProxy {
 
     /// The user turned it off: ours, or another process's (asked by a
     /// stop request, which every earwig shared proxy honours).
-    fn turn_off(&mut self, sessions: &[SessionView]) {
+    pub(crate) fn turn_off(&mut self, sessions: &[SessionView]) {
         self.error = None;
         self.want_on = false;
         if self.our_running(sessions).is_some() {

@@ -23,30 +23,73 @@ impl Shell {
         sessions: Vec<SessionView>,
         active: usize,
     ) -> Self {
-        Shell(EarwigApp {
-            picker,
-            sessions,
-            active,
-            error: None,
-            caps,
-            open_path: String::new(),
-            side_open: true,
-            // A state directory and a home that do not exist (nothing runs,
-            // nothing is read from the real ones), zsh as the login shell.
-            shells: ShellProxy::with(
-                std::env::temp_dir().join(format!("earwig-tour-{}-no-state", std::process::id())),
-                ProxyOptions::default(),
-                Some("/bin/zsh".into()),
-                "earwig".into(),
-                Some(RcEnv {
-                    home: std::env::temp_dir()
-                        .join(format!("earwig-tour-{}-no-home", std::process::id())),
-                    zdotdir: None,
-                }),
-            ),
-            tool_open: None,
-            prefs: Default::default(),
-        })
+        // A state directory and a home that do not exist (nothing runs,
+        // nothing is read from the real ones), zsh as the login shell.
+        let shells = ShellProxy::with(
+            std::env::temp_dir().join(format!("earwig-tour-{}-no-state", std::process::id())),
+            ProxyOptions::default(),
+            Some("/bin/zsh".into()),
+            "earwig".into(),
+            Some(RcEnv {
+                home: std::env::temp_dir()
+                    .join(format!("earwig-tour-{}-no-home", std::process::id())),
+                zdotdir: None,
+            }),
+        );
+        let mut app = EarwigApp::bare(picker, caps, shells);
+        app.sessions = sessions;
+        app.active = active;
+        Shell(app)
+    }
+
+    /// Read and write the settings at `path` (a scratch `config.toml`),
+    /// as the real window does with earwig's folder's. Applied on the
+    /// first frame.
+    pub fn with_config(mut self, path: PathBuf) -> Self {
+        self.0.conf = super::conf::Conf::at(path);
+        self.0.applied_secs = 0;
+        self.0.pending_apply = true;
+        self
+    }
+
+    /// The settings in effect.
+    pub fn config(&self) -> &earwig_core::config::Config {
+        &self.0.conf.cfg
+    }
+
+    /// The line about ignored config lines, if any.
+    pub fn config_problem(&self) -> Option<&str> {
+        self.0.conf.problem.as_deref()
+    }
+
+    /// Whether the Settings window is open.
+    pub fn settings_open(&self) -> bool {
+        self.0.settings.is_some()
+    }
+
+    /// The help, when open.
+    pub fn help(&self) -> Option<&earwig_ui::helpview::HelpView> {
+        self.0.help.as_ref()
+    }
+
+    /// The command line's text, when open.
+    pub fn command_line(&self) -> Option<&str> {
+        self.0.cmdline.as_ref().map(|c| c.text.as_str())
+    }
+
+    /// The hint row's message, if one shows.
+    pub fn message(&self) -> Option<&str> {
+        self.0.message.as_ref().map(|m| m.1.as_str())
+    }
+
+    /// The prefix typed, waiting for its second key.
+    pub fn pending_key(&self) -> Option<char> {
+        self.0.keys.pending()
+    }
+
+    /// Run a `:` command line, as Enter in the command line does.
+    pub fn run_command(&mut self, ctx: &egui::Context, line: &str) {
+        self.0.run_command(line, ctx);
     }
 
     /// Use these directories for "HTTPS proxy for my shells" (the state

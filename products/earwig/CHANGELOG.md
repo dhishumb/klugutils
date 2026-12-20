@@ -10,6 +10,20 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-19
+
+### Added
+
+- **Settings and Help, at the right end of the top strip.** Two icon buttons, a gear (Settings, `⌘,`) and `?` (Help), each with a tooltip naming its key. There is no menu bar, in the window or native.
+- **Keys, Ermine's way, with a one-row hint at the bottom.** `j/k` move a row, `gg/G` first / last, `ctrl+d/u` half a page, `Enter`/`o` open the row's details, `Esc` close them, `/` filter, `n/N` next / previous match, `yy` copy the row (an HTTP request as a curl command), `yu` copy its URL, `gt/gT` next / previous view, `1`-`9` a view, `J/K` next / previous session, `xx` hide / show the title bar and the tab strips (remembered), `⌘,` Settings, `?` help, `:` the command line. Keys never fire while a text box has the keyboard. `Esc` undoes one thing per press, the newest first (the details, the filter, the selection; Settings; the help's filter, then the help). The hint row shows the common keys and the prefixes (`g +go`, `y +copy`, `x +window`); after a prefix it shows what follows it; what does not fit goes to pages Tab turns. With the bars hidden it starts with the session and view.
+- **The `:` command line**, with Tab completion: `:settings`, `:help`, `:run COMMAND`, `:attach PID|NAME`, `:restart`, `:restart decrypt`, `:proxy on|off`, `:export [FILE]`. The "earwig did not start this program" lines name the command beside their buttons (`or :restart`).
+- **The help, laid out by task**: read a table, switch views, find an app, restart and capture, profile, window, and an About earwig page (the user guide, what earwig can see here, the version). It opens on where the keyboard is; typing filters it. `earwig keys` prints the same table (the window's keys, help and hint row are built from one list in `earwig-ui/src/keys.rs`); `earwig keys --json` keeps its shape (`schema` 1).
+- **Settings, backed by `config.toml`** in earwig's folder (beside `window.json`): hide the bars, theme (system, dark, light), the Time column (clock or relative), project names (folder or package), secret redaction, the socket poll interval, the Profile tab's sample length, and whether the shell proxy comes back at start. Every option is in the file as a commented line with its default, written at the window's first start. A change in Settings (or `xx`, or the Names toggle) rewrites only that option's value; comments, spacing and order stay. A line earwig cannot read is ignored (that option keeps its default) and the window says which line, once; edits by hand are read within a few seconds. `earwig config [--json] [--template]` shows the file's path, the values in effect and the ignored lines.
+
+### Changed
+
+- **How projects are named moved from `window.json` to `config.toml`** (`project_names`); an existing `name_projects_by` is read once, when `config.toml` is first written. Whether the shell proxy was on stays in `window.json`; whether it comes back at start is the new `shell_proxy_at_start` (default `last`: as before).
+
 ## [0.3.2] - 2026-12-19
 
 ### Fixed

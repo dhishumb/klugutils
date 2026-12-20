@@ -77,6 +77,7 @@ pub mod aws;
 pub mod aws_ranges;
 pub mod body;
 pub mod caps;
+pub mod config;
 pub mod datadir;
 // Driven by the live capture loop, which only exists with `pcap`.
 #[cfg_attr(not(feature = "pcap"), allow(dead_code))]

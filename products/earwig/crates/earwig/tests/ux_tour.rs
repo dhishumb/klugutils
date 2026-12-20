@@ -768,6 +768,10 @@ fn scenes(p: &mut Pass) {
             && has_label(&h, "Restart under earwig with HTTPS decryption"),
     );
     p.shot(&mut h, "43-traffic-reduced-banner");
+    p.check(
+        "the restart buttons name their : command beside them",
+        has_text_starting(&h, "or :restart") && has_text_containing(&h, "or :restart decrypt"),
+    );
     click(&mut h, "Tap incoming requests");
     p.check(
         "tapping a demo session says why it did not start",

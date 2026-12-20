@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use earwig_core::table::{SortDir, Tabular};
-use earwig_core::{Query, TableData, now_ms};
+use earwig_core::{Millis, Query, TableData, now_ms};
 use egui::{RichText, Sense, TextEdit, Ui};
 use egui_extras::{Column, TableBuilder};
 
@@ -45,6 +45,66 @@ pub type BadgeFn<T> = fn(&T, <T as Tabular>::Column) -> Option<(Tone, usize)>;
 /// A cell's hover text, when it has more to say than fits (the full AWS
 /// error code and message behind `400 ConditionalCheckFailed`).
 pub type HoverFn<T> = fn(&T, <T as Tabular>::Column) -> Option<String>;
+
+/// The column that holds a row's time, and the time it shows (for
+/// [`TableView::set_relative_time`]).
+pub type TimeFn<T> = (<T as Tabular>::Column, fn(&T) -> Millis);
+
+/// What the keys do to whichever table a tab shows, whatever its rows.
+pub trait KeyTable {
+    fn move_selection(&mut self, by: isize) -> bool;
+    fn select_end(&mut self, last: bool) -> bool;
+    fn half_page(&self) -> isize;
+    fn open_details(&mut self) -> bool;
+    fn focus_search(&mut self);
+    fn has_filter(&self) -> bool;
+    fn back(&mut self) -> Option<&'static str>;
+    fn newest_undo(&self) -> u64;
+    /// The selected row as its details pane shows it.
+    fn selected_details(&self) -> Option<String>;
+}
+
+impl<T: Tabular> KeyTable for TableView<T> {
+    fn move_selection(&mut self, by: isize) -> bool {
+        TableView::move_selection(self, by)
+    }
+    fn select_end(&mut self, last: bool) -> bool {
+        TableView::select_end(self, last)
+    }
+    fn half_page(&self) -> isize {
+        TableView::half_page(self)
+    }
+    fn open_details(&mut self) -> bool {
+        TableView::open_details(self)
+    }
+    fn focus_search(&mut self) {
+        TableView::focus_search(self)
+    }
+    fn has_filter(&self) -> bool {
+        TableView::has_filter(self)
+    }
+    fn back(&mut self) -> Option<&'static str> {
+        TableView::back(self)
+    }
+    fn newest_undo(&self) -> u64 {
+        TableView::newest_undo(self)
+    }
+    fn selected_details(&self) -> Option<String> {
+        self.selected_row().map(|r| (self.style.details)(r))
+    }
+}
+
+/// `12s ago`, `3m ago`, `2h ago`, `4d ago` (a time after `now`, a
+/// clock's jitter, reads `0s ago`).
+pub fn ago(now: Millis, t: Millis) -> String {
+    let s = now.saturating_sub(t) / 1000;
+    match s {
+        0..=59 => format!("{s}s ago"),
+        60..=3599 => format!("{}m ago", s / 60),
+        3600..=86_399 => format!("{}h ago", s / 3600),
+        _ => format!("{}d ago", s / 86_400),
+    }
+}
 
 /// Table state: rows, query, paused buffer, selection.
 pub struct TableView<T: Tabular> {
@@ -98,6 +158,21 @@ pub struct TableView<T: Tabular> {
     /// A row was just selected: bring it into view next frame (the
     /// details pane takes room from the bottom).
     reveal_selected: bool,
+    /// The selected row's details are shown. A click opens them with the
+    /// selection; the keys move the selection and open or close them.
+    details_open: bool,
+    /// When the details were opened and the filter last set
+    /// ([`crate::keys::tick`]): Esc undoes the newest first.
+    details_at: u64,
+    filter_at: u64,
+    /// Put the keyboard in the search box next frame (`/`).
+    focus_search: bool,
+    /// Whole rows the body showed in the last frame (half of it is
+    /// ctrl+d's step).
+    page_rows: usize,
+    /// The time column, shown as `12s ago` while `relative_time`.
+    time: Option<TimeFn<T>>,
+    relative_time: bool,
 }
 
 /// Rebuild at most this often while rows stream in.
@@ -155,7 +230,26 @@ impl<T: Tabular> TableView<T> {
             pending_vscroll: None,
             vbar: None,
             reveal_selected: false,
+            details_open: false,
+            details_at: 0,
+            filter_at: 0,
+            focus_search: false,
+            page_rows: 20,
+            time: None,
+            relative_time: false,
         }
+    }
+
+    /// Which column holds the row's time, and how to read it, so the
+    /// table can show it as `12s ago` ([`TableView::set_relative_time`]).
+    pub fn with_time(mut self, t: TimeFn<T>) -> Self {
+        self.time = Some(t);
+        self
+    }
+
+    /// Show the time column as `12s ago` (true) or as the clock.
+    pub fn set_relative_time(&mut self, relative: bool) {
+        self.relative_time = relative;
     }
 
     /// Hover text for cells (see [`HoverFn`]).
@@ -209,9 +303,127 @@ impl<T: Tabular> TableView<T> {
         self.selected
     }
 
-    /// Select a row (or none), as a click does: selecting stops Follow
-    /// so the row stays in view; clearing the selection resumes it.
+    /// Select a row (or none), as a click does: its details open;
+    /// selecting stops Follow so the row stays in view; clearing the
+    /// selection resumes it.
     pub fn select(&mut self, id: Option<u64>) {
+        self.set_selected(id);
+        self.details_open = id.is_some();
+        if id.is_some() {
+            self.details_at = crate::keys::tick();
+        }
+    }
+
+    /// Whether the selected row's details are shown.
+    pub fn details_open(&self) -> bool {
+        self.details_open && self.selected.is_some()
+    }
+
+    /// The selected row.
+    pub fn selected_row(&self) -> Option<&T> {
+        self.selected.and_then(|id| self.data.get(id))
+    }
+
+    /// Move the selection `by` rows in the order shown (from none: the
+    /// first row going down, the last going up), keeping the details
+    /// open or closed. False when there are no rows.
+    pub fn move_selection(&mut self, by: isize) -> bool {
+        self.rebuild(true);
+        let n = self.view.len();
+        if n == 0 {
+            return false;
+        }
+        let rows = self.data.rows();
+        let at = self
+            .selected
+            .and_then(|id| self.view.iter().position(|&i| rows[i].row_id() == id));
+        let to = match at {
+            Some(k) => (k as isize).saturating_add(by).clamp(0, n as isize - 1) as usize,
+            None if by >= 0 => 0,
+            None => n - 1,
+        };
+        let id = rows[self.view[to]].row_id();
+        self.set_selected(Some(id));
+        true
+    }
+
+    /// The first row shown (`last` false) or the last.
+    pub fn select_end(&mut self, last: bool) -> bool {
+        self.move_selection(if last { isize::MAX } else { isize::MIN })
+    }
+
+    /// Half the rows the body shows (ctrl+d's step).
+    pub fn half_page(&self) -> isize {
+        (self.page_rows / 2).max(1) as isize
+    }
+
+    /// Open the selected row's details (the first row's when none is
+    /// selected). False when there are no rows.
+    pub fn open_details(&mut self) -> bool {
+        if self.selected_row().is_none() && !self.move_selection(1) {
+            return false;
+        }
+        self.details_open = true;
+        self.details_at = crate::keys::tick();
+        self.reveal_selected = true;
+        true
+    }
+
+    /// Put the keyboard in the search box (next frame).
+    pub fn focus_search(&mut self) {
+        self.focus_search = true;
+    }
+
+    /// Whether the search box or a column filter holds text.
+    pub fn has_filter(&self) -> bool {
+        !self.query.search.trim().is_empty() || self.filters.values().any(|f| !f.is_empty())
+    }
+
+    /// Empty the search box and every column filter.
+    pub fn clear_filters(&mut self) {
+        self.query.search.clear();
+        let cols: Vec<T::Column> = self.filters.keys().copied().collect();
+        for c in cols {
+            self.query.set_filter(c, String::new());
+        }
+        self.filters.clear();
+    }
+
+    /// Esc: close the details or clear the filter, whichever was done
+    /// last; with neither, drop the selection. Says what it did (`None`:
+    /// nothing to undo).
+    pub fn back(&mut self) -> Option<&'static str> {
+        let details = self.details_open();
+        let filter = self.has_filter();
+        if details && (!filter || self.details_at >= self.filter_at) {
+            self.details_open = false;
+            return Some("details closed");
+        }
+        if filter {
+            self.clear_filters();
+            return Some("filter cleared");
+        }
+        if self.selected.is_some() {
+            self.set_selected(None);
+            return Some("selection cleared");
+        }
+        None
+    }
+
+    /// When the newest thing [`TableView::back`] would undo was done
+    /// (0: nothing, or only a selection), to order Esc across the window.
+    pub fn newest_undo(&self) -> u64 {
+        let mut t = 0;
+        if self.details_open() {
+            t = t.max(self.details_at);
+        }
+        if self.has_filter() {
+            t = t.max(self.filter_at);
+        }
+        t
+    }
+
+    fn set_selected(&mut self, id: Option<u64>) {
         self.selected = id;
         self.reveal_selected = id.is_some();
         if id.is_some() {
@@ -531,10 +743,10 @@ impl<T: Tabular> TableView<T> {
         self.fitted_to = Some(fit_key);
 
         // Heights: header, body, horizontal scroll bar, details pane.
-        let selected_row = self.selected.and_then(|id| self.data.get(id).map(|_| id));
-        if selected_row.is_none() {
+        if self.selected.is_some_and(|id| self.data.get(id).is_none()) {
             self.selected = None;
         }
+        let selected_row = self.selected.filter(|_| self.details_open);
         let full_h = ui.available_height();
         let details_h = if selected_row.is_some() {
             self.style.details_height.min(full_h * 0.5)
@@ -556,6 +768,7 @@ impl<T: Tabular> TableView<T> {
         let pitch = ROW_H + spacing.y;
         let body_room = full_h - HEADER_H - spacing.y * 2.0 - bar_h - details_h - sep_h;
         let body_h = ((body_room / pitch).floor() * pitch).max(pitch * 3.0);
+        self.page_rows = (body_h / pitch).round().max(1.0) as usize;
 
         let now = now_ms();
         let visuals = ui.visuals().clone();
@@ -640,6 +853,9 @@ impl<T: Tabular> TableView<T> {
                                         );
                                         if r.changed() {
                                             let text = f.clone();
+                                            if !text.is_empty() {
+                                                self.filter_at = crate::keys::tick();
+                                            }
                                             self.query.set_filter(c, text);
                                         }
                                     });
@@ -653,6 +869,7 @@ impl<T: Tabular> TableView<T> {
                             let color = self.style.color;
                             let badge = self.badge;
                             let hover = self.hover;
+                            let time = self.time.filter(|_| self.relative_time);
                             body.rows(ROW_H, view.len(), |mut row| {
                                 let r = &rows[view[row.index()]];
                                 let id = r.row_id();
@@ -661,7 +878,10 @@ impl<T: Tabular> TableView<T> {
                                 for &i in &shown {
                                     let c = all[i];
                                     row.col(|ui| {
-                                        let text = one_line(&r.cell(c, now));
+                                        let text = match time {
+                                            Some((tc, at)) if tc == c => ago(now, at(r)),
+                                            _ => one_line(&r.cell(c, now)),
+                                        };
                                         let tip = hover.and_then(|h| h(r, c));
                                         let paint = |t: &str| {
                                             let mut rt = RichText::new(t);
@@ -731,14 +951,15 @@ impl<T: Tabular> TableView<T> {
         }
         if let Some(id) = clicked {
             // Selecting a row stops Follow, so the row stays in view;
-            // deselecting it resumes.
-            self.select(if self.selected == Some(id) {
+            // deselecting it resumes. A row the keys selected with its
+            // details closed opens them.
+            self.select(if self.selected == Some(id) && self.details_open {
                 None
             } else {
                 Some(id)
             });
         }
-        if let Some(id) = self.selected
+        if let Some(id) = self.selected.filter(|_| self.details_open)
             && let Some(r) = self.data.get(id)
         {
             ui.separator();
@@ -886,11 +1107,17 @@ impl<T: Tabular> TableView<T> {
             ui.label("Search").on_hover_text(
                 "Filters under the headers: text, !text (exclude), >N <N >=N <=N =N (numbers)",
             );
-            ui.add(
+            let r = ui.add(
                 TextEdit::singleline(&mut self.query.search)
                     .hint_text("all terms, any column")
                     .desired_width((ui.available_width() * 0.4).clamp(120.0, 240.0)),
             );
+            if std::mem::take(&mut self.focus_search) {
+                r.request_focus();
+            }
+            if r.changed() && !self.query.search.trim().is_empty() {
+                self.filter_at = crate::keys::tick();
+            }
             // A recording (a reopened export, an ended process) gets no new
             // rows: no Pause, no Follow.
             let live = self.style.streaming && !self.recorded;

@@ -114,6 +114,17 @@ to one JSON file; "Open an exported session" at the bottom left (or `earwig open
 FILE`) brings it back as a recorded session, labelled with the time it was
 exported and, if the process had ended by then, how.
 
+The keyboard works Ermine's way, with a one-row hint at the bottom:
+`j/k` rows, `gg/G`, `ctrl+d/u`, `Enter`/`o` details, `Esc` back one
+thing, `/` filter, `n/N`, `yy` copy the row (an HTTP request as curl),
+`yu` its URL, `gt/gT` and `1`-`9` views, `J/K` sessions, `xx` hide the
+title bar and tab strips, and `:` for commands (`:run`, `:attach`,
+`:restart`, `:restart decrypt`, `:proxy on|off`, `:export`, `:settings`,
+`:help`). A gear (Settings, `⌘,`) and `?` (Help) sit at the right end of
+the top strip; there is no menu bar. Settings live in a commented
+`config.toml` in earwig's folder (`earwig config` shows it). See
+[Keys, help and Settings](docs/USER_GUIDE.md#keys-help-and-settings).
+
 ### Overview
 
 An attached program opens on its Overview (`earwig info <pid>` prints the

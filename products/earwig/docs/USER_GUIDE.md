@@ -199,6 +199,115 @@ running it in this terminal`) and opens it in the foreground. Every
 other command (`stream`, `run`, `export`, `proxy`, ...) runs in the
 terminal as before. A second `earwig` opens a second window.
 
+### Keys, help and Settings
+
+The top strip holds the session tabs and, at its right end, two buttons:
+a gear for **Settings** (`⌘,`) and `?` for **Help** (`?`). Their
+tooltips name the keys. There is no menu bar.
+
+The bottom row is a one-line hint of the keys, Ermine's way:
+
+```text
+j/k move  Enter/o open  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings      ? keys
+```
+
+`g`, `y` and `x` start two-key commands; after one, the row shows what
+follows it (`g first row  t next view  T previous view  Esc cancel`).
+When the row does not fit it ends in `... 1/2` and Tab turns the page.
+Messages (`copied the URL`, `Z is not a key (? lists them)`) show at its
+left for a few seconds.
+
+| Keys | Does |
+| --- | --- |
+| `j` / `k` | down / up a row |
+| `gg` / `G` | first / last row |
+| `ctrl+d` / `ctrl+u` | half a page down / up |
+| `Enter` / `o` | open the row's details |
+| `Esc` | close the details, then clear the filter, then drop the selection: one per press, the newest first |
+| `/` | filter the table (its search box; Enter keeps the filter) |
+| `n` / `N` | next / previous row that matches the filter |
+| `yy` | copy the row (an HTTP request as a curl command; credentials stay redacted) |
+| `yu` | copy the row's URL |
+| `gt` / `gT` | next / previous view (Overview, Traffic, Connections, Logs, ...) |
+| `1`-`9` | view 1-9, as the strip lists them |
+| `J` / `K` | next / previous session |
+| `xx` | hide / show the title bar and the tab strips (remembered) |
+| `⌘,` | Settings |
+| `?` | the help |
+| `:` | the command line |
+
+Keys never fire while a text box has the keyboard (a filter, the search
+box, the run box): there they are text. `Esc` leaves the box.
+
+**The command line.** `:` opens it at the bottom; Tab completes, Enter
+runs, Esc leaves.
+
+| Command | Does |
+| --- | --- |
+| `:settings`, `:help` | open Settings, the help |
+| `:run COMMAND` | start a command under earwig (as **Run**) |
+| `:attach PID` or `:attach NAME` | watch a running app: its pid, or a name the list shows (part of it will do; when several match, earwig lists them) |
+| `:restart` | restart the program under earwig (shows the plan and asks first) |
+| `:restart decrypt` | the same, with HTTPS decryption |
+| `:proxy on`, `:proxy off` | "HTTPS proxy for my shells" |
+| `:export [FILE]` | write the session to one JSON file |
+
+The "earwig did not start this app" lines name the command beside their
+button (`Restart under earwig  or :restart`).
+
+**The help** (`?`, the `?` button, `:help`) is laid out by task: read a
+table, switch views, find an app, restart and capture, profile, window,
+and **About earwig** (the user guide, what earwig can see on this
+machine, the version). It opens on the topic of where the keyboard is.
+Typing filters it, Left / Right change topic, Esc clears the filter and
+then closes it. `earwig keys` prints the same table in a terminal.
+
+**`xx`** hides the title bar (as Ermine does: the window keeps its size
+and stays a normal window), the top strip and the session's view tabs;
+the hint row then starts with the session and view (`orders-api (81189)
+· Traffic`). Settings and Help stay on `⌘,`, `?`, `:settings` and
+`:help`. `xx` again brings them back. The choice is the `hide_bars`
+setting.
+
+**Settings** (the gear, `⌘,`, `:settings`) are kept in `config.toml` in
+earwig's folder, beside `window.json`:
+
+| Option | Default | Does |
+| --- | --- | --- |
+| `hide_bars` | `false` | hide the title bar and the tab strips (`xx`) |
+| `theme` | `"system"` | `system`, `dark` or `light` |
+| `time_format` | `"clock"` | the tables' Time column: `clock` (14:03:07.120) or `relative` (12s ago) |
+| `project_names` | `"folder"` | `folder` or `package` (the left panel's Names toggle) |
+| `redact_secrets` | `true` | credentials show as `[redacted, N chars]`; `false` keeps them (sessions opened after the change) |
+| `poll_interval_ms` | `500` | how often sockets are polled, 100-10000 (sessions opened after the change) |
+| `profile_seconds` | `3` | the Profile tab's "Sample for", 1-300 |
+| `shell_proxy_at_start` | `"last"` | `last`: "HTTPS proxy for my shells" comes back on if it was on when earwig quit; `off`: never at start |
+
+The window writes the file at its first start, every option a commented
+line at its default:
+
+```toml
+# --- Window ---
+# hide_bars = false              # hide the title bar and the tab strips (xx in the window toggles it)
+# theme = "system"               # system | dark | light
+...
+```
+
+To change an option by hand, delete the `# ` in front of it and edit the
+value; the window reads the file again within a few seconds. A change in
+Settings (or `xx`, or the Names toggle) rewrites only that option's
+value: your comments, spacing and order stay. A line earwig cannot read
+is ignored, the option keeps its default, and the hint row says which
+line:
+
+```text
+config.toml line 2 ignored (theme: "purple" is not system, dark, or light); that option keeps its default.
+```
+
+`earwig config` prints the file's path, the values in effect and the
+lines ignored (`--json` for scripts, `--template` for the file earwig
+writes).
+
 ### Left panel
 
 What is listening, by app rather than by process:
@@ -218,8 +327,9 @@ What is listening, by app rather than by process:
   of the member that builds the running binary. With no manifest name,
   the folder name is used. The list, the tab titles and the Overview
   heading (`project NAME`) follow the choice, the filter matches both
-  names, and the choice is remembered (`name_projects_by` in
-  `window.json`). The Overview's Code section shows the other name as a
+  names, and the choice is remembered (`project_names` in
+  `config.toml`; until 0.3.1 `name_projects_by` in `window.json`, read
+  once when `config.toml` is first written). The Overview's Code section shows the other name as a
   second row: "Package name" when naming by folder, "Folder" when naming
   by package.
 - **Developer tools** (databases, podman, ollama, AI CLIs), **Apps** and
@@ -645,7 +755,8 @@ on` / `earwig proxy off`. One shell only: `earwig-proxy off` (or `on`).",
 and the by-hand line `eval "$(earwig shell-init zsh --default-on)"` with a
 Copy button. The window remembers the toggle (`shell_proxy` in
 `window.json`) and turns it back on at its next start if nothing else
-runs a shared proxy. Quitting the window stops its proxy; shells let go
+runs a shared proxy, unless the setting `shell_proxy_at_start` is `off`
+(see [Keys, help and Settings](#keys-help-and-settings)). Quitting the window stops its proxy; shells let go
 at their next prompt.
 
 **Without the window.**
@@ -825,6 +936,8 @@ with `earwig: <message>` on stderr, or `{"error": "<message>"}` with
 | `earwig proxy` | run the shared HTTPS proxy in the foreground |
 | `earwig proxy ca` | the local CA: path, trust instructions, removal |
 | `earwig shell-init zsh\|bash` | print the shell hook (what the rc block runs) |
+| `earwig keys [query]` | the window's keys and commands, by task (`--json`, `--tsv`) |
+| `earwig config` | the window's settings: `config.toml`'s path, the values in effect, the lines ignored (`--template`) |
 | `earwig install` / `uninstall` | set up or remove the shell integration and packet-capture access |
 
 ### `earwig list`
@@ -1051,11 +1164,12 @@ has stays in the old one untouched, and earwig says so once; the marker
 | `shared-proxy.stop` | a request to stop the shared proxy; read and removed by it, every 200 ms |
 | `shared-proxy.log` | the log of the background proxy that `earwig proxy on` starts, mode 0600 |
 | `window.log` | what a window started from a terminal writes (it runs on its own), mode 0600; trimmed to its last 256 KiB of whole lines once it passes 1 MiB, at each start and every 5 minutes while the window runs |
-| `window.json` | which groups and side-panel tool are folded, the shell proxy toggle (`shell_proxy`), how projects are named (`name_projects_by`: `folder` or `package`) |
+| `window.json` | which groups and side-panel tool are folded, the shell proxy toggle (`shell_proxy`) |
+| `config.toml` | the window's settings ([Keys, help and Settings](#keys-help-and-settings)), every option a commented line at its default; written at the window's first start |
 
 `$EARWIG_CA_DIR` (or `--ca-dir`) moves the `ca` directory.
-`$EARWIG_STATE_DIR` moves the state file, the lock, `window.json` and
-`window.log`.
+`$EARWIG_STATE_DIR` moves the state file, the lock, `window.json`,
+`config.toml` and `window.log`.
 
 `earwig install` adds, as root: `/Library/Application Support/earwig/`
 (the boot script and two bookkeeping files) and

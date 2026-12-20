@@ -709,6 +709,16 @@ impl ProfileView {
         }
     }
 
+    /// "Sample for", in seconds (the setting `profile_seconds`).
+    pub fn default_secs(&self) -> u32 {
+        self.secs
+    }
+
+    /// Set "Sample for" (clamped to the box's 1-300 s).
+    pub fn set_default_secs(&mut self, secs: u32) {
+        self.secs = secs.clamp(1, 300);
+    }
+
     pub fn add_profile(&mut self, p: ProfileSample) {
         if let Some(i) = self.profiles.iter().position(|x| x.id == p.id && p.id != 0) {
             self.profiles[i] = p;

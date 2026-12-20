@@ -1,15 +1,44 @@
 //! The window: listening processes on the left, one tab per session.
-//! Exported sessions open as tabs too.
+//! Exported sessions open as tabs too. The top strip holds the session
+//! tabs and, at its right end, Settings (a gear) and Help (`?`); there
+//! is no menu bar. The bottom row is the key hint, or the `:` command
+//! line. `xx` hides the title bar and the tab strips.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use earwig_core::config::ShellProxyAtStart;
 use earwig_core::{AppCategory, Session, SessionOptions, capabilities};
+use earwig_ui::helpview::HelpView;
+use earwig_ui::keys::KeyState;
+use earwig_ui::settings::SettingsView;
+use earwig_ui::topbar::TopAction;
 use earwig_ui::{ListenerPicker, PickerAction, SessionView, Tone, capabilities_line, expand_tilde};
 use egui::{RichText, Ui};
 
 use side::SideTool;
 
 const TITLE: &str = "earwig";
+
+/// What kind of line the hint row says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Said {
+    Note,
+    Good,
+    Bad,
+    /// A config line that was ignored (stays longer).
+    Problem,
+}
+
+impl Said {
+    fn tone(self) -> Tone {
+        match self {
+            Said::Note => Tone::Info,
+            Said::Good => Tone::Good,
+            Said::Bad => Tone::Bad,
+            Said::Problem => Tone::Warn,
+        }
+    }
+}
 
 struct EarwigApp {
     picker: ListenerPicker,
@@ -26,30 +55,91 @@ struct EarwigApp {
     tool_open: Option<SideTool>,
     /// Where the side panel's state is remembered (none in tests).
     prefs: side::Prefs,
+    /// `config.toml`: the settings in effect.
+    conf: conf::Conf,
+    /// The profile seconds last applied to the open sessions.
+    applied_secs: u32,
+    /// The keys typed so far of a two-key command.
+    keys: KeyState,
+    /// The hint row's page (Tab turns it).
+    hint_page: usize,
+    /// A line for the hint row: what, when, and whether it stays longer.
+    message: Option<(Said, String, Instant, bool)>,
+    cmdline: Option<input::CmdLine>,
+    help: Option<HelpView>,
+    settings: Option<SettingsView>,
+    /// The macOS title bar, kept as `hide_bars` says.
+    titlebar: titlebar::Sync,
+    /// Apply the config on the next frame (it was read without a context).
+    pending_apply: bool,
 }
 
 impl EarwigApp {
-    fn new(ctx: &egui::Context, open: Option<String>) -> Self {
-        let mut app = EarwigApp {
-            picker: ListenerPicker::new(ctx, Duration::from_secs(2)),
+    /// The app with no config read (tests start here too).
+    fn bare(
+        picker: ListenerPicker,
+        caps: earwig_core::Capabilities,
+        shells: shells::ShellProxy,
+    ) -> Self {
+        EarwigApp {
+            picker,
             sessions: Vec::new(),
             active: 0,
             error: None,
-            caps: capabilities(),
-            open_path: open.clone().unwrap_or_default(),
+            caps,
+            open_path: String::new(),
             side_open: true,
-            shells: shells::ShellProxy::new(),
+            shells,
             tool_open: None,
             prefs: side::Prefs::default(),
-        };
-        app.prefs = side::Prefs::at(earwig_core::proxy::shared::state_dir().join("window.json"));
+            conf: conf::Conf::default(),
+            applied_secs: 0,
+            keys: KeyState::default(),
+            hint_page: 0,
+            message: None,
+            cmdline: None,
+            help: None,
+            settings: None,
+            titlebar: titlebar::Sync::default(),
+            pending_apply: false,
+        }
+    }
+
+    fn new(ctx: &egui::Context, open: Option<String>) -> Self {
+        let mut app = EarwigApp::bare(
+            ListenerPicker::new(ctx, Duration::from_secs(2)),
+            capabilities(),
+            shells::ShellProxy::new(),
+        );
+        app.open_path = open.clone().unwrap_or_default();
+        let dir = earwig_core::proxy::shared::state_dir();
+        let window_json = dir.join("window.json");
+        let config_path = earwig_core::config::path();
+        conf::first_start(&config_path, &window_json);
+        app.conf = conf::Conf::at(config_path);
+        app.prefs = side::Prefs::at(window_json);
         app.load_prefs();
-        // "HTTPS proxy for my shells" was on when earwig quit: on again.
+        app.apply_config(ctx);
+        if let Some(p) = app.conf.problem.clone() {
+            app.say(Said::Problem, p);
+        }
+        // "HTTPS proxy for my shells" was on when earwig quit: on again,
+        // unless the setting says off at start.
+        if app.conf.cfg.shell_proxy_at_start == ShellProxyAtStart::Off {
+            app.shells.want_on = false;
+        }
         app.shells.restore(&mut app.sessions, &mut app.active);
         if let Some(p) = open {
             app.open_export(&p);
         }
         app
+    }
+
+    /// Add a session's tab, set up as the settings say, and show it.
+    fn push_session(&mut self, mut view: SessionView) {
+        self.configure(&mut view);
+        self.sessions.push(view);
+        self.active = self.sessions.len() - 1;
     }
 
     /// Reopen an exported session as a (finished) tab.
@@ -63,8 +153,7 @@ impl EarwigApp {
                 {
                     view.tab = earwig_ui::Tab::Profile;
                 }
-                self.sessions.push(view);
-                self.active = self.sessions.len() - 1;
+                self.push_session(view);
                 self.error = None;
             }
             Err(e) => self.error = Some(format!("{path}: {e}")),
@@ -84,7 +173,7 @@ impl EarwigApp {
                         self.active = i;
                         continue;
                     }
-                    match Session::attach(pid) {
+                    match Session::attach_with(pid, self.session_options()) {
                         Ok(s) => {
                             let mut view = SessionView::new(s);
                             // The tab says what the list says: the project.
@@ -99,8 +188,7 @@ impl EarwigApp {
                                 view.set_app(app);
                             }
                             view.set_naming(self.picker.naming());
-                            self.sessions.push(view);
-                            self.active = self.sessions.len() - 1;
+                            self.push_session(view);
                         }
                         Err(e) => self.error = Some(format!("pid {pid}: {e}")),
                     }
@@ -120,19 +208,51 @@ impl EarwigApp {
                     // earwig's helpers inside the program (off by default
                     // in the SDK).
                     in_process: earwig_core::InProcessOptions::ON,
-                    ..SessionOptions::default()
+                    // Poll interval and redaction, as the settings say.
+                    ..self.session_options()
                 };
                 match Session::launch_with(&argv, opts) {
                     Ok(s) => {
                         let mut view = SessionView::new(s);
                         view.set_naming(self.picker.naming());
-                        self.sessions.push(view);
-                        self.active = self.sessions.len() - 1;
+                        self.push_session(view);
                     }
                     Err(e) => self.error = Some(format!("{cmd}: {e}")),
                 }
             }
         }
+    }
+
+    /// "⏵ Processes", while the side panel is hidden.
+    fn processes_button(&mut self, ui: &mut Ui) {
+        if ui
+            .small_button("\u{23F5} Processes")
+            .on_hover_text("show the listening processes and the run box")
+            .clicked()
+        {
+            self.side_open = true;
+        }
+    }
+
+    /// The window's top strip: the session tabs, and at its right end the
+    /// Settings and Help buttons. No menu bar.
+    fn top_strip(&mut self, ui: &mut Ui) -> Option<TopAction> {
+        let mut out = None;
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                out = earwig_ui::topbar::buttons(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if !self.side_open {
+                        self.processes_button(ui);
+                    }
+                    self.session_tabs(ui);
+                });
+            });
+        });
+        if !self.sessions.is_empty() {
+            ui.separator();
+        }
+        out
     }
 
     fn session_tabs(&mut self, ui: &mut Ui) {
@@ -189,8 +309,32 @@ impl eframe::App for EarwigApp {
         self.keep_up(ctx);
     }
 
-    fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        // The file changed by hand: read it again, say what was ignored.
+        if std::mem::take(&mut self.pending_apply) {
+            self.apply_config(&ctx);
+            if let Some(p) = self.conf.problem.clone() {
+                self.say(Said::Problem, p);
+            }
+        }
+        if self.conf.reload_if_changed() {
+            self.apply_config(&ctx);
+            if let Some(p) = self.conf.problem.clone() {
+                self.say(Said::Problem, p);
+            }
+        }
+        let hide_bars = self.conf.cfg.hide_bars;
+        self.titlebar.sync(frame, !hide_bars);
+        // Before any widget: keys taken here are not seen by them.
+        self.read_keys(&ctx);
+        if self.cmdline.is_some() || self.help.is_some() {
+            self.keys.reset();
+        }
+        // The hint (or the command line), the window's whole width.
+        egui::Panel::bottom("key-hint")
+            .resizable(false)
+            .show(root, |ui| self.bottom_row(ui));
         // About a quarter of the window, within reason; the user can drag
         // it wider or hide it.
         let width = root.available_width();
@@ -202,23 +346,27 @@ impl eframe::App for EarwigApp {
                 .size_range(200.0..=(width * 0.5).max(240.0))
                 .show(root, |ui| self.side_panel(ui));
         }
+        let mut top = None;
         egui::CentralPanel::default().show(root, |ui| {
-            if !self.side_open
-                && ui
-                    .small_button("\u{23F5} Processes")
-                    .on_hover_text("show the listening processes and the run box")
-                    .clicked()
-            {
-                self.side_open = true;
+            if !hide_bars {
+                top = self.top_strip(ui);
+            } else if !self.side_open {
+                // The one way back to the side panel stays.
+                self.processes_button(ui);
             }
             if let Some(e) = &self.error {
                 ui.colored_label(Tone::Bad.of(ui), e);
             }
             // Names follow the list's "Names: Folder | Package" (`logic`
-            // keeps every session's channel drained).
+            // keeps every session's channel drained). Sessions started
+            // elsewhere (the shell proxy's) follow the bars and the time
+            // column too.
             let naming = self.picker.naming();
+            let relative = self.conf.cfg.time_format == earwig_core::config::TimeFormat::Relative;
             for s in self.sessions.iter_mut() {
                 s.set_naming(naming);
+                s.set_bars_hidden(hide_bars);
+                s.set_relative_time(relative);
             }
             if self.sessions.is_empty() {
                 ui.add_space(24.0);
@@ -243,14 +391,22 @@ impl eframe::App for EarwigApp {
                 });
                 return;
             }
-            self.session_tabs(ui);
-            ui.separator();
             if let Some(s) = self.sessions.get_mut(self.active) {
                 s.show(ui);
             }
         });
+        match top {
+            Some(TopAction::Settings) => self.open_settings(),
+            Some(TopAction::Help) => self.open_help(),
+            None => {}
+        }
+        self.windows(&ctx);
         if !self.sessions.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
+        } else {
+            // The config file and the hint's message need a look now and
+            // then even when nothing else moves.
+            ctx.request_repaint_after(conf::CHECK_EVERY);
         }
     }
 
@@ -320,7 +476,10 @@ pub fn run(open: Option<String>) -> i32 {
     }
 }
 
+mod conf;
+mod input;
 mod shells;
 mod side;
+mod titlebar;
 #[doc(hidden)]
 pub mod tour;

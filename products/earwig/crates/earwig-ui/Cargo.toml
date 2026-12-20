@@ -12,6 +12,8 @@ earwig-core.workspace = true
 egui.workspace = true
 # TableBuilder only; no image loaders.
 egui_extras = { version = "0.36", default-features = false }
+# The key help every klugutils product shares (no dependencies).
+klug-help = { path = "../../../../shared/klug-help" }
 
 [dev-dependencies]
 serde_json.workspace = true

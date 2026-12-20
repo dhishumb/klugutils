@@ -4,15 +4,15 @@ members = ["crates/earwig-core", "crates/earwig-ui", "crates/earwig"]
 default-members = ["crates/earwig-core", "crates/earwig-ui", "crates/earwig"]
 
 [workspace.package]
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/vgupta/earwig"
 
 [workspace.dependencies]
-earwig-core = { path = "crates/earwig-core", version = "0.3.2" }
-earwig-ui = { path = "crates/earwig-ui", version = "0.3.2" }
+earwig-core = { path = "crates/earwig-core", version = "0.4.0" }
+earwig-ui = { path = "crates/earwig-ui", version = "0.4.0" }
 # Where every klugutils product keeps its files ($KLUG_HOME/data/earwig).
 klug-paths = { path = "../../shared/klug-paths" }
 # egui/eframe pinned to the same minor as Pluck so its widgets can be embedded there.

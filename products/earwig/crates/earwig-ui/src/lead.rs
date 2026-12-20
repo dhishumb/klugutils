@@ -54,6 +54,24 @@ pub fn button_label(a: SessionAction) -> &'static str {
     }
 }
 
+/// The `:` command that does what a gap's button does, named beside the
+/// button so the fix can be typed too.
+pub fn command_for(a: SessionAction) -> Option<&'static str> {
+    match a {
+        SessionAction::Restart => Some(":restart"),
+        SessionAction::RestartDecrypting => Some(":restart decrypt"),
+        _ => None,
+    }
+}
+
+/// `or :restart`, small, after a button.
+pub(crate) fn command_note(ui: &mut Ui, a: SessionAction) {
+    if let Some(c) = command_for(a) {
+        ui.label(RichText::new(format!("or {c}")).monospace().weak())
+            .on_hover_text("type it after : (the command line)");
+    }
+}
+
 /// What a gap's button does, on hover.
 pub fn button_hover(a: SessionAction) -> &'static str {
     match a {
@@ -187,13 +205,15 @@ pub fn show_gap(ui: &mut Ui, gap: &Gap) -> Option<SessionAction> {
     callout(ui, Tone::Warn, |ui| {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(&gap.line).color(Tone::Warn.of(ui)));
-            if let Some(a) = gap.action
-                && ui
+            if let Some(a) = gap.action {
+                if ui
                     .button(RichText::new(button_label(a)).strong())
                     .on_hover_text(button_hover(a))
                     .clicked()
-            {
-                action = Some(a);
+                {
+                    action = Some(a);
+                }
+                command_note(ui, a);
             }
         });
     });
@@ -244,6 +264,7 @@ pub fn show_all(ui: &mut Ui, f: &Facts) -> Option<SessionAction> {
                 {
                     action = Some(a);
                 }
+                command_note(ui, a);
             }
             if gaps
                 .iter()

@@ -1,0 +1,728 @@
+//! The window's keys: one table ([`TOPICS`]) that the window runs
+//! ([`KeyState`]), the one-row hint shows ([`hint_line`]) and the help and
+//! `earwig keys` list ([`help`]), so none of them can drift from the others.
+//!
+//! The model is Ermine's: normal-mode keys, some of two strokes (`gg`,
+//! `gt`, `yy`, `xx`) whose first stroke is a prefix (`g`, `y`, `x`). The
+//! help is laid out by task (read a table, switch views, find an app,
+//! restart and capture, profile, window), not as a list of bindings; a
+//! new key goes into the topic it belongs to, in the place it belongs.
+//! Keys never fire while a text box has the keyboard: the window asks
+//! egui first.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use klug_help::{Common, Help, Hint, HintLine, join_keys, one_line};
+
+static TICK: AtomicU64 = AtomicU64::new(1);
+
+/// A number that only grows: when something Esc can undo was done (a
+/// details pane opened, a filter typed, a window opened), so Esc undoes
+/// the newest first.
+pub fn tick() -> u64 {
+    TICK.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What a key does. The window carries it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// The next row of the table.
+    Down,
+    /// The previous row.
+    Up,
+    First,
+    Last,
+    HalfDown,
+    HalfUp,
+    /// Open the row's details.
+    Open,
+    /// Close what was opened last: the details, then the filter.
+    Back,
+    /// Put the keyboard in the table's search box.
+    Filter,
+    NextMatch,
+    PrevMatch,
+    /// Copy the row (an HTTP request as curl).
+    CopyRow,
+    CopyUrl,
+    NextView,
+    PrevView,
+    /// View 1-9 of the session (Overview, Traffic, ...).
+    View(u8),
+    NextSession,
+    PrevSession,
+    /// Hide or show the title bar and the tab strips.
+    ToggleBars,
+    Settings,
+    Help,
+    /// The `:` command line.
+    Command,
+    /// The next page of the hint row.
+    HintPage,
+}
+
+/// What a key did, for the window to say or do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    /// A line for the hint row (`no filter: / starts one`).
+    Say(String),
+    /// Text for the clipboard, and what it is (`request as curl`).
+    Copy(String, &'static str),
+}
+
+/// One stroke of a key sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Stroke {
+    /// A typed character (`j`, `G`, `?`, `1`).
+    Char(char),
+    /// Control and a letter.
+    Ctrl(char),
+    /// Command (⌘) and a key.
+    Cmd(char),
+    Enter,
+    Esc,
+    Tab,
+}
+
+/// A sequence as the table writes it: `j`, `gg`, `ctrl+d`, `⌘,`,
+/// `Enter`. Plain characters are one stroke each.
+pub fn strokes(seq: &str) -> Vec<Stroke> {
+    match seq {
+        "Enter" => return vec![Stroke::Enter],
+        "Esc" => return vec![Stroke::Esc],
+        "Tab" => return vec![Stroke::Tab],
+        _ => {}
+    }
+    if let Some(k) = seq.strip_prefix("ctrl+")
+        && let Some(c) = k.chars().next()
+    {
+        return vec![Stroke::Ctrl(c)];
+    }
+    if let Some(k) = seq.strip_prefix('⌘')
+        && let Some(c) = k.chars().next()
+    {
+        return vec![Stroke::Cmd(c)];
+    }
+    seq.chars().map(Stroke::Char).collect()
+}
+
+/// One row of the help: what it shows as keys, the sequences it binds
+/// (none for a mouse action or a `:` command), what it does and its word
+/// on the hint row.
+#[derive(Clone, Copy, Debug)]
+pub struct Row {
+    /// The keys as the help shows them; empty: [`join_keys`] of `binds`.
+    pub label: &'static str,
+    /// `(sequence, action, word after its prefix)`: the word the hint row
+    /// shows for it once its prefix is pressed (`g` then `t next view`).
+    pub binds: &'static [(&'static str, Action, &'static str)],
+    pub what: &'static str,
+    /// The row's word on the normal-mode hint; empty: not shown there.
+    pub word: &'static str,
+}
+
+impl Row {
+    /// The keys as the help and the hint show them.
+    pub fn keys(&self) -> String {
+        if !self.label.is_empty() {
+            return self.label.to_string();
+        }
+        let seqs: Vec<&str> = self.binds.iter().map(|b| b.0).collect();
+        join_keys(&seqs)
+    }
+}
+
+/// A topic of the help: a task, and its rows in reading order.
+#[derive(Clone, Copy, Debug)]
+pub struct Topic {
+    pub name: &'static str,
+    pub rows: &'static [Row],
+}
+
+/// The tables topic (Traffic, Connections, Logs).
+pub const TOPIC_TABLE: &str = "read a table";
+pub const TOPIC_VIEWS: &str = "switch views";
+pub const TOPIC_APPS: &str = "find an app";
+pub const TOPIC_RESTART: &str = "restart and capture";
+pub const TOPIC_PROFILE: &str = "profile";
+pub const TOPIC_WINDOW: &str = "window";
+
+const fn row(
+    binds: &'static [(&'static str, Action, &'static str)],
+    what: &'static str,
+    word: &'static str,
+) -> Row {
+    Row {
+        label: "",
+        binds,
+        what,
+        word,
+    }
+}
+
+/// A row with no key to bind (a click, a `:` command).
+const fn said(label: &'static str, what: &'static str) -> Row {
+    Row {
+        label,
+        binds: &[],
+        what,
+        word: "",
+    }
+}
+
+use Action as A;
+
+/// The product's topics, by task, most reached-for first. The order of
+/// the rows is the help's order.
+pub const TOPICS: &[Topic] = &[
+    Topic {
+        name: TOPIC_TABLE,
+        rows: &[
+            row(
+                &[("j", A::Down, "down"), ("k", A::Up, "up")],
+                "down / up a row",
+                "move",
+            ),
+            row(
+                &[("gg", A::First, "first row"), ("G", A::Last, "last row")],
+                "first / last row",
+                "",
+            ),
+            row(
+                &[
+                    ("ctrl+d", A::HalfDown, "half page down"),
+                    ("ctrl+u", A::HalfUp, "half page up"),
+                ],
+                "half a page down / up",
+                "",
+            ),
+            row(
+                &[("Enter", A::Open, "open"), ("o", A::Open, "open")],
+                "open the row's details",
+                "open",
+            ),
+            row(
+                &[("Esc", A::Back, "back")],
+                "close the details, then clear the filter: one per press, the newest first",
+                "",
+            ),
+            row(
+                &[("/", A::Filter, "filter")],
+                "filter the table (its search box; Enter keeps the filter)",
+                "filter",
+            ),
+            row(
+                &[("n", A::NextMatch, "next"), ("N", A::PrevMatch, "previous")],
+                "next / previous match of the filter",
+                "match",
+            ),
+            row(
+                &[("yy", A::CopyRow, "row (as curl)")],
+                "copy the row (an HTTP request as a curl command)",
+                "",
+            ),
+            row(&[("yu", A::CopyUrl, "URL")], "copy the row's URL", ""),
+            said(
+                "click a row",
+                "select it and open its details; again to close",
+            ),
+            said("click a header", "sort by it; again to reverse"),
+        ],
+    },
+    Topic {
+        name: TOPIC_VIEWS,
+        rows: &[
+            row(
+                &[
+                    ("gt", A::NextView, "next view"),
+                    ("gT", A::PrevView, "previous view"),
+                ],
+                "next / previous view (Overview, Traffic, Connections, Logs, ...)",
+                "",
+            ),
+            row(
+                &[
+                    ("1", A::View(1), ""),
+                    ("2", A::View(2), ""),
+                    ("3", A::View(3), ""),
+                    ("4", A::View(4), ""),
+                    ("5", A::View(5), ""),
+                    ("6", A::View(6), ""),
+                    ("7", A::View(7), ""),
+                    ("8", A::View(8), ""),
+                    ("9", A::View(9), ""),
+                ],
+                "view 1-9, as the strip lists them",
+                "",
+            ),
+            row(
+                &[
+                    ("J", A::NextSession, "next"),
+                    ("K", A::PrevSession, "previous"),
+                ],
+                "next / previous session (the window's tabs)",
+                "",
+            ),
+        ],
+    },
+    Topic {
+        name: TOPIC_APPS,
+        rows: &[
+            said("click", "open the app's session"),
+            said(
+                // Not ⇧: egui's default fonts have no glyph for it.
+                "⌘-click, shift-click",
+                "select without opening (Open N opens them)",
+            ),
+            said(
+                ":attach PID|NAME",
+                "watch a running app: its pid, or a name the list shows",
+            ),
+            said(
+                ":run COMMAND",
+                "start a command under earwig, its output included (as Run)",
+            ),
+        ],
+    },
+    Topic {
+        name: TOPIC_RESTART,
+        rows: &[
+            said(
+                ":restart",
+                "restart the program under earwig (shows the plan and asks first)",
+            ),
+            said(":restart decrypt", "the same, with HTTPS decryption"),
+            said(":proxy on|off", "HTTPS proxy for my shells"),
+            said(":export [FILE]", "write the session to one JSON file"),
+        ],
+    },
+    Topic {
+        name: TOPIC_PROFILE,
+        rows: &[said("click a frame", "zoom the flame graph to it")],
+    },
+    Topic {
+        name: TOPIC_WINDOW,
+        rows: &[
+            row(
+                &[("xx", A::ToggleBars, "title+tab bars")],
+                "hide / show the title bar and the tab strips (remembered)",
+                "",
+            ),
+            row(
+                &[("⌘,", A::Settings, "settings")],
+                "the settings window (the gear does the same)",
+                "settings",
+            ),
+            said(":settings", "the settings window, from the command line"),
+            said(":help", "this help (also ? and the ? button)"),
+            row(
+                &[("Tab", A::HintPage, "more")],
+                "the next page of the hint row, when it says ... 1/2",
+                "",
+            ),
+        ],
+    },
+];
+
+/// The shared keys every klugutils product has, worded by klug-help.
+pub const HELP_KEY: (&str, Action) = ("?", Action::Help);
+pub const COMMAND_KEY: (&str, Action) = (":", Action::Command);
+
+/// What you can type into (klug-help's Type section).
+pub const TYPED: &[(&str, &str)] = &[
+    ("Tab", "in the command line: complete the command"),
+    ("Enter", "in the command line: run it (Esc leaves it)"),
+    (
+        "Enter",
+        "in a table's search box: back to the keys, the filter stays",
+    ),
+    ("type", "in a table's filter box: keep the rows that match"),
+    ("Enter", "in the filter box: open the only app that matches"),
+    (
+        "Enter",
+        "in the run box: start the command under earwig (as Run)",
+    ),
+    (
+        "Esc",
+        "in any text box: back to the keys (no key fires while you type)",
+    ),
+];
+
+/// The prefixes and their names on the hint row (`g +go`).
+pub const PREFIXES: &[(char, &str)] = &[('g', "go"), ('y', "copy"), ('x', "window")];
+
+/// The normal-mode hint row, in order: rows by their `word`, then the
+/// prefixes, then the command line and settings. The table decides the
+/// words; this decides only the order.
+const NORMAL_HINT: &[Hinted] = &[
+    Hinted::Row(TOPIC_TABLE, A::Down),
+    Hinted::Row(TOPIC_TABLE, A::Open),
+    Hinted::Row(TOPIC_TABLE, A::Filter),
+    Hinted::Row(TOPIC_TABLE, A::NextMatch),
+    Hinted::Prefix('g'),
+    Hinted::Prefix('y'),
+    Hinted::Prefix('x'),
+    Hinted::Command,
+    Hinted::Row(TOPIC_WINDOW, A::Settings),
+];
+
+enum Hinted {
+    Row(&'static str, Action),
+    Prefix(char),
+    Command,
+}
+
+/// Every `(sequence, action)` the window binds.
+pub fn bindings() -> Vec<(&'static str, Action)> {
+    let mut out = vec![HELP_KEY, COMMAND_KEY];
+    for t in TOPICS {
+        for r in t.rows {
+            out.extend(r.binds.iter().map(|b| (b.0, b.1)));
+        }
+    }
+    out
+}
+
+/// The help every klugutils product shows, from this table: what you
+/// can type, the shared keys, then earwig's topics by task.
+pub fn help() -> Help {
+    let mut h = Help::new("earwig", "");
+    for (k, what) in TYPED {
+        h.typed(k, what);
+    }
+    h.shared(Common::Help, "", &[HELP_KEY.0]);
+    h.shared(Common::Palette, "", &[COMMAND_KEY.0]);
+    for t in TOPICS {
+        for r in t.rows {
+            h.product(t.name, &r.keys(), r.what);
+        }
+    }
+    h
+}
+
+/// The `:` commands, as the command line completes them, from the help's
+/// rows (`:attach PID|NAME` is `attach `, waiting for its argument;
+/// `:proxy on|off` is `proxy on` and `proxy off`; `:export [FILE]` is
+/// `export`, whose argument may be left out).
+pub fn commands() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in TOPICS {
+        for r in t.rows {
+            let Some(rest) = r.label.strip_prefix(':') else {
+                continue;
+            };
+            let mut stems = vec![String::new()];
+            for (i, tok) in rest.split_whitespace().enumerate() {
+                let sep = if i == 0 { "" } else { " " };
+                if tok.starts_with('[') {
+                    break;
+                } else if tok.chars().any(|c| c.is_ascii_uppercase()) {
+                    stems = stems.into_iter().map(|s| format!("{s} ")).collect();
+                    break;
+                } else if tok.contains('|') {
+                    stems = stems
+                        .iter()
+                        .flat_map(|s| tok.split('|').map(move |c| format!("{s}{sep}{c}")))
+                        .collect();
+                } else {
+                    stems = stems
+                        .into_iter()
+                        .map(|s| format!("{s}{sep}{tok}"))
+                        .collect();
+                }
+            }
+            for s in stems {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Tab in the command line: the text completed as far as every command
+/// that starts with it agrees, and those commands (empty: none).
+pub fn complete(typed: &str) -> (String, Vec<String>) {
+    let hits: Vec<String> = commands()
+        .into_iter()
+        .filter(|c| c.starts_with(typed))
+        .collect();
+    let Some(first) = hits.first() else {
+        return (typed.to_string(), hits);
+    };
+    let mut common = first.clone();
+    for h in &hits[1..] {
+        let n = common
+            .chars()
+            .zip(h.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        common = common.chars().take(n).collect();
+    }
+    // Every hit starts with what was typed, so this never shortens it.
+    (common, hits)
+}
+
+/// The hint row's tail.
+pub fn tail() -> Hint {
+    Hint::new(HELP_KEY.0, "keys")
+}
+
+/// The entries of the hint row: normal mode (`prefix` `None`), or the
+/// keys that may follow `prefix`.
+pub fn hint_entries(prefix: Option<char>) -> Vec<Hint> {
+    match prefix {
+        None => NORMAL_HINT
+            .iter()
+            .filter_map(|h| match h {
+                Hinted::Row(topic, a) => TOPICS
+                    .iter()
+                    .filter(|t| t.name == *topic)
+                    .flat_map(|t| t.rows.iter())
+                    .find(|r| r.binds.iter().any(|b| b.1 == *a))
+                    .map(|r| Hint::new(&r.keys(), r.word)),
+                Hinted::Prefix(c) => PREFIXES
+                    .iter()
+                    .find(|p| p.0 == *c)
+                    .map(|p| Hint::new(&c.to_string(), &format!("+{}", p.1))),
+                Hinted::Command => Some(Hint::new(COMMAND_KEY.0, "command")),
+            })
+            .collect(),
+        Some(p) => TOPICS
+            .iter()
+            .flat_map(|t| t.rows.iter())
+            .flat_map(|r| r.binds.iter())
+            .filter_map(|(seq, _, word)| {
+                let mut it = seq.chars();
+                (it.next() == Some(p) && seq.chars().count() == 2)
+                    .then(|| Hint::new(it.as_str(), word))
+            })
+            .collect(),
+    }
+}
+
+/// The hint row at `width` columns, page `page` (it wraps): normal mode
+/// ends in `? keys`, after a prefix the keys that follow it and
+/// `Esc cancel`.
+pub fn hint_line(prefix: Option<char>, width: usize, page: usize) -> HintLine {
+    let entries = hint_entries(prefix);
+    let tail = match prefix {
+        None => tail(),
+        Some(_) => Hint::new("Esc", "cancel"),
+    };
+    one_line(&entries, width, Some(&tail), page)
+}
+
+/// The title of a prefix's hint (`g go`).
+pub fn prefix_title(p: char) -> Option<String> {
+    PREFIXES
+        .iter()
+        .find(|x| x.0 == p)
+        .map(|x| format!("{p} {}:", x.1))
+}
+
+/// What feeding a stroke gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Fed {
+    /// A whole sequence: do this.
+    Action(Action),
+    /// A prefix: wait for the next stroke.
+    Pending,
+    /// Not a key (the pending prefix is dropped); says what was typed.
+    Unbound(String),
+    /// Esc dropped a pending prefix.
+    Cancelled,
+}
+
+/// The keys typed so far of a sequence (at most a prefix).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeyState {
+    pending: Vec<Stroke>,
+}
+
+fn shown(s: &[Stroke]) -> String {
+    s.iter()
+        .map(|k| match k {
+            Stroke::Char(c) => c.to_string(),
+            Stroke::Ctrl(c) => format!("ctrl+{c}"),
+            Stroke::Cmd(c) => format!("⌘{c}"),
+            Stroke::Enter => "Enter".into(),
+            Stroke::Esc => "Esc".into(),
+            Stroke::Tab => "Tab".into(),
+        })
+        .collect()
+}
+
+impl KeyState {
+    /// The prefix pressed, waiting for its second stroke.
+    pub fn pending(&self) -> Option<char> {
+        match self.pending.as_slice() {
+            [Stroke::Char(c)] => Some(*c),
+            _ => None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pending.clear();
+    }
+
+    /// One stroke more.
+    pub fn feed(&mut self, s: Stroke) -> Fed {
+        if s == Stroke::Esc && !self.pending.is_empty() {
+            self.pending.clear();
+            return Fed::Cancelled;
+        }
+        self.pending.push(s);
+        let mut longer = false;
+        for (seq, a) in bindings() {
+            let st = strokes(seq);
+            if st == self.pending {
+                self.pending.clear();
+                return Fed::Action(a);
+            }
+            if st.len() > self.pending.len() && st.starts_with(&self.pending) {
+                longer = true;
+            }
+        }
+        if longer {
+            return Fed::Pending;
+        }
+        let typed = shown(&self.pending);
+        self.pending.clear();
+        Fed::Unbound(typed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed_all(k: &mut KeyState, seq: &str) -> Vec<Fed> {
+        strokes(seq).into_iter().map(|s| k.feed(s)).collect()
+    }
+
+    #[test]
+    fn every_binding_is_in_the_help_under_its_topic() {
+        let h = help();
+        for (seq, a) in bindings() {
+            assert!(h.covers(seq), "{seq} ({a:?}) is not in the help");
+        }
+        // Every topic of the table is a topic of the help, in the same
+        // order, after Type and Shared.
+        let names: Vec<String> = h.topics(None).into_iter().map(|t| t.name).collect();
+        let mut want = vec!["Type".to_string(), "Shared".to_string()];
+        want.extend(TOPICS.iter().map(|t| t.name.to_string()));
+        assert_eq!(names, want);
+        // No sequence is bound twice, and none is a prefix of another
+        // that would never be reached.
+        let all = bindings();
+        for (i, (a, _)) in all.iter().enumerate() {
+            for (b, _) in &all[i + 1..] {
+                assert_ne!(a, b, "{a} bound twice");
+                let (sa, sb) = (strokes(a), strokes(b));
+                assert!(
+                    !sb.starts_with(&sa) && !sa.starts_with(&sb),
+                    "{a} and {b}: one is a prefix of the other"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sequences_run_their_actions() {
+        let mut k = KeyState::default();
+        for (seq, a) in bindings() {
+            let fed = feed_all(&mut k, seq);
+            assert_eq!(fed.last(), Some(&Fed::Action(a)), "{seq}");
+            for f in &fed[..fed.len() - 1] {
+                assert_eq!(f, &Fed::Pending, "{seq}");
+            }
+        }
+        assert_eq!(k.feed(Stroke::Char('g')), Fed::Pending);
+        assert_eq!(k.pending(), Some('g'));
+        assert_eq!(k.feed(Stroke::Esc), Fed::Cancelled);
+        assert_eq!(k.pending(), None);
+        assert_eq!(k.feed(Stroke::Char('g')), Fed::Pending);
+        assert_eq!(k.feed(Stroke::Char('q')), Fed::Unbound("gq".into()));
+        assert_eq!(k.feed(Stroke::Char('j')), Fed::Action(Action::Down));
+    }
+
+    /// The hint rows, pinned at 80 and 120 columns: what the owner reads
+    /// before a release. A change here is a change to the help's layout.
+    #[test]
+    fn hint_rows_at_80_and_120_columns() {
+        let rows = |prefix: Option<char>, w: usize| -> Vec<String> {
+            let first = hint_line(prefix, w, 0);
+            (0..first.pages)
+                .map(|p| hint_line(prefix, w, p).text)
+                .collect()
+        };
+        assert_eq!(
+            rows(None, 120),
+            [
+                "j/k move  Enter/o open  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings  ? keys"
+            ]
+        );
+        assert_eq!(
+            rows(None, 80),
+            [
+                "j/k move  Enter/o open  / filter  n/N match  g +go  y +copy  ... 1/2  ? keys",
+                "x +window  : command  ⌘, settings  ... 2/2  ? keys",
+            ]
+        );
+        for w in [80, 120] {
+            assert_eq!(
+                rows(Some('g'), w),
+                ["g first row  t next view  T previous view  Esc cancel"]
+            );
+            assert_eq!(rows(Some('y'), w), ["y row (as curl)  u URL  Esc cancel"]);
+            assert_eq!(rows(Some('x'), w), ["x title+tab bars  Esc cancel"]);
+        }
+        // Every prefix the table has is named, and has a hint.
+        for (seq, _) in bindings() {
+            if let [Stroke::Char(p), _] = strokes(seq).as_slice() {
+                assert!(prefix_title(*p).is_some(), "{p}");
+                assert!(!hint_entries(Some(*p)).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn the_command_line_completes_the_helps_commands() {
+        assert_eq!(
+            commands(),
+            [
+                "attach ",
+                "run ",
+                "restart",
+                "restart decrypt",
+                "proxy on",
+                "proxy off",
+                "export",
+                "settings",
+                "help",
+            ]
+        );
+        assert_eq!(complete("se"), ("settings".into(), vec!["settings".into()]));
+        assert_eq!(
+            complete("re"),
+            (
+                "restart".into(),
+                vec!["restart".into(), "restart decrypt".into()]
+            )
+        );
+        assert_eq!(complete("p").0, "proxy o");
+        assert_eq!(complete("zz"), ("zz".into(), vec![]));
+    }
+
+    #[test]
+    fn the_help_reads_by_task() {
+        let text = help().render(100);
+        assert!(text.starts_with("Type\n"), "{text}");
+        for t in TOPICS {
+            assert!(text.contains(&format!("\n  {}\n", t.name)), "{text}");
+        }
+    }
+}

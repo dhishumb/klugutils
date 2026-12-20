@@ -421,6 +421,16 @@ enum Cmd {
         /// Keep the rows holding every word (any case; exit 1 when none do).
         query: Vec<String>,
     },
+    /// The window's settings: where `config.toml` is, the value of each
+    /// option in effect, and the lines that were ignored (`--json`:
+    /// `{"path":..., "exists":..., "options":{...}, "ignored":[...]}`).
+    /// Changes nothing; Settings in the window, or an editor, changes it.
+    Config {
+        /// Print the file earwig writes when there is none (every option
+        /// commented out at its default) instead.
+        #[arg(long)]
+        template: bool,
+    },
     /// Print shell code that lets a shell follow the shared proxy. `earwig
     /// install --shell-only` writes `earwig shell-init zsh --default-on`'s
     /// code to a file in earwig's folder and adds a block to your rc file
@@ -606,6 +616,13 @@ fn main() {
                 1
             }
         },
+        Some(Cmd::Config { template }) => {
+            print!(
+                "{}",
+                earwig::settings::out(&earwig_core::config::path(), template, cli.json)
+            );
+            0
+        }
         Some(Cmd::ShellInit { shell, default_on }) => {
             cli::shell_init(shell.shell(), default_on, cli.json)
         }

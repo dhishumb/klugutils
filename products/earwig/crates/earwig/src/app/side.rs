@@ -1,11 +1,13 @@
 //! The side panel: the listening apps (most of the height) and, folded
 //! at the bottom, the secondary tools: run a command, open an exported
-//! session, the shell proxy. Which groups and which tool are open is
-//! remembered in `window.json` in earwig's data directory.
+//! session, the shell proxy. Which groups and which tool are open, and
+//! whether the shell proxy was on, is remembered in `window.json` in
+//! earwig's data directory; how projects are named is a setting
+//! (`project_names` in `config.toml`, see `conf.rs`).
 
 use std::path::PathBuf;
 
-use earwig_core::{AppCategory, ProjectNaming};
+use earwig_core::AppCategory;
 use earwig_ui::{SideSection, side_section};
 use egui::Ui;
 
@@ -72,19 +74,19 @@ impl Prefs {
 pub(crate) struct Remembered {
     pub collapsed: Vec<AppCategory>,
     pub tool: Option<SideTool>,
-    /// "Names: Folder | Package".
-    pub naming: ProjectNaming,
-    /// "HTTPS proxy for my shells" was on (started again at launch).
+    /// "HTTPS proxy for my shells" was on (started again at launch unless
+    /// `shell_proxy_at_start` is off).
     pub shell_proxy: bool,
 }
 
 /// The remembered state as JSON: `{"collapsed_groups": ["tool", ...],
-/// "tool_open": "run", "name_projects_by": "folder", "shell_proxy": false}`.
+/// "tool_open": "run", "shell_proxy": false}`. (`name_projects_by`, until
+/// 0.3.1, moved to `config.toml`'s `project_names`; an old file's is read
+/// once, by `conf::first_start`, and no longer written.)
 fn prefs_json(r: &Remembered) -> String {
     serde_json::json!({
         "collapsed_groups": r.collapsed.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
         "tool_open": r.tool.map(SideTool::as_str),
-        "name_projects_by": r.naming.as_str(),
         "shell_proxy": r.shell_proxy,
     })
     .to_string()
@@ -104,11 +106,6 @@ fn parse_prefs(text: &str) -> Option<Remembered> {
         .get("tool_open")
         .and_then(|t| t.as_str())
         .and_then(SideTool::parse);
-    let naming = v
-        .get("name_projects_by")
-        .and_then(|t| t.as_str())
-        .and_then(ProjectNaming::parse)
-        .unwrap_or_default();
     let shell_proxy = v
         .get("shell_proxy")
         .and_then(|b| b.as_bool())
@@ -116,7 +113,6 @@ fn parse_prefs(text: &str) -> Option<Remembered> {
     Some(Remembered {
         collapsed,
         tool,
-        naming,
         shell_proxy,
     })
 }
@@ -126,7 +122,6 @@ impl EarwigApp {
         Remembered {
             collapsed: self.picker.collapsed_groups(),
             tool: self.tool_open,
-            naming: self.picker.naming(),
             shell_proxy: self.shells.want_on,
         }
     }
@@ -148,14 +143,22 @@ impl EarwigApp {
         {
             self.picker.set_collapsed_groups(r.collapsed);
             self.tool_open = r.tool;
-            self.picker.set_naming(r.naming);
             self.shells.want_on = r.shell_proxy;
         }
         self.prefs.saved = self.prefs_json();
     }
 
-    /// Write the state when it changed (a small file, rarely).
+    /// Write the state when it changed (a small file, rarely). The Names
+    /// toggle is a setting: it changes `project_names` in `config.toml`.
     fn save_prefs(&mut self) {
+        let naming = self.picker.naming();
+        if naming != self.conf.cfg.project_names {
+            let mut c = self.conf.cfg.clone();
+            c.project_names = naming;
+            if let Err(e) = self.conf.set("project_names", c) {
+                self.say(super::Said::Bad, e);
+            }
+        }
         if self.prefs.path.is_none() {
             return;
         }
@@ -274,10 +277,11 @@ mod tests {
         let r = Remembered {
             collapsed: vec![AppCategory::App, AppCategory::System],
             tool: Some(SideTool::Shells),
-            naming: ProjectNaming::Package,
             shell_proxy: true,
         };
-        assert_eq!(parse_prefs(&prefs_json(&r)), Some(r));
+        assert_eq!(parse_prefs(&prefs_json(&r)), Some(r.clone()));
+        // The naming moved to config.toml: no longer written here.
+        assert!(!prefs_json(&r).contains("name_projects_by"));
         assert_eq!(
             parse_prefs(
                 r#"{"collapsed_groups": ["tool", "gadgets"], "tool_open": "nope", "name_projects_by": "nickname"}"#

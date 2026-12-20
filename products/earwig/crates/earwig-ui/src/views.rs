@@ -20,10 +20,11 @@ use crate::aws::AwsView;
 pub use crate::badge::level_tone;
 use crate::badge::{direction_tone, method_tone, service_tone, status_tone};
 use crate::console::ConsoleView;
+use crate::keys::{Action, Outcome};
 use crate::overview::OverviewView;
 pub use crate::picker::{ListenerPicker, PickerAction};
 use crate::profile::ProfileView;
-use crate::table::{TableStyle, TableView};
+use crate::table::{KeyTable, TableStyle, TableView};
 use crate::theme::Tone;
 
 fn conn_tone(c: &Connection, col: ConnColumn) -> Option<Tone> {
@@ -444,6 +445,7 @@ pub fn flows_table() -> TableView<Flow> {
     .with_hover(flow_hover)
     .with_priorities(&FLOW_PRIORITY)
     .with_min_widths(&FLOW_MIN_WIDTHS)
+    .with_time((FlowColumn::Time, |f: &Flow| f.ts_ms))
 }
 
 /// A connections table with earwig's default columns and colours.
@@ -463,6 +465,7 @@ pub fn connections_table() -> TableView<Connection> {
     // Duration: the protocol and service give way first, the byte counts
     // late.
     .with_priorities(&[3, 0, 0, 6, 5, 1, 2, 2, 4])
+    .with_time((ConnColumn::Time, |c: &Connection| c.first_seen_ms))
 }
 
 /// A logs table with earwig's default columns and colours.
@@ -493,6 +496,7 @@ pub fn logs_table() -> TableView<LogRecord> {
         _ => None,
     })
     .with_priorities(&[1, 0, 2, 0])
+    .with_time((LogColumn::Time, |l: &LogRecord| l.ts_ms))
 }
 
 /// A centred title and explanation, for an empty view.
@@ -533,7 +537,7 @@ pub fn capture_banner(ui: &mut Ui, caps: &Capabilities) {
 }
 
 /// The capability list for a tooltip: one line per feature.
-fn capabilities_text(caps: &Capabilities) -> String {
+pub(crate) fn capabilities_text(caps: &Capabilities) -> String {
     let mut details = String::new();
     for f in &caps.features {
         // ✔ and × are in egui's default fonts (✘ is not).
@@ -645,6 +649,20 @@ pub struct SessionView {
     tap_picker: Option<TapPicker>,
     /// When [`SessionView::expire_unused`] last ran (ms).
     swept_ms: u64,
+    /// `xx`: no header and no tab row (the window hides its own strip).
+    bars_hidden: bool,
+    /// The tables' Time column as `12s ago`.
+    relative_time: bool,
+}
+
+/// Which table a tab shows, for the keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    Traffic,
+    Polled,
+    Connections,
+    Logs,
+    Aws,
 }
 
 /// Choosing the port the tap relays to, for an app that listens on
@@ -740,6 +758,8 @@ impl SessionView {
             has_summary: false,
             tap_picker: None,
             swept_ms: 0,
+            bars_hidden: false,
+            relative_time: false,
         };
         if v.recorded.is_some() {
             v.set_recorded();
@@ -759,6 +779,12 @@ impl SessionView {
     #[doc(hidden)]
     pub fn traffic_table(&self) -> &TableView<Flow> {
         &self.traffic
+    }
+
+    /// The Traffic table, to read its rows in display order (tests).
+    #[doc(hidden)]
+    pub fn traffic_table_mut(&mut self) -> &mut TableView<Flow> {
+        &mut self.traffic
     }
 
     /// The session's HTTPS proxy status, when it has one.
@@ -822,6 +848,217 @@ impl SessionView {
 
     pub fn profile_mut(&mut self) -> &mut ProfileView {
         &mut self.profile
+    }
+
+    /// `xx`: leave out the header (title, command, export, status lines)
+    /// and the tab row, for more room.
+    pub fn set_bars_hidden(&mut self, hidden: bool) {
+        self.bars_hidden = hidden;
+    }
+
+    /// The tables' Time column as `12s ago` (true) or the clock.
+    pub fn set_relative_time(&mut self, relative: bool) {
+        self.relative_time = relative;
+        self.traffic.set_relative_time(relative);
+        self.polled.set_relative_time(relative);
+        self.connections.set_relative_time(relative);
+        self.logs.set_relative_time(relative);
+    }
+
+    /// The tabs this session shows, in order, with their labels
+    /// (`Traffic (12)`): what `gt`, `gT` and `1`-`9` walk.
+    pub fn tabs(&self) -> Vec<(Tab, String)> {
+        let pid = self.session.pid();
+        let mut tabs = Vec::new();
+        // Recordings from before the Overview existed have none.
+        if pid != 0 && (self.recorded.is_none() || self.has_overview) {
+            tabs.push((Tab::Overview, "Overview".to_string()));
+        }
+        // A proxy-only session watches no process: no connections,
+        // logs or profile can come, so it has only Traffic (and AWS).
+        let proxy_only = pid == 0;
+        tabs.push((
+            Tab::Traffic,
+            if self.mode == Mode::Full || !self.traffic.is_empty() || proxy_only {
+                format!("Traffic ({})", self.traffic.len())
+            } else {
+                "Traffic".to_string()
+            },
+        ));
+        if !proxy_only {
+            tabs.extend([
+                (
+                    Tab::Connections,
+                    format!("Connections ({})", self.connections.len()),
+                ),
+                (Tab::Logs, format!("Logs ({})", self.logs.len())),
+            ]);
+        }
+        if !self.aws.is_empty() || self.tab == Tab::Aws {
+            tabs.push((Tab::Aws, format!("AWS ({})", self.aws.len())));
+        }
+        if !proxy_only {
+            tabs.push((
+                Tab::Profile,
+                match self.profile.profile_count() {
+                    0 => "Profile".to_string(),
+                    n => format!("Profile ({n})"),
+                },
+            ));
+        }
+        tabs
+    }
+
+    /// The tab shown, as the tab row names it (`Traffic`).
+    pub fn tab_name(&self) -> &'static str {
+        match self.tab {
+            Tab::Overview => "Overview",
+            Tab::Traffic => "Traffic",
+            Tab::Connections => "Connections",
+            Tab::Logs => "Logs",
+            Tab::Profile => "Profile",
+            Tab::Aws => "AWS",
+        }
+    }
+
+    /// The help's topic for where the keyboard is (its Here).
+    pub fn here_topic(&self) -> &'static str {
+        match self.tab {
+            Tab::Profile => crate::keys::TOPIC_PROFILE,
+            Tab::Overview => crate::keys::TOPIC_RESTART,
+            _ if self.shown_table().is_some() => crate::keys::TOPIC_TABLE,
+            _ => crate::keys::TOPIC_VIEWS,
+        }
+    }
+
+    /// Do what a gap's button does (`:restart`, `:restart decrypt`).
+    pub fn run_action(&mut self, a: SessionAction) {
+        self.act(a);
+    }
+
+    /// Write the session to `path` (the export box's path when `None`),
+    /// as Export does; the line it says.
+    pub fn export_now(&mut self, path: Option<&str>) -> (bool, String) {
+        if let Some(p) = path {
+            self.export_path = p.to_string();
+        }
+        let path = self.export_path.trim().to_string();
+        let r = match self.export_to(&path) {
+            Ok(()) => (true, format!("saved {}", expand_tilde(&path).display())),
+            Err(e) => (false, format!("export failed: {e}")),
+        };
+        self.export_status = Some(r.clone());
+        r
+    }
+
+    /// Which table the tab shows now (the keys act on it), if any.
+    fn shown_table(&self) -> Option<Shown> {
+        match self.tab {
+            Tab::Connections => Some(Shown::Connections),
+            Tab::Logs if !self.logs_console => Some(Shown::Logs),
+            Tab::Aws => Some(Shown::Aws),
+            Tab::Traffic => {
+                let in_process = self.in_process.as_ref().is_some_and(|s| s.traffic.active());
+                match self.mode {
+                    Mode::Full => Some(Shown::Traffic),
+                    Mode::Reduced if self.proxy.is_some() && !in_process => Some(Shown::Traffic),
+                    Mode::Reduced if in_process => {
+                        (!self.traffic.is_empty()).then_some(Shown::Traffic)
+                    }
+                    Mode::Reduced if self.traffic.is_empty() || self.show_polled => {
+                        Some(Shown::Polled)
+                    }
+                    Mode::Reduced => Some(Shown::Traffic),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn key_table(&mut self) -> Option<&mut dyn KeyTable> {
+        Some(match self.shown_table()? {
+            Shown::Traffic => &mut self.traffic,
+            Shown::Polled => &mut self.polled,
+            Shown::Connections => &mut self.connections,
+            Shown::Logs => &mut self.logs,
+            Shown::Aws => self.aws.table_mut(),
+        })
+    }
+
+    /// When the newest thing Esc would undo in this session's table was
+    /// done (0: nothing to undo; see [`TableView::newest_undo`]).
+    pub fn newest_undo(&mut self) -> u64 {
+        self.key_table().map_or(0, |t| t.newest_undo())
+    }
+
+    /// Esc in the table: close the details, else clear the filter, else
+    /// drop the selection.
+    pub fn back(&mut self) -> Option<&'static str> {
+        self.key_table()?.back()
+    }
+
+    /// A table key (`j`, `gg`, `Enter`, `/`, `n`, `yy`, ...) on the table
+    /// the tab shows.
+    pub fn table_key(&mut self, a: Action) -> Outcome {
+        let where_ = self.tab_name();
+        if matches!(a, Action::CopyRow | Action::CopyUrl)
+            && self.shown_table() == Some(Shown::Traffic)
+        {
+            let Some(f) = self.traffic.selected_row() else {
+                return Outcome::Say("no row selected: j or a click selects one".into());
+            };
+            return match a {
+                Action::CopyUrl => match crate::copy::flow_url(f) {
+                    Some(u) => Outcome::Copy(u, "URL"),
+                    None => Outcome::Say("this row has no HTTP request, so no URL".into()),
+                },
+                _ => match crate::copy::flow_curl(f) {
+                    Some(c) => Outcome::Copy(c, "request as curl"),
+                    None => Outcome::Copy(flow_details(f), "row"),
+                },
+            };
+        }
+        let Some(t) = self.key_table() else {
+            return Outcome::Say(format!("{where_} has no table for that key"));
+        };
+        let ok = match a {
+            Action::Down => t.move_selection(1),
+            Action::Up => t.move_selection(-1),
+            Action::First => t.select_end(false),
+            Action::Last => t.select_end(true),
+            Action::HalfDown => {
+                let n = t.half_page();
+                t.move_selection(n)
+            }
+            Action::HalfUp => {
+                let n = t.half_page();
+                t.move_selection(-n)
+            }
+            Action::Open => t.open_details(),
+            Action::Filter => {
+                t.focus_search();
+                true
+            }
+            Action::NextMatch | Action::PrevMatch => {
+                if !t.has_filter() {
+                    return Outcome::Say("no filter: / starts one".into());
+                }
+                t.move_selection(if a == Action::NextMatch { 1 } else { -1 })
+            }
+            Action::CopyRow => {
+                return match t.selected_details() {
+                    Some(d) => Outcome::Copy(d, "row"),
+                    None => Outcome::Say("no row selected: j or a click selects one".into()),
+                };
+            }
+            Action::CopyUrl => return Outcome::Say("these rows have no URL".into()),
+            _ => true,
+        };
+        if ok {
+            Outcome::Done
+        } else {
+            Outcome::Say(format!("{where_}: no rows"))
+        }
     }
 
     /// Write the session to `path` as one JSON file (see
@@ -1232,9 +1469,14 @@ impl SessionView {
         let app_title = self.app_title.take();
         let app_package = self.app_package.take();
         let naming = self.naming;
+        let (bars_hidden, relative_time) = (self.bars_hidden, self.relative_time);
+        let secs = self.profile.default_secs();
         *self = SessionView::new(s);
         self.admin = admin;
         self.restart_opts = opts;
+        self.bars_hidden = bars_hidden;
+        self.set_relative_time(relative_time);
+        self.profile.set_default_secs(secs);
         self.tab = Tab::Logs;
         self.app_package = app_package;
         self.set_naming(naming);
@@ -1394,53 +1636,21 @@ impl SessionView {
         self.pump();
         let info = self.session.info();
         let live = self.recorded.is_none() && !self.ended && info.process.pid != 0;
-        self.header(ui, &info);
+        if !self.bars_hidden {
+            self.header(ui, &info);
+        }
         if let Some(e) = &self.action_error {
             ui.label(RichText::new(e).color(Tone::Bad.of(ui)));
         }
-        ui.horizontal_wrapped(|ui| {
-            let mut tabs = Vec::new();
-            // Recordings from before the Overview existed have none.
-            if info.process.pid != 0 && (self.recorded.is_none() || self.has_overview) {
-                tabs.push((Tab::Overview, "Overview".to_string()));
-            }
-            // A proxy-only session watches no process: no connections,
-            // logs or profile can come, so it has only Traffic (and AWS).
-            let proxy_only = info.process.pid == 0;
-            tabs.push((
-                Tab::Traffic,
-                if self.mode == Mode::Full || !self.traffic.is_empty() || proxy_only {
-                    format!("Traffic ({})", self.traffic.len())
-                } else {
-                    "Traffic".to_string()
-                },
-            ));
-            if !proxy_only {
-                tabs.extend([
-                    (
-                        Tab::Connections,
-                        format!("Connections ({})", self.connections.len()),
-                    ),
-                    (Tab::Logs, format!("Logs ({})", self.logs.len())),
-                ]);
-            }
-            if !self.aws.is_empty() || self.tab == Tab::Aws {
-                tabs.push((Tab::Aws, format!("AWS ({})", self.aws.len())));
-            }
-            if !proxy_only {
-                tabs.push((
-                    Tab::Profile,
-                    match self.profile.profile_count() {
-                        0 => "Profile".to_string(),
-                        n => format!("Profile ({n})"),
-                    },
-                ));
-            }
-            for (t, name) in tabs {
-                ui.selectable_value(&mut self.tab, t, name);
-            }
-        });
-        ui.separator();
+        if !self.bars_hidden {
+            let tabs = self.tabs();
+            ui.horizontal_wrapped(|ui| {
+                for (t, name) in tabs {
+                    ui.selectable_value(&mut self.tab, t, name);
+                }
+            });
+            ui.separator();
+        }
         if info.process.pid == 0 && matches!(self.tab, Tab::Connections | Tab::Logs | Tab::Profile)
         {
             self.tab = Tab::Traffic;
@@ -1517,14 +1727,17 @@ fn more_ways(
             ways.push(SessionAction::RestartDecrypting);
         }
         for a in ways {
-            if Some(a) != shown
-                && ui
-                    .small_button(crate::lead::button_label(a))
-                    .on_hover_text(crate::lead::button_hover(a))
-                    .clicked()
+            if Some(a) == shown {
+                continue;
+            }
+            if ui
+                .small_button(crate::lead::button_label(a))
+                .on_hover_text(crate::lead::button_hover(a))
+                .clicked()
             {
                 action = Some(a);
             }
+            crate::lead::command_note(ui, a);
         }
     });
     action

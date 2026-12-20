@@ -142,8 +142,8 @@ pub fn reduced_banner(
             {
                 action = Some(SessionAction::StartTap);
             }
-            if !launched
-                && ui
+            if !launched {
+                if ui
                     .button("Restart under earwig with HTTPS decryption")
                     .on_hover_text(
                         "stop the program and start it again under earwig, through its \
@@ -151,8 +151,10 @@ pub fn reduced_banner(
                          output is read (asks first)",
                     )
                     .clicked()
-            {
-                action = Some(SessionAction::RestartDecrypting);
+                {
+                    action = Some(SessionAction::RestartDecrypting);
+                }
+                crate::lead::command_note(ui, SessionAction::RestartDecrypting);
             }
         });
     });

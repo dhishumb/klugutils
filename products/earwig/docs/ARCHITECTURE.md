@@ -94,6 +94,27 @@ as Pluck so the widgets embed there.
 | `aws`, `aws_ranges`, `services`, `body`, `redact` | naming and reading what was decoded |
 | `inspect`, `restart` | gathering a `ProcessOverview`; planning a restart |
 | `platform/` | every call into libproc, sysctl or a system tool. `macos.rs` and `proc_macos.rs` are real; `other.rs` and `proc_other.rs` are stubs |
+| `config` | the window's `config.toml`: the options and their defaults, the commented template, a line reader that ignores (and names) what it cannot read, and a writer that changes one value and keeps every other byte |
+
+### Keys, help and settings in the window
+
+One table, `earwig-ui/src/keys.rs`, holds every key and `:` command
+with its topic and hint word. The window's key handling (`Action`s fed
+through a two-key `KeyState`), the help (`klug_help::Help`, laid out by
+topic), the hint row (`klug_help::one_line`) and `earwig keys` are all
+built from it, and its tests pin that every binding is in the help under
+its topic, that no sequence shadows another, and the hint rows at 80 and
+120 columns. `earwig/src/app/input.rs` reads the keys before any widget
+(nothing fires while a text box has focus or a popup is open), runs the
+command line and orders `Esc`: the help's filter then the help, the
+command line, then Settings or the table's newest undo (details, filter,
+selection) by when each was opened (`keys::tick`). `app/conf.rs` reads
+`config.toml` at start and again when its size or mtime change (checked
+every 2 s), applies it to the window and to sessions opened after, and
+writes one value at a time. `app/titlebar.rs` is `xx`'s macOS title bar,
+Ermine's approach (full-size content view, transparent bar, hidden title
+and buttons; never in native fullscreen), re-checked every second and a
+no-op without a window.
 
 ## The session model
 
@@ -403,7 +424,8 @@ hints (`overview::deps_text_for(root, exe)`), matching both
 `ProjectNaming {Folder, Package}` (default `Folder`; `as_str`, `parse`,
 `label`), `AppInfo::package` (serde default), `AppInfo::display_title`
 and `ProjectInfo::display_name` / `other_name`. The UI keeps the choice
-in `window.json` (`name_projects_by`).
+in `config.toml` (`project_names`; `window.json`'s `name_projects_by`
+until 0.3.1, read once).
 
 ### Profilers
 

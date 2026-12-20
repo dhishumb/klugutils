@@ -4,6 +4,7 @@
 pub mod app;
 pub mod detach;
 pub mod keys;
+pub mod settings;
 
 /// How a setup line should name this earwig binary: `earwig` when that
 /// is what `$PATH` finds, else the binary's absolute path (e.g. when it

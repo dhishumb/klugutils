@@ -2,31 +2,15 @@
 //! product shares (shared/klug-help), so `earwig keys --json` reads like
 //! every other product's.
 //!
-//! The window is mouse-first: it binds no shortcuts of its own beyond
-//! egui's text editing. What is here is what the code does
-//! (`earwig-ui/src/picker.rs`, `earwig-ui/src/table.rs`); a new binding
-//! gets a row in the same change.
+//! The rows are the window's own key table (`earwig_ui::keys`), the one
+//! the window's keys, its help and its hint row are built from, so what
+//! this prints is what the window does: a new binding is a row there.
 
 use klug_help::Help;
 
-/// The rows, built from what the window does.
+/// The rows, laid out by task as the window's help shows them.
 pub fn help() -> Help {
-    let mut h = Help::new("earwig", "");
-    h.typed("Enter", "in the filter box: open the only app that matches");
-    h.typed(
-        "Enter",
-        "in the run box: start the command under earwig (as Run)",
-    );
-    h.typed("type", "in a table's filter box: keep the rows that match");
-    h.product("Apps", "click", "open the app's session");
-    h.product(
-        "Apps",
-        "⌘-click, ⇧-click",
-        "select without opening (Open N opens them)",
-    );
-    h.product("Tables", "click a header", "sort by it; again to reverse");
-    h.product("Profile", "click a frame", "zoom the flame graph to it");
-    h
+    earwig_ui::keys::help()
 }
 
 /// `earwig keys [query]` as text, `--json` or `--tsv`; `None` when the

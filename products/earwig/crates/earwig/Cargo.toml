@@ -33,6 +33,13 @@ egui.workspace = true
 libc = "0.2.191"
 serde_json.workspace = true
 
+# `xx` hides the macOS title bar the way Ermine does (app/titlebar.rs);
+# the versions winit and eframe already use.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSButton", "NSControl", "NSResponder", "NSView", "NSWindow"] }
+raw-window-handle = "0.6"
+
 [dev-dependencies]
 # The screenshot tour (tests/ui_tour.rs): drives the real app headlessly
 # and renders it with wgpu (Metal on macOS).

@@ -369,7 +369,8 @@ you export.
 | `.../shared-proxy.lock` | empty; held while a shared proxy runs | 0600 |
 | `.../shared-proxy.stop` | a request to stop the shared proxy (pid, start time); removed by it | 0600 |
 | `.../shared-proxy.log` | the background proxy's output (`earwig proxy on`) | 0600 |
-| `.../window.json` | which side-panel groups and tool are folded, whether the shell proxy toggle is on, how projects are named | |
+| `.../window.json` | which side-panel groups and tool are folded, whether the shell proxy toggle is on | |
+| `.../config.toml` | the window's settings (bars, theme, time format, project names, redaction, poll interval, profile length, shell proxy at start); no secrets | the umask's |
 | `${ZDOTDIR:-$HOME}/.zshrc`, `~/.bashrc` | the shell integration block, after install | the file's own mode |
 | `.../helpers/<version>-<hash>/` | the interposer library and the Python agent, written on first launch | 0700 |
 | `$TMPDIR/earwig-<pid>-.../` | one session's unix sockets | 0700, removed with the session |
