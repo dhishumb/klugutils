@@ -14,6 +14,7 @@ pub mod aws;
 pub mod badge;
 pub mod console;
 pub mod copy;
+pub mod detail;
 pub mod helpview;
 pub mod hint;
 pub mod keys;

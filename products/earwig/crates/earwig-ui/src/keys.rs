@@ -45,6 +45,12 @@ pub enum Action {
     /// Copy the row (an HTTP request as curl).
     CopyRow,
     CopyUrl,
+    /// Copy the open Traffic row's response body.
+    CopyResponse,
+    /// The details' pane to the right / left (Headers, Payload, Preview,
+    /// Response, Timing).
+    NextPane,
+    PrevPane,
     NextView,
     PrevView,
     /// View 1-9 of the session (Overview, Traffic, ...).
@@ -142,6 +148,8 @@ pub struct Topic {
 
 /// The tables topic (Traffic, Connections, Logs).
 pub const TOPIC_TABLE: &str = "read a table";
+/// A Traffic row's details panes, as developer tools show a request.
+pub const TOPIC_REQUEST: &str = "read a request";
 pub const TOPIC_VIEWS: &str = "switch views";
 pub const TOPIC_APPS: &str = "find an app";
 pub const TOPIC_RESTART: &str = "restart and capture";
@@ -228,6 +236,50 @@ pub const TOPICS: &[Topic] = &[
                 "select it and open its details; again to close",
             ),
             said("click a header", "sort by it; again to reverse"),
+        ],
+    },
+    Topic {
+        name: TOPIC_REQUEST,
+        rows: &[
+            row(
+                &[
+                    ("h", A::PrevPane, "previous pane"),
+                    ("l", A::NextPane, "next pane"),
+                ],
+                "the details' pane to the left / right: Headers, Payload, Preview, Response, \
+                 Timing (opens the details when closed)",
+                "pane",
+            ),
+            said(
+                "click a pane",
+                "show it; it stays chosen as you move between rows",
+            ),
+            said(
+                "Headers",
+                "General (URL, method, status, addresses), the response's headers, the request's",
+            ),
+            said(
+                "Payload",
+                "the query string and the request body (a form or JSON parsed; view source for \
+                 the text as sent)",
+            ),
+            said(
+                "Preview",
+                "the response rendered: JSON as a tree (click an arrow to fold), text as text",
+            ),
+            said(
+                "Response",
+                "the response body as earwig kept it, with its size and whether it was cut",
+            ),
+            said(
+                "Timing",
+                "the times earwig saw: waiting for the response, download, total",
+            ),
+            row(
+                &[("yr", A::CopyResponse, "response body")],
+                "copy the response body as earwig kept it (redacted values stay redacted)",
+                "",
+            ),
         ],
     },
     Topic {
@@ -358,6 +410,7 @@ pub const PREFIXES: &[(char, &str)] = &[('g', "go"), ('y', "copy"), ('x', "windo
 const NORMAL_HINT: &[Hinted] = &[
     Hinted::Row(TOPIC_TABLE, A::Down),
     Hinted::Row(TOPIC_TABLE, A::Open),
+    Hinted::Row(TOPIC_REQUEST, A::NextPane),
     Hinted::Row(TOPIC_TABLE, A::Filter),
     Hinted::Row(TOPIC_TABLE, A::NextMatch),
     Hinted::Prefix('g'),
@@ -662,14 +715,14 @@ mod tests {
         assert_eq!(
             rows(None, 120),
             [
-                "j/k move  Enter/o open  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings  ? keys"
+                "j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings  ? keys"
             ]
         );
         assert_eq!(
             rows(None, 80),
             [
-                "j/k move  Enter/o open  / filter  n/N match  g +go  y +copy  ... 1/2  ? keys",
-                "x +window  : command  ⌘, settings  ... 2/2  ? keys",
+                "j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  ... 1/2  ? keys",
+                "y +copy  x +window  : command  ⌘, settings  ... 2/2  ? keys",
             ]
         );
         for w in [80, 120] {
@@ -677,7 +730,10 @@ mod tests {
                 rows(Some('g'), w),
                 ["g first row  t next view  T previous view  Esc cancel"]
             );
-            assert_eq!(rows(Some('y'), w), ["y row (as curl)  u URL  Esc cancel"]);
+            assert_eq!(
+                rows(Some('y'), w),
+                ["y row (as curl)  u URL  r response body  Esc cancel"]
+            );
             assert_eq!(rows(Some('x'), w), ["x title+tab bars  Esc cancel"]);
         }
         // Every prefix the table has is named, and has a hint.

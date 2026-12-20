@@ -552,7 +552,10 @@ fn the_hint_row_shows_the_pinned_rows_at_two_widths() {
                 a.value().or_else(|| a.label()).unwrap_or_default()
             })
             .expect("the hint row");
-        assert!(row.starts_with("j/k move  Enter/o open  / filter"), "{row}");
+        assert!(
+            row.starts_with("j/k move  Enter/o open  h/l pane  / filter"),
+            "{row}"
+        );
         if pages == 1 {
             assert!(row.contains("x +window  : command  ⌘, settings"), "{row}");
         } else {
@@ -569,7 +572,10 @@ fn the_hint_row_shows_the_pinned_rows_at_two_widths() {
         assert!(has_label_containing(&h, "Esc cancel"));
         press(&mut h, Key::Escape);
         typ(&mut h, "y");
-        assert!(has_label_containing(&h, "y row (as curl)  u URL"));
+        assert!(has_label_containing(
+            &h,
+            "y row (as curl)  u URL  r response body"
+        ));
         press(&mut h, Key::Escape);
         typ(&mut h, "x");
         assert!(has_label_containing(&h, "x title+tab bars"));

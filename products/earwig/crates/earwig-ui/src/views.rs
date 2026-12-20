@@ -436,7 +436,7 @@ pub fn flows_table() -> TableView<Flow> {
             widths: FLOW_WIDTHS.to_vec(),
             color: flow_tone,
             details: flow_details,
-            details_height: 260.0,
+            details_height: 340.0,
             noun: "flows",
             streaming: true,
         },
@@ -653,6 +653,9 @@ pub struct SessionView {
     bars_hidden: bool,
     /// The tables' Time column as `12s ago`.
     relative_time: bool,
+    /// The open Traffic row's panes (Headers, Payload, ...): built for
+    /// that row only, let go when it closes.
+    detail: crate::detail::FlowDetail,
 }
 
 /// Which table a tab shows, for the keys.
@@ -760,6 +763,7 @@ impl SessionView {
             swept_ms: 0,
             bars_hidden: false,
             relative_time: false,
+            detail: crate::detail::FlowDetail::default(),
         };
         if v.recorded.is_some() {
             v.set_recorded();
@@ -785,6 +789,49 @@ impl SessionView {
     #[doc(hidden)]
     pub fn traffic_table_mut(&mut self) -> &mut TableView<Flow> {
         &mut self.traffic
+    }
+
+    /// The Traffic details' pane shown (Headers, Payload, ...).
+    pub fn detail_tab(&self) -> crate::detail::DetailTab {
+        self.detail.tab
+    }
+
+    pub fn set_detail_tab(&mut self, t: crate::detail::DetailTab) {
+        self.detail.tab = t;
+    }
+
+    /// The row whose panes are held, and roughly the bytes they hold
+    /// (tests of the bound: nothing for a row that is not open).
+    #[doc(hidden)]
+    pub fn detail_held(&self) -> (Option<u64>, usize) {
+        (self.detail.holds(), self.detail.weight())
+    }
+
+    /// The Traffic table, its open row's details drawn as panes.
+    fn show_traffic(&mut self, ui: &mut Ui) {
+        let detail = &mut self.detail;
+        self.traffic.show_with(
+            ui,
+            "traffic",
+            Some(&mut |ui: &mut Ui, f: &Flow| detail.show(ui, f)),
+        );
+        self.release_detail();
+    }
+
+    /// Let go of the panes' contents when their row is no longer open
+    /// (closed, another row selected, or let go by the table).
+    fn release_detail(&mut self) {
+        let Some(held) = self.detail.holds() else {
+            return;
+        };
+        let open = self
+            .traffic
+            .selected_row()
+            .filter(|_| self.traffic.details_open())
+            .map(|f| f.id);
+        if open != Some(held) {
+            self.detail.release();
+        }
     }
 
     /// The session's HTTPS proxy status, when it has one.
@@ -926,6 +973,9 @@ impl SessionView {
         match self.tab {
             Tab::Profile => crate::keys::TOPIC_PROFILE,
             Tab::Overview => crate::keys::TOPIC_RESTART,
+            _ if self.shown_table() == Some(Shown::Traffic) && self.traffic.details_open() => {
+                crate::keys::TOPIC_REQUEST
+            }
             _ if self.shown_table().is_some() => crate::keys::TOPIC_TABLE,
             _ => crate::keys::TOPIC_VIEWS,
         }
@@ -1001,9 +1051,39 @@ impl SessionView {
     /// the tab shows.
     pub fn table_key(&mut self, a: Action) -> Outcome {
         let where_ = self.tab_name();
-        if matches!(a, Action::CopyRow | Action::CopyUrl)
-            && self.shown_table() == Some(Shown::Traffic)
-        {
+        let traffic = self.shown_table() == Some(Shown::Traffic);
+        match a {
+            Action::NextPane | Action::PrevPane if traffic => {
+                if !self.traffic.details_open() && !self.traffic.open_details() {
+                    return Outcome::Say(format!("{where_}: no rows"));
+                }
+                self.detail.tab = if a == Action::NextPane {
+                    self.detail.tab.next()
+                } else {
+                    self.detail.tab.prev()
+                };
+                return Outcome::Done;
+            }
+            Action::NextPane | Action::PrevPane => {
+                return Outcome::Say(format!("{where_}: only a Traffic row's details have panes"));
+            }
+            Action::CopyResponse if traffic => {
+                let Some(f) = self.traffic.selected_row() else {
+                    return Outcome::Say("no row selected: j or a click selects one".into());
+                };
+                // Built for this row now (and let go when it closes, as
+                // the panes' are).
+                return match self.detail.built(f).response_text() {
+                    Ok(t) => Outcome::Copy(t, "response body"),
+                    Err(why) => Outcome::Say(why),
+                };
+            }
+            Action::CopyResponse => {
+                return Outcome::Say(format!("{where_}: these rows have no response body"));
+            }
+            _ => {}
+        }
+        if matches!(a, Action::CopyRow | Action::CopyUrl) && traffic {
             let Some(f) = self.traffic.selected_row() else {
                 return Outcome::Say("no row selected: j or a click selects one".into());
             };
@@ -1177,6 +1257,9 @@ impl SessionView {
         if now.saturating_sub(self.swept_ms) >= earwig_core::aging::SWEEP_EVERY_MS {
             self.expire_unused(now);
         }
+        // Also while the Traffic view is not shown: the row may have
+        // closed (Esc) or been let go since.
+        self.release_detail();
         // Bounded per frame so a flood of log lines cannot stall the UI.
         for _ in 0..20_000 {
             let Ok(env) = self.events.try_recv() else {
@@ -1570,7 +1653,7 @@ impl SessionView {
             crate::lead::in_process_line(ui, s);
         }
         match self.mode {
-            Mode::Full => self.traffic.show(ui, "traffic"),
+            Mode::Full => self.show_traffic(ui),
             // Without capture, the proxy's decrypted flows are the
             // traffic.
             Mode::Reduced if self.proxy.is_some() && !in_process => {
@@ -1581,7 +1664,7 @@ impl SessionView {
                     )
                     .color(Tone::Warn.of(ui)),
                 );
-                self.traffic.show(ui, "traffic");
+                self.show_traffic(ui);
             }
             // Requests are read inside the app: they are the traffic.
             Mode::Reduced if in_process => {
@@ -1593,7 +1676,7 @@ impl SessionView {
                          they happen.",
                     );
                 } else {
-                    self.traffic.show(ui, "traffic");
+                    self.show_traffic(ui);
                 }
             }
             Mode::Reduced => {
@@ -1626,7 +1709,7 @@ impl SessionView {
                 if self.traffic.is_empty() || self.show_polled {
                     self.polled.show(ui, "traffic-polled");
                 } else {
-                    self.traffic.show(ui, "traffic");
+                    self.show_traffic(ui);
                 }
             }
         }

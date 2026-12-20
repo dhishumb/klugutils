@@ -420,7 +420,11 @@ impl Tracker {
     }
 
     /// Add sockets found by an on-demand lookup (a new connection seen by
-    /// capture). Nothing is closed.
+    /// capture). Nothing is closed. No reverse lookup is made here (this
+    /// runs on the capture thread), but an address whose name needs none
+    /// (loopback: `localhost`) is named at once, as polling names it: the
+    /// first row of a connection capture learnt of is not left nameless
+    /// until the next poll.
     pub(crate) fn learn(
         &mut self,
         sockets: &[NettopSocket],
@@ -428,7 +432,8 @@ impl Tracker {
         mut process_name: impl FnMut(u32) -> String,
     ) -> Vec<Connection> {
         self.note_listeners(sockets, false);
-        self.apply(sockets, now, &|_| None, &mut process_name).0
+        self.apply(sockets, now, &crate::dns::local_name, &mut process_name)
+            .0
     }
 
     /// Mark everything closed (the process ended or the session stopped).
@@ -1120,5 +1125,28 @@ mod tests {
         let (o, _) = t.attribute(Protocol::Tcp, b.local, b.remote, true, 3);
         assert_eq!(o.unwrap().direction, Direction::Outbound);
         assert_eq!(t.open.len(), 2);
+    }
+
+    /// A connection capture learns of before any poll has seen it: a
+    /// loopback peer is `localhost` in its first row, as polling would
+    /// name it (the first row used to have no host until the next poll).
+    #[test]
+    fn learn_names_a_loopback_peer_at_once() {
+        let mut t = Tracker::new(None);
+        let local = sock(
+            "127.0.0.1:50003",
+            "127.0.0.1:8080",
+            ConnState::SynSent,
+            None,
+        );
+        let remote = sock("10.0.0.2:50004", "10.1.2.3:443", ConnState::SynSent, None);
+        let c = t.learn(&[local, remote], 1, name);
+        assert_eq!(c.len(), 2);
+        let lo = c.iter().find(|c| c.remote.port() == 8080).unwrap();
+        assert_eq!(lo.host.as_deref(), Some("localhost"));
+        assert_eq!(lo.host_source, Some(HostSource::ReverseDns));
+        // No lookup is made for anything else here: that is the poll's.
+        let far = c.iter().find(|c| c.remote.port() == 443).unwrap();
+        assert_eq!(far.host, None);
     }
 }

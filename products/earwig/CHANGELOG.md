@@ -10,6 +10,17 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+### Added
+
+- **A Traffic row's details as developer tools show a request**: panes Headers (General, the response's headers and trailers, the request's), Payload (query string and request body: a form as a table, JSON as a tree, `view source` for the text as sent), Preview (JSON as a foldable tree, HTML and text as text, an image named with its size), Response (the body as kept, its size, chunked, cut at the capture size) and Timing (waiting, download, total: only the times earwig has). `h` / `l` move between panes; `yr` copies the response body. A part earwig does not have says why (bodies let go by the memory budget, not decrypted, from an access log, no response yet). Credentials stay redacted in every pane and copy. The help has a new topic, "read a request".
+
+### Fixed
+
+- **A connection packet capture learns of before a poll names a loopback peer `localhost` at once**, as polling does; its first row had no host until the next poll (and `session::tests::attach_sees_connections_and_log_file` failed whenever capture was on).
+- **Indenting a JSON body nested thousands deep no longer grows without bound**: indentation stops at 32 levels (16 KB of `[` was a quarter of a gigabyte of spaces).
+
 ## [0.4.0] - 2026-12-19
 
 ### Added

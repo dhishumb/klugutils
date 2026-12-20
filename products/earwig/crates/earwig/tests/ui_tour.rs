@@ -901,13 +901,15 @@ fn session_scenes(p: &mut Pass) {
     p.columns_reachable(&mut h, "Traffic", &traffic_cols);
     click_row(&mut h, |t| t == "GET /api/orders/1042");
     p.check(
-        "clicking an HTTP row opens the details pane with request and response",
-        has_label_containing(&h, "── request ──") && has_label_containing(&h, "── response"),
+        "clicking an HTTP row opens the details on Headers: General, response, request",
+        has_label(&h, "General")
+            && has_label_containing(&h, "Response Headers")
+            && has_label_containing(&h, "Request Headers"),
     );
     p.shot(&mut h, "07-traffic-http-selected");
     p.check(
         "the details pane starts inside the window",
-        h.get_by_label_contains("── request ──").rect().top() < p.size.y - 40.0,
+        h.get_by_label("General").rect().top() < p.size.y - 40.0,
     );
     click_row(&mut h, |t| t == "GET /api/orders/1042");
 
@@ -923,14 +925,19 @@ fn session_scenes(p: &mut Pass) {
         found == 3,
     );
     click_row(&mut h, |t| t == "gRPC inventory.v1.Inventory/Reserve");
-    let d = label_of(&h.get_by_label_contains("── gRPC inventory.v1.Inventory/Reserve"));
     p.check(
-        "a gRPC row shows the call, its status and the schema-less protobuf messages",
-        d.contains("status: 0 OK")
-            && d.contains("schema-less protobuf")
-            && d.contains("\"TEA-GREEN-250\"")
-            && d.contains("HTTP/2 stream 1"),
+        "a gRPC row's Headers show its status and stream",
+        has_label(&h, "gRPC Status")
+            && has_label(&h, "0 OK")
+            && has_label_containing(&h, "HTTP/2 stream 1"),
     );
+    click(&mut h, "Payload");
+    p.check(
+        "its Payload shows the request messages, decoded without the .proto",
+        has_label_containing(&h, "Decoded without the .proto")
+            && has_label_containing(&h, "\"TEA-GREEN-250\""),
+    );
+    click(&mut h, "Headers");
     p.check(
         "the failed gRPC call's status reads NOT_FOUND in its row",
         has_label(&h, "NOT_FOUND"),
@@ -940,7 +947,8 @@ fn session_scenes(p: &mut Pass) {
     p.check(
         "an HTTP/2 row shows its stream and pseudo-headers",
         has_label_containing(&h, "HTTP/2 stream 5")
-            && has_label_containing(&h, ":authority: inventory.internal:50051"),
+            && has_label(&h, ":authority")
+            && has_label(&h, "inventory.internal:50051"),
     );
     p.shot(&mut h, "07c-traffic-h2-selected");
     click_row(&mut h, |t| t == "GET /healthz?verbose=1");
@@ -1236,16 +1244,24 @@ fn session_scenes(p: &mut Pass) {
     );
     p.shot(&mut h, "21b-traffic-proxy");
     click_row(&mut h, |t| t == "POST /");
-    let d = label_of(&h.get_by_label_contains("── request ──"));
     p.check(
         "a decrypted flow says so and shows credentials redacted",
-        d.contains("decrypted by earwig's HTTPS proxy")
-            && d.contains(
-                "Authorization: AWS4-HMAC-SHA256 Credential=[redacted, 18 chars]/20261218/us-east-1/sts/aws4_request"
+        has_label(&h, "earwig's HTTPS proxy (decrypted)")
+            && has_label_containing(
+                &h,
+                "AWS4-HMAC-SHA256 Credential=[redacted, 18 chars]/20261218/us-east-1/sts/aws4_request",
             )
-            && d.contains("X-Amz-Security-Token: [redacted")
-            && !d.contains("ASIAEXAMPLE")
-            && !d.contains("Signature=5d672d79"),
+            && {
+                // The token's value, in its row of the headers grid.
+                let name = h.get_by_label("X-Amz-Security-Token").rect();
+                h.query_all_by_label_contains("[redacted").any(|v| {
+                    v.rect().left() > name.right()
+                        && (v.rect().center().y - name.center().y).abs() < 4.0
+                        && label_of(&v).starts_with("[redacted")
+                })
+            }
+            && !has_label_containing(&h, "ASIAEXAMPLE")
+            && !has_label_containing(&h, "Signature=5d672d79"),
     );
     p.shot(&mut h, "21c-traffic-decrypted-selected");
     click_row(&mut h, |t| t == "POST /");

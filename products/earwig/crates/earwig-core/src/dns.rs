@@ -51,6 +51,14 @@ impl Cache {
     }
 }
 
+/// The name an address has without asking anyone: `localhost` for a
+/// loopback address. Used wherever a connection is named, including
+/// where no lookup may be made (a connection capture has just learnt
+/// of), so a loopback peer is named the same way on every path.
+pub(crate) fn local_name(ip: IpAddr) -> Option<String> {
+    ip.is_loopback().then(|| "localhost".to_string())
+}
+
 pub(crate) struct Resolver {
     cache: Arc<Mutex<Cache>>,
     tx: Sender<IpAddr>,
@@ -83,8 +91,8 @@ impl Resolver {
         if ip.is_unspecified() {
             return None;
         }
-        if ip.is_loopback() {
-            return Some("localhost".into());
+        if let Some(name) = local_name(ip) {
+            return Some(name);
         }
         let Ok(mut c) = self.cache.lock() else {
             return None;

@@ -215,6 +215,10 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The deepest level [`pretty_json`] indents; deeper levels are written
+/// at this one.
+pub const MAX_INDENT: usize = 32;
+
 /// Indent JSON for reading, tolerating what a bounded preview does to it:
 /// cut off at the end, or several documents one per line (NDJSON, whose
 /// lines are kept one per line). Strings are copied as they are. `None`
@@ -235,9 +239,12 @@ pub fn pretty_json(text: &str) -> Option<String> {
     let mut in_str = false;
     let mut escaped = false;
     let mut chars = t.chars().peekable();
+    // Indentation stops growing past MAX_INDENT levels: a body of
+    // brackets nested thousands deep would otherwise indent quadratically
+    // (16 KB of `[` is a quarter of a gigabyte of spaces).
     let newline = |out: &mut String, depth: usize| {
         out.push('\n');
-        for _ in 0..depth {
+        for _ in 0..depth.min(MAX_INDENT) {
             out.push_str("  ");
         }
     };
@@ -291,6 +298,25 @@ pub fn pretty_json(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_nesting_indents_no_further_than_max_indent() {
+        let deep = format!("{}{}", "[".repeat(16 * 1024), "]".repeat(16 * 1024));
+        let out = pretty_json(&deep).unwrap();
+        // Linear in the input: each bracket on its own line, at most
+        // MAX_INDENT levels of two spaces.
+        assert!(
+            out.len() <= deep.len() * (2 + 2 * MAX_INDENT),
+            "{} bytes",
+            out.len()
+        );
+        assert!(out.lines().all(|l| l.len() <= 2 * MAX_INDENT + 2)); // `[]` innermost
+        // Ordinary JSON reads as before.
+        assert_eq!(
+            pretty_json("{\"a\":[1]}").unwrap(),
+            "{\n  \"a\": [\n    1\n  ]\n}"
+        );
+    }
 
     /// One event-stream frame, as AWS encodes it.
     pub(crate) fn frame(headers: &[(&str, &str)], payload: &[u8]) -> Vec<u8> {

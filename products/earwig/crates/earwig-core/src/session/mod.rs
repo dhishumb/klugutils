@@ -1139,6 +1139,10 @@ mod tests {
                 _ => None,
             })
             .collect();
+        // The first row of the outbound side, whichever path made it:
+        // polling, or (with packet capture) the lookup capture makes when
+        // it sees the connection open before any poll has. Both name a
+        // loopback peer at once, without a lookup (`dns::local_name`).
         let out = conns
             .iter()
             .find(|c| c.remote == addr)

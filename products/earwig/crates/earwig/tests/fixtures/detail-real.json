@@ -1,0 +1,661 @@
+{
+  "format": "earwig-session",
+  "schema": 1,
+  "exported_ms": 1797730148053,
+  "info": {
+    "session": "37161-1797730147757",
+    "process": {
+      "pid": 37161,
+      "name": "python3.13",
+      "command": "python3 app.py",
+      "path": null
+    },
+    "launched": true,
+    "capabilities": {
+      "mode": "full",
+      "features": [
+        {
+          "feature": "connections",
+          "available": true,
+          "detail": "per-process socket polling via nettop",
+          "fix": null
+        },
+        {
+          "feature": "byte_counts",
+          "available": true,
+          "detail": "per-socket counters from nettop",
+          "fix": null
+        },
+        {
+          "feature": "reverse_dns",
+          "available": true,
+          "detail": "remote IPs named by reverse DNS when nothing better is known",
+          "fix": null
+        },
+        {
+          "feature": "log_files",
+          "available": true,
+          "detail": "log-like files the process has open are tailed",
+          "fix": null
+        },
+        {
+          "feature": "unified_log",
+          "available": true,
+          "detail": "log stream --process <pid> when the process has no log files",
+          "fix": null
+        },
+        {
+          "feature": "process_output",
+          "available": true,
+          "detail": "captured for processes started with `earwig run`",
+          "fix": null
+        },
+        {
+          "feature": "packet_capture",
+          "available": true,
+          "detail": "libpcap on lo0 and the default interface; packets attributed to the process by its sockets",
+          "fix": null
+        },
+        {
+          "feature": "tls_sni",
+          "available": true,
+          "detail": "hostnames from TLS ClientHello SNI, HTTP Host headers and sniffed DNS answers",
+          "fix": null
+        },
+        {
+          "feature": "http_decode",
+          "available": true,
+          "detail": "plaintext HTTP/1.x requests and responses (headers, status, sizes, timing, body preview)",
+          "fix": null
+        },
+        {
+          "feature": "in_process_traffic",
+          "available": true,
+          "detail": "for programs started or restarted under earwig: requests and responses on the app's own ports and its plain-HTTP calls, read inside the program (DYLD_INSERT_LIBRARIES); no root. macOS-protected programs (/usr/bin, /bin/sh) and hardened-runtime programs ignore it; HTTPS stays encrypted (use the proxy)",
+          "fix": null
+        },
+        {
+          "feature": "https_proxy",
+          "available": true,
+          "detail": "opt-in local proxy on 127.0.0.1: `earwig run --proxy -- <cmd>` gives only that program proxy and CA variables (system trust is never changed); attached processes cannot be redirected; pinned hosts are reported and can be passed through",
+          "fix": null
+        },
+        {
+          "feature": "http2_decode",
+          "available": true,
+          "detail": "HTTP/2 streams (HPACK headers, trailers, body preview, resets), one row per stream: cleartext (h2c) from packet capture, and HTTPS launched with `earwig run --proxy`",
+          "fix": null
+        },
+        {
+          "feature": "grpc_decode",
+          "available": true,
+          "detail": "gRPC service/method, status, message counts and sizes, best-effort schema-less protobuf view: cleartext (h2c) from packet capture, and HTTPS launched with `earwig run --proxy`",
+          "fix": null
+        },
+        {
+          "feature": "profiling",
+          "available": true,
+          "detail": "sampled with /usr/bin/sample: stack snapshots every 1 ms (statistics, not exact tracing); processes you own, best with debug info or a dSYM",
+          "fix": null
+        },
+        {
+          "feature": "heap",
+          "available": true,
+          "detail": "heap and vmmap --summary polled while heap polling is on (each poll pauses the target briefly)",
+          "fix": null
+        },
+        {
+          "feature": "leaks",
+          "available": true,
+          "detail": "leaks, on demand; allocation stacks when the process runs with MallocStackLogging",
+          "fix": null
+        },
+        {
+          "feature": "allocation_sites",
+          "available": true,
+          "detail": "malloc_history call trees, for processes started with `earwig run --malloc-stacks` (MallocStackLogging, which slows the process)",
+          "fix": null
+        },
+        {
+          "feature": "node_profiling",
+          "available": true,
+          "detail": "JavaScript CPU profile and JS heap over the inspector protocol, when node runs with --inspect (`earwig run --node-inspect` adds it); otherwise node is sampled natively",
+          "fix": null
+        },
+        {
+          "feature": "python_profiling",
+          "available": true,
+          "detail": "Python functions (sampled Python stacks) and memory (tracemalloc) for Python programs started or restarted under earwig, through earwig's agent (standard library only, Python 3.8+); a Python process earwig did not start is sampled natively (interpreter frames) until you restart it under earwig",
+          "fix": null
+        }
+      ],
+      "summary": "full mode: packet capture on"
+    },
+    "earwig_version": "0.4.0"
+  },
+  "connections": [],
+  "flows": [
+    {
+      "id": 1,
+      "connection_id": 1,
+      "ts_ms": 1797730148051,
+      "protocol": "tcp",
+      "local": "127.0.0.1:51362",
+      "remote": "127.0.0.1:51363",
+      "direction": "inbound",
+      "bytes": 606,
+      "packets": 0,
+      "sni": null,
+      "http": {
+        "is_request": true,
+        "method": "GET",
+        "path": "/api/orders?status=open&access_token=[redacted, 14 chars]&limit=50",
+        "status": null,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Host",
+            "localhost"
+          ],
+          [
+            "Authorization",
+            "Bearer [redacted, 15 chars]"
+          ],
+          [
+            "Accept",
+            "application/json"
+          ],
+          [
+            "User-Agent",
+            "shop-web/2.3"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 0,
+        "ts_ms": 1797730148051,
+        "head_bytes": 204,
+        "chunked": false,
+        "body_preview": null,
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": true
+      },
+      "preview": null,
+      "kind": "http",
+      "pid": 37161,
+      "host": null,
+      "service": null,
+      "bytes_in": 204,
+      "bytes_out": 402,
+      "end_ms": 1797730148051,
+      "response": {
+        "is_request": false,
+        "method": null,
+        "path": null,
+        "status": 200,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Server",
+            "BaseHTTP/0.6 Python/3.13.5"
+          ],
+          [
+            "Date",
+            "Sun, 20 Dec 2026 01:29:08 GMT"
+          ],
+          [
+            "Content-Type",
+            "application/json"
+          ],
+          [
+            "Cache-Control",
+            "no-store"
+          ],
+          [
+            "Content-Length",
+            "213"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 213,
+        "ts_ms": 1797730148051,
+        "head_bytes": 189,
+        "chunked": false,
+        "body_preview": "{\"orders\": [{\"id\": 1042, \"status\": \"open\", \"total\": \"129.00\", \"lines\": [{\"sku\": \"TEA-GREEN-250\", \"qty\": 2}]}, {\"id\": 1043, \"status\": \"open\", \"total\": \"18.50\", \"lines\": []}], \"token\": \"[redacted, 13 chars]\", \"next\": null}",
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": true
+      },
+      "alpn": [],
+      "note": null,
+      "stream_id": null,
+      "grpc": null,
+      "proxied": false,
+      "decrypted": false,
+      "process": null,
+      "in_process": true
+    },
+    {
+      "id": 2,
+      "connection_id": 2,
+      "ts_ms": 1797730148051,
+      "protocol": "tcp",
+      "local": "127.0.0.1:51362",
+      "remote": "127.0.0.1:51364",
+      "direction": "inbound",
+      "bytes": 401,
+      "packets": 0,
+      "sni": null,
+      "http": {
+        "is_request": true,
+        "method": "POST",
+        "path": "/login?next=%2Faccount",
+        "status": null,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Host",
+            "localhost"
+          ],
+          [
+            "Content-Type",
+            "application/x-www-form-urlencoded"
+          ],
+          [
+            "Content-Length",
+            "51"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 51,
+        "ts_ms": 1797730148051,
+        "head_bytes": 145,
+        "chunked": false,
+        "body_preview": "user=ada+lovelace&password=[redacted, 13 chars]&remember=1",
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": true
+      },
+      "preview": null,
+      "kind": "http",
+      "pid": 37161,
+      "host": null,
+      "service": null,
+      "bytes_in": 196,
+      "bytes_out": 205,
+      "end_ms": 1797730148051,
+      "response": {
+        "is_request": false,
+        "method": null,
+        "path": null,
+        "status": 303,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Server",
+            "BaseHTTP/0.6 Python/3.13.5"
+          ],
+          [
+            "Date",
+            "Sun, 20 Dec 2026 01:29:08 GMT"
+          ],
+          [
+            "Location",
+            "/home"
+          ],
+          [
+            "Set-Cookie",
+            "sid=[redacted, 15 chars]; Path=/; HttpOnly"
+          ],
+          [
+            "Content-Length",
+            "0"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 0,
+        "ts_ms": 1797730148051,
+        "head_bytes": 205,
+        "chunked": false,
+        "body_preview": null,
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": true
+      },
+      "alpn": [],
+      "note": null,
+      "stream_id": null,
+      "grpc": null,
+      "proxied": false,
+      "decrypted": false,
+      "process": null,
+      "in_process": true
+    },
+    {
+      "id": 3,
+      "connection_id": 3,
+      "ts_ms": 1797730148052,
+      "protocol": "tcp",
+      "local": "127.0.0.1:51362",
+      "remote": "127.0.0.1:51365",
+      "direction": "inbound",
+      "bytes": 2063,
+      "packets": 0,
+      "sni": null,
+      "http": {
+        "is_request": true,
+        "method": "GET",
+        "path": "/logo.png",
+        "status": null,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Host",
+            "localhost"
+          ],
+          [
+            "Accept",
+            "image/*"
+          ],
+          [
+            "Cookie",
+            "sid=[redacted, 15 chars]"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 0,
+        "ts_ms": 1797730148052,
+        "head_bytes": 108,
+        "chunked": false,
+        "body_preview": null,
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": true
+      },
+      "preview": null,
+      "kind": "http",
+      "pid": 37161,
+      "host": null,
+      "service": null,
+      "bytes_in": 108,
+      "bytes_out": 1955,
+      "end_ms": 1797730148052,
+      "response": {
+        "is_request": false,
+        "method": null,
+        "path": null,
+        "status": 200,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Server",
+            "BaseHTTP/0.6 Python/3.13.5"
+          ],
+          [
+            "Date",
+            "Sun, 20 Dec 2026 01:29:08 GMT"
+          ],
+          [
+            "Content-Type",
+            "image/png"
+          ],
+          [
+            "Content-Length",
+            "1797"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 1797,
+        "ts_ms": 1797730148052,
+        "head_bytes": 158,
+        "chunked": false,
+        "body_preview": "�PNG\r\n·\n···\rIHDR··· ··· ·····�·��···�IDATx�\r�··�0·��,·�p··�a8··��p�3·�0··�a8·��{�·ܮ��;���c�··s��P·K�ڡ;L��p·�c�··�c�8:Ύ�#u��qw<·��u�·_G���=C��3����G����g��=����·߳���س�·=g�ՓzrO�{����zޞ��··��00·L·b`·�·j`·X·�·�·n�·l·a ·�·��9p\r��<P·�g�·��w�·��H?2��#ӈ·�G�·YF�·=bF�·�#�H·�#��1r�\\#i$���{�·�#m�·��·0�O··��4!&�\t9�&��uBO�\t;�&��6·&��>qL�·�D��·e�x&�D�x'��··z� ··�@·f�·(�\"X·Z`·V�·^�\t� \nv�!8·� \t��·n�#��&x·��·3��03�L3bf��3jf�Yg􌙱3n��l3a&��3��9sͤ�<Sf�g�δ�w�����·�Q2I�d�H��,�U�%Fb%N�%�$H�d�·�SrI�$K��<�*i�W��·��·�bTL\n��·R�·�bUh�QX�SxŦ·���·��T\\��Ȋ��·��*��U|�·,�·�¸0-��yA.��ea]�·f�.�·��-����/··�µ�·�BY�·����·ޅo�·+�ʰ2�L+be^�+jeYYW�Y�+nůl+a%��+�ʹr����RV�g����w�[����·�Q3i�f�H��,�U�5Fc5N�5�&h�f�·�Ssi�&k���<��i�W��·`�\r�a4L·a�\rҠ·�a5h�1X�3x�f·�h�\r��4\\�dȆb�\r��·��5|�·Xz�`·-�EXf��(�bY-�b,��,޲Y�%Zv�a9-�%Y��Xn�c��fy-��·��18F��·��!·ʱ8V�v·�u8�wl�����q8N��H��(���8��9^������·��3y�g�H��,�գ=�c=��=�'x�g�·��sy�'{���<��i����·��o··�ƴ!6�\r��6��uCo�\r��6�ƶ·6�ƾql�·�F��·e��x6�F�x7��··��···S@·�·��·X·:`·6�·>�·B ·��·8·W ·r�·��·��·x·_�·�>2D��··�9\"#*�Dֈ�������l�·��=rD��·I�·)�;�Dj�E��·��N�3�;ӎؙw��Yv�·�cv���;�N؉;�αs�\\;i'{�٩;m����·p�···��t ·�·y�·���@·�·{�·��v··��~p·�·�A:�·��>x·�A;x·��·��'��x2����D����d=�'�Ğ�··����x��·'��u�N�I9�O��z�Nޓ��··��p1^L·�b��·�b�X/􅹰·��_l·�\"^�·��yq]��|Q.��^�����A�O·�11%DbNȄJ,�5�·&a·.�·[\"$bbO·�3q%R\"'J�N<��h�7�·��3Cf�L·��32�2Kf���،��̖\t���3G��\\��ə��3O�fZ��|�··��P··SA·�,��RX·�`\n��\n��·B!·��Q8·W!·r�·��S��Vx·_�·7��p3�L7�f��7�f�Yo􍹱7���l7�&��7��ysݤ�|Sn��޴�����C�0<�·Ӄx�·�zX·�·�`·�{�·�Cx�·���p>\\·�!?����y�·��}��·P�+Ce�L·Q�+��*Ke�芩؊���V\t�X�+G�\\�TɕR�+O�VZ�|�·4���··SC4�l���X·�a·��·��5B#6���8·W#5r�4��Ө��x·_�·/���2�L/�e~�/�eyY_�y�/�ſl/�%��/���r����R^�祾����{��G�1|�·Ӈ��?��X>�·�a>���·�G��·���q~\\·�#·������·����>~�6·�o��V····IEND�B`�",
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": false
+      },
+      "alpn": [],
+      "note": null,
+      "stream_id": null,
+      "grpc": null,
+      "proxied": false,
+      "decrypted": false,
+      "process": null,
+      "in_process": true
+    },
+    {
+      "id": 4,
+      "connection_id": 4,
+      "ts_ms": 1797730148052,
+      "protocol": "tcp",
+      "local": "127.0.0.1:51362",
+      "remote": "127.0.0.1:51366",
+      "direction": "inbound",
+      "bytes": 49361,
+      "packets": 0,
+      "sni": null,
+      "http": {
+        "is_request": true,
+        "method": "GET",
+        "path": "/api/items",
+        "status": null,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Host",
+            "localhost"
+          ],
+          [
+            "Accept",
+            "application/json"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 0,
+        "ts_ms": 1797730148052,
+        "head_bytes": 89,
+        "chunked": false,
+        "body_preview": null,
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": false
+      },
+      "preview": null,
+      "kind": "http",
+      "pid": 37161,
+      "host": null,
+      "service": null,
+      "bytes_in": 89,
+      "bytes_out": 49272,
+      "end_ms": 1797730148052,
+      "response": {
+        "is_request": false,
+        "method": null,
+        "path": null,
+        "status": 200,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Server",
+            "BaseHTTP/0.6 Python/3.13.5"
+          ],
+          [
+            "Date",
+            "Sun, 20 Dec 2026 01:29:08 GMT"
+          ],
+          [
+            "Content-Type",
+            "application/json"
+          ],
+          [
+            "Transfer-Encoding",
+            "chunked"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 49101,
+        "ts_ms": 1797730148052,
+        "head_bytes": 171,
+        "chunked": true,
+        "body_preview": "{\"items\": [{\"id\": 0, \"sku\": \"TEA-0000\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 1, \"sku\": \"TEA-0001\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 2, \"sku\": \"TEA-0002\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 3, \"sku\": \"TEA-0003\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 4, \"sku\": \"TEA-0004\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 5, \"sku\": \"TEA-0005\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 6, \"sku\": \"TEA-0006\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 7, \"sku\": \"TEA-0007\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 8, \"sku\": \"TEA-0008\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 9, \"sku\": \"TEA-0009\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 10, \"sku\": \"TEA-0010\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 11, \"sku\": \"TEA-0011\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 12, \"sku\": \"TEA-0012\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 13, \"sku\": \"TEA-0013\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 14, \"sku\": \"TEA-0014\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 15, \"sku\": \"TEA-0015\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 16, \"sku\": \"TEA-0016\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 17, \"sku\": \"TEA-0017\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 18, \"sku\": \"TEA-0018\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 19, \"sku\": \"TEA-0019\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 20, \"sku\": \"TEA-0020\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 21, \"sku\": \"TEA-0021\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 22, \"sku\": \"TEA-0022\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 23, \"sku\": \"TEA-0023\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 24, \"sku\": \"TEA-0024\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 25, \"sku\": \"TEA-0025\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 26, \"sku\": \"TEA-0026\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 27, \"sku\": \"TEA-0027\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 28, \"sku\": \"TEA-0028\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 29, \"sku\": \"TEA-0029\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 30, \"sku\": \"TEA-0030\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 31, \"sku\": \"TEA-0031\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 32, \"sku\": \"TEA-0032\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 33, \"sku\": \"TEA-0033\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 34, \"sku\": \"TEA-0034\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 35, \"sku\": \"TEA-0035\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 36, \"sku\": \"TEA-0036\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 37, \"sku\": \"TEA-0037\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 38, \"sku\": \"TEA-0038\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 39, \"sku\": \"TEA-0039\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 40, \"sku\": \"TEA-0040\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 41, \"sku\": \"TEA-0041\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 42, \"sku\": \"TEA-0042\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 43, \"sku\": \"TEA-0043\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 44, \"sku\": \"TEA-0044\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 45, \"sku\": \"TEA-0045\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 46, \"sku\": \"TEA-0046\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 47, \"sku\": \"TEA-0047\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 48, \"sku\": \"TEA-0048\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 49, \"sku\": \"TEA-0049\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 50, \"sku\": \"TEA-0050\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 51, \"sku\": \"TEA-0051\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 52, \"sku\": \"TEA-0052\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 53, \"sku\": \"TEA-0053\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 54, \"sku\": \"TEA-0054\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 55, \"sku\": \"TEA-0055\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 56, \"sku\": \"TEA-0056\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 57, \"sku\": \"TEA-0057\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 58, \"sku\": \"TEA-0058\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 59, \"sku\": \"TEA-0059\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 60, \"sku\": \"TEA-0060\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 61, \"sku\": \"TEA-0061\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 62, \"sku\": \"TEA-0062\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 63, \"sku\": \"TEA-0063\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 64, \"sku\": \"TEA-0064\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 65, \"sku\": \"TEA-0065\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 66, \"sku\": \"TEA-0066\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 67, \"sku\": \"TEA-0067\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 68, \"sku\": \"TEA-0068\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 69, \"sku\": \"TEA-0069\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 70, \"sku\": \"TEA-0070\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 71, \"sku\": \"TEA-0071\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 72, \"sku\": \"TEA-0072\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 73, \"sku\": \"TEA-0073\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 74, \"sku\": \"TEA-0074\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 75, \"sku\": \"TEA-0075\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 76, \"sku\": \"TEA-0076\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 77, \"sku\": \"TEA-0077\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 78, \"sku\": \"TEA-0078\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 79, \"sku\": \"TEA-0079\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 80, \"sku\": \"TEA-0080\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 81, \"sku\": \"TEA-0081\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 82, \"sku\": \"TEA-0082\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 83, \"sku\": \"TEA-0083\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 84, \"sku\": \"TEA-0084\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 85, \"sku\": \"TEA-0085\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 86, \"sku\": \"TEA-0086\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 87, \"sku\": \"TEA-0087\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 88, \"sku\": \"TEA-0088\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 89, \"sku\": \"TEA-0089\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 90, \"sku\": \"TEA-0090\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 91, \"sku\": \"TEA-0091\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 92, \"sku\": \"TEA-0092\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 93, \"sku\": \"TEA-0093\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 94, \"sku\": \"TEA-0094\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 95, \"sku\": \"TEA-0095\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 96, \"sku\": \"TEA-0096\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 97, \"sku\": \"TEA-0097\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 98, \"sku\": \"TEA-0098\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 99, \"sku\": \"TEA-0099\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 100, \"sku\": \"TEA-0100\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 101, \"sku\": \"TEA-0101\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 102, \"sku\": \"TEA-0102\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 103, \"sku\": \"TEA-0103\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 104, \"sku\": \"TEA-0104\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 105, \"sku\": \"TEA-0105\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 106, \"sku\": \"TEA-0106\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 107, \"sku\": \"TEA-0107\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 108, \"sku\": \"TEA-0108\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 109, \"sku\": \"TEA-0109\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 110, \"sku\": \"TEA-0110\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 111, \"sku\": \"TEA-0111\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 112, \"sku\": \"TEA-0112\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 113, \"sku\": \"TEA-0113\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 114, \"sku\": \"TEA-0114\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 115, \"sku\": \"TEA-0115\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 116, \"sku\": \"TEA-0116\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 117, \"sku\": \"TEA-0117\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 118, \"sku\": \"TEA-0118\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 119, \"sku\": \"TEA-0119\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 120, \"sku\": \"TEA-0120\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 121, \"sku\": \"TEA-0121\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 122, \"sku\": \"TEA-0122\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 123, \"sku\": \"TEA-0123\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 124, \"sku\": \"TEA-0124\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 125, \"sku\": \"TEA-0125\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 126, \"sku\": \"TEA-0126\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 127, \"sku\": \"TEA-0127\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 128, \"sku\": \"TEA-0128\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 129, \"sku\": \"TEA-0129\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 130, \"sku\": \"TEA-0130\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 131, \"sku\": \"TEA-0131\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 132, \"sku\": \"TEA-0132\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 133, \"sku\": \"TEA-0133\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 134, \"sku\": \"TEA-0134\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 135, \"sku\": \"TEA-0135\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 136, \"sku\": \"TEA-0136\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 137, \"sku\": \"TEA-0137\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 138, \"sku\": \"TEA-0138\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 139, \"sku\": \"TEA-0139\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 140, \"sku\": \"TEA-0140\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 141, \"sku\": \"TEA-0141\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 142, \"sku\": \"TEA-0142\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 143, \"sku\": \"TEA-0143\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 144, \"sku\": \"TEA-0144\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 145, \"sku\": \"TEA-0145\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 146, \"sku\": \"TEA-0146\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 147, \"sku\": \"TEA-0147\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 148, \"sku\": \"TEA-0148\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 149, \"sku\": \"TEA-0149\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 150, \"sku\": \"TEA-0150\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 151, \"sku\": \"TEA-0151\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 152, \"sku\": \"TEA-0152\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 153, \"sku\": \"TEA-0153\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 154, \"sku\": \"TEA-0154\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 155, \"sku\": \"TEA-0155\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 156, \"sku\": \"TEA-0156\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 157, \"sku\": \"TEA-0157\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 158, \"sku\": \"TEA-0158\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 159, \"sku\": \"TEA-0159\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 160, \"sku\": \"TEA-0160\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 161, \"sku\": \"TEA-0161\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 162, \"sku\": \"TEA-0162\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 163, \"sku\": \"TEA-0163\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 164, \"sku\": \"TEA-0164\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 165, \"sku\": \"TEA-0165\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 166, \"sku\": \"TEA-0166\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 167, \"sku\": \"TEA-0167\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 168, \"sku\": \"TEA-0168\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 169, \"sku\": \"TEA-0169\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 170, \"sku\": \"TEA-0170\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 171, \"sku\": \"TEA-0171\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 172, \"sku\": \"TEA-0172\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 173, \"sku\": \"TEA-0173\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 174, \"sku\": \"TEA-0174\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 175, \"sku\": \"TEA-0175\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 176, \"sku\": \"TEA-0176\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 177, \"sku\": \"TEA-0177\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 178, \"sku\": \"TEA-0178\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 179, \"sku\": \"TEA-0179\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 180, \"sku\": \"TEA-0180\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 181, \"sku\": \"TEA-0181\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 182, \"sku\": \"TEA-0182\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 183, \"sku\": \"TEA-0183\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 184, \"sku\": \"TEA-0184\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 185, \"sku\": \"TEA-0185\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 186, \"sku\": \"TEA-0186\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 187, \"sku\": \"TEA-0187\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 188, \"sku\": \"TEA-0188\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 189, \"sku\": \"TEA-0189\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 190, \"sku\": \"TEA-0190\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 191, \"sku\": \"TEA-0191\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 192, \"sku\": \"TEA-0192\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 193, \"sku\": \"TEA-0193\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 194, \"sku\": \"TEA-0194\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 195, \"sku\": \"TEA-0195\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 196, \"sku\": \"TEA-0196\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 197, \"sku\": \"TEA-0197\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 198, \"sku\": \"TEA-0198\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 199, \"sku\": \"TEA-0199\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {\"id\": 200, \"sku\": \"TEA-0200\", \"name\": \"green tea, loose leaf\", \"price\": \"7.50\"}, {",
+        "body_truncated": true,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": false
+      },
+      "alpn": [],
+      "note": null,
+      "stream_id": null,
+      "grpc": null,
+      "proxied": false,
+      "decrypted": false,
+      "process": null,
+      "in_process": true
+    },
+    {
+      "id": 5,
+      "connection_id": 5,
+      "ts_ms": 1797730148053,
+      "protocol": "tcp",
+      "local": "127.0.0.1:51362",
+      "remote": "127.0.0.1:51367",
+      "direction": "inbound",
+      "bytes": 360,
+      "packets": 0,
+      "sni": null,
+      "http": {
+        "is_request": true,
+        "method": "GET",
+        "path": "/home",
+        "status": null,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Host",
+            "localhost"
+          ],
+          [
+            "Accept",
+            "text/html"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 0,
+        "ts_ms": 1797730148053,
+        "head_bytes": 77,
+        "chunked": false,
+        "body_preview": null,
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": false
+      },
+      "preview": null,
+      "kind": "http",
+      "pid": 37161,
+      "host": null,
+      "service": null,
+      "bytes_in": 77,
+      "bytes_out": 283,
+      "end_ms": 1797730148053,
+      "response": {
+        "is_request": false,
+        "method": null,
+        "path": null,
+        "status": 200,
+        "version": "HTTP/1.1",
+        "headers": [
+          [
+            "Server",
+            "BaseHTTP/0.6 Python/3.13.5"
+          ],
+          [
+            "Date",
+            "Sun, 20 Dec 2026 01:29:08 GMT"
+          ],
+          [
+            "Content-Type",
+            "text/html; charset=utf-8"
+          ],
+          [
+            "Content-Length",
+            "111"
+          ],
+          [
+            "Connection",
+            "close"
+          ]
+        ],
+        "body_len": 111,
+        "ts_ms": 1797730148053,
+        "head_bytes": 172,
+        "chunked": false,
+        "body_preview": "<!doctype html><html><head><title>Shop</title></head><body><h1>Shop</h1><script>alert(1)</script></body></html>",
+        "body_truncated": false,
+        "complete": true,
+        "trailers": [],
+        "undecoded_headers": 0,
+        "redacted": false
+      },
+      "alpn": [],
+      "note": null,
+      "stream_id": null,
+      "grpc": null,
+      "proxied": false,
+      "decrypted": false,
+      "process": null,
+      "in_process": true
+    }
+  ],
+  "logs": [],
+  "notices": [],
+  "profiles": [],
+  "heap": [],
+  "leaks": null,
+  "alloc_sites": null,
+  "exit": null,
+  "proxy": null
+}

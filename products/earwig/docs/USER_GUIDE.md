@@ -208,7 +208,7 @@ tooltips name the keys. There is no menu bar.
 The bottom row is a one-line hint of the keys, Ermine's way:
 
 ```text
-j/k move  Enter/o open  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings      ? keys
+j/k move  Enter/o open  h/l pane  / filter  n/N match  g +go  y +copy  x +window  : command  ⌘, settings  ? keys
 ```
 
 `g`, `y` and `x` start two-key commands; after one, the row shows what
@@ -223,11 +223,13 @@ left for a few seconds.
 | `gg` / `G` | first / last row |
 | `ctrl+d` / `ctrl+u` | half a page down / up |
 | `Enter` / `o` | open the row's details |
+| `h` / `l` | a Traffic row's details: the pane to the left / right (Headers, Payload, Preview, Response, Timing) |
 | `Esc` | close the details, then clear the filter, then drop the selection: one per press, the newest first |
 | `/` | filter the table (its search box; Enter keeps the filter) |
 | `n` / `N` | next / previous row that matches the filter |
 | `yy` | copy the row (an HTTP request as a curl command; credentials stay redacted) |
 | `yu` | copy the row's URL |
+| `yr` | copy a Traffic row's response body as earwig kept it (credentials stay redacted) |
 | `gt` / `gT` | next / previous view (Overview, Traffic, Connections, Logs, ...) |
 | `1`-`9` | view 1-9, as the strip lists them |
 | `J` / `K` | next / previous session |
@@ -377,6 +379,7 @@ Every table works the same way:
   and "Show cleared" brings them back;
 - click a row for details. Selecting a row turns Follow off, so the row
   stays in view above the details pane; deselecting turns Follow back on.
+  A Traffic row's details are panes ([below](#a-requests-details)).
   A recorded session (reopened, or one that ended) has no Pause and no
   Follow; Clear stays.
 - Tables wider than the window scroll sideways, and their vertical
@@ -392,6 +395,31 @@ summary grid scrolls in its own box.
 
 **Hover.** A Status cell shows more on hover: the full AWS error code and
 message, or the gRPC status.
+
+#### A request's details
+
+A Traffic row's details are laid out as the browser's developer tools
+lay out a request, in five panes; `h` / `l` (or a click) moves between
+them, and the pane stays chosen as you move from row to row.
+
+| Pane | Shows |
+| --- | --- |
+| **Headers** | **General** (request URL, method, status code, the remote address, or for a request to the app its client and its own address, the process, protocol, TLS server name, where earwig saw it), then **Response Headers**, **Response Trailers** (gRPC's status) and **Request Headers**, each as a table |
+| **Payload** | **Query String Parameters** (decoded), then the request body: **Form Data** as a table, JSON as a tree, other text as it is; **view source** shows the text as sent. A gRPC call's request messages, decoded without the `.proto` |
+| **Preview** | The response rendered: JSON as a tree (an arrow folds or unfolds a value; the first two levels start open), HTML and text as text (never run, nothing it links to is loaded). An image is named with its type and size: earwig keeps a body's start as text, not its bytes, so it cannot draw it |
+| **Response** | The response body as earwig kept it, its size, whether it was chunked and whether it was cut at the capture size (16 KB). A gRPC call's response messages |
+| **Timing** | The times earwig really has: when it started, waiting for the response (request head seen to response head seen), content download, total; `<1ms` when two times fell in the same millisecond. DNS, connecting and the TLS handshake happen before earwig sees a request and are not shown as numbers |
+
+A part earwig does not have says why in words: bodies let go by the
+memory budget (an old row of a busy session), a TLS connection it could
+not decrypt (and `:restart decrypt`), a row from the app's access log, a
+response not yet come, a request sent before earwig began watching.
+Credentials show as `[redacted, N chars]` in every pane and in every copy
+(`yy`, `yu`, `yr`) unless Settings turns redaction off.
+
+What the panes hold is built for the open row only and let go when it
+closes. Each body is read up to 64 KB and a JSON tree up to 5,000
+values, 64 levels deep; past that the pane says so.
 
 #### The Summary column
 

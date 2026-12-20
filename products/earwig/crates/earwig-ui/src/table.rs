@@ -50,6 +50,10 @@ pub type HoverFn<T> = fn(&T, <T as Tabular>::Column) -> Option<String>;
 /// [`TableView::set_relative_time`]).
 pub type TimeFn<T> = (<T as Tabular>::Column, fn(&T) -> Millis);
 
+/// Draws the selected row's details in their room, instead of the
+/// style's text (see [`TableView::show_with`]).
+pub type PaneFn<'a, T> = &'a mut dyn FnMut(&mut Ui, &T);
+
 /// What the keys do to whichever table a tab shows, whatever its rows.
 pub trait KeyTable {
     fn move_selection(&mut self, by: isize) -> bool;
@@ -723,6 +727,13 @@ impl<T: Tabular> TableView<T> {
     /// Draw the toolbar (search, pause, clear), the table, and the details
     /// of the selected row.
     pub fn show(&mut self, ui: &mut Ui, id_salt: &str) {
+        self.show_with(ui, id_salt, None);
+    }
+
+    /// [`TableView::show`], with the selected row's details drawn by
+    /// `pane` (in the room the details have) rather than as the style's
+    /// text: the Traffic table's panes.
+    pub fn show_with(&mut self, ui: &mut Ui, id_salt: &str, pane: Option<PaneFn<'_, T>>) {
         let all = T::columns();
         let spacing = ui.spacing().item_spacing;
         let avail_w = ui.available_width();
@@ -963,15 +974,29 @@ impl<T: Tabular> TableView<T> {
             && let Some(r) = self.data.get(id)
         {
             ui.separator();
-            let text = (self.style.details)(r);
-            egui::ScrollArea::vertical()
-                .id_salt((id_salt, "details"))
-                // Whatever the body left (it keeps whole rows only).
-                .max_height((ui.available_height() - 4.0).max(details_h - 4.0).max(40.0))
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
-                });
+            // Whatever the body left (it keeps whole rows only).
+            let room = (ui.available_height() - 4.0).max(details_h - 4.0).max(40.0);
+            match pane {
+                Some(pane) => {
+                    let w = ui.available_width();
+                    ui.allocate_ui(egui::vec2(w, room), |ui| {
+                        ui.set_max_height(room);
+                        pane(ui, r);
+                    });
+                }
+                None => {
+                    let text = (self.style.details)(r);
+                    egui::ScrollArea::vertical()
+                        .id_salt((id_salt, "details"))
+                        .max_height(room)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(text).monospace()).selectable(true),
+                            );
+                        });
+                }
+            }
         }
     }
 
