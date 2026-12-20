@@ -675,6 +675,11 @@ pub struct Flow {
     /// by the session for every flow; credentials are never shown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body_summary: Option<String>,
+    /// The table holding this flow dropped its bodies and gRPC messages
+    /// to stay within its memory budget (it was among the oldest rows);
+    /// the headers, sizes and summary remain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detail_dropped: bool,
 }
 
 impl Default for Flow {
@@ -712,6 +717,7 @@ impl Default for Flow {
             in_process: false,
             aws: None,
             body_summary: None,
+            detail_dropped: false,
         }
     }
 }
@@ -1259,6 +1265,43 @@ pub struct HeapSnapshot {
     /// What the tools said about the result (no stack logs, ...).
     #[serde(default)]
     pub notes: Vec<String>,
+}
+
+/// Heap snapshots that keep their breakdown (types, size classes,
+/// regions, Python sites): the newest this many, plus the first (the
+/// baseline). Older ones keep their totals, which is all the growth
+/// chart reads.
+pub const HEAP_DETAIL_KEPT: usize = 20;
+
+impl HeapSnapshot {
+    /// Drop the breakdown, keeping the totals. Returns false when there
+    /// was none.
+    pub fn shed_detail(&mut self) -> bool {
+        let had = !self.by_type.is_empty()
+            || !self.size_classes.is_empty()
+            || !self.zones.is_empty()
+            || !self.regions.is_empty()
+            || self.python.as_ref().is_some_and(|p| !p.sites.is_empty());
+        self.by_type = Vec::new();
+        self.size_classes = Vec::new();
+        self.zones = Vec::new();
+        self.regions = Vec::new();
+        if let Some(p) = &mut self.python {
+            p.sites = Vec::new();
+        }
+        had
+    }
+}
+
+/// Keep the breakdown of the first snapshot and of the newest
+/// [`HEAP_DETAIL_KEPT`] (`snaps` oldest first, one just added). Returns
+/// true when a breakdown was dropped.
+pub fn shed_old_heap_detail(snaps: &mut [HeapSnapshot]) -> bool {
+    let n = snaps.len();
+    if n <= HEAP_DETAIL_KEPT + 1 {
+        return false;
+    }
+    snaps[n - HEAP_DETAIL_KEPT - 1].shed_detail()
 }
 
 /// Python memory from `tracemalloc` (earwig's agent): what Python code

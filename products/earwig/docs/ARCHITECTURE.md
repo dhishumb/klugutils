@@ -650,9 +650,54 @@ memory. The ones that shape behaviour:
 | HTTP/2 frame (non-DATA) and header block | 256 KiB each; 1 024 streams |
 | gRPC messages kept | first 16 each way, 16 KiB each, inflate to 64 KiB |
 | first bytes of a non-HTTP flow | 256 |
+| traffic / log tables by memory | about 64 MB each (`table::FLOW_BYTES`, `LOG_BYTES`) |
 | capture: tracked TCP connections / UDP sockets / names | 4 096 / 1 024 / 8 192 |
 | proxy and tap client connections | 256 each |
-| profiles / heap snapshots / notices | 50 / 1 000 / 200 |
+| profiles / heap snapshots / notices | 50 / 1 000 / 200 (the newest 20 snapshots keep their breakdown) |
+| a log line | 64 KiB (`session::logs::MAX_LINE`) |
+
+### Memory
+
+The window and the shared proxy run for days, so every long-lived map,
+buffer and queue has two limits: a size bound, and a release of what
+nothing has used for 24 hours. One helper does the second:
+`aging::AgedMap` stamps each entry when it is used, and its `tick`
+(called from a loop that runs anyway, sweeping at most every ten
+minutes) drops what is a day old. At its bound it drops the
+least-recently-used eighth. `aging::RecentIds` is the bounded "seen
+already" set for id streams. The clock is a parameter, so tests move it
+by days.
+
+| Structure | Size bound | Released after a day unused |
+| --- | --- | --- |
+| traffic table (hub and window) | 20 000 rows and about 64 MB: the oldest rows lose their bodies first (`Flow::detail_dropped`), then the oldest rows go | proxy-only sessions (pid 0): rows untouched for a day |
+| logs table, window console | 50 000 lines and about 64 MB | proxy-only sessions, as above |
+| connections table | 10 000 rows | proxy-only sessions, as above |
+| AWS table (window) | 20 000 rows and about 64 MB, as traffic | proxy-only sessions |
+| heap snapshots | 1 000; the breakdown (types, size classes, regions, Python sites) kept for the first and newest 20 | user data: bound only |
+| profiles | 50 | user data: bound only |
+| rows waiting while a table is paused | the table's cap, one per row id | with the table |
+| ids hidden by Clear | the rows the table still has | with the table |
+| reverse DNS (`dns.rs`) | 8 192 names | yes |
+| tracker process names / DNS answers (`session/conns.rs`) | 4 096 / 8 192 | yes |
+| capture DNS names (`capture/mod.rs`) | 8 192 | yes |
+| tap and in-process client addresses (hub) | 50 000 each | yes |
+| proxy: refused hosts | 256 | yes (also from `ProxyStatus.rejected_hosts`) |
+| proxy: CA leaf certificates | 1 024 | yes (remade after 7 days) |
+| log files tailed | 256 | yes: a file the process no longer has open is closed a day later |
+| a log line in progress | 64 KiB, then cut with a marker | — |
+| a tailed file read per turn | 8 MiB (a rotated file is read in turns) | — |
+| tap: request ids per connection | 1 024 | with the connection |
+| in-process receiver: per connection | a flag, no ids | with the connection |
+| Python agent reply buffer | released when it grew past 256 KiB | — |
+| CLI `stream`: flow ids printed | 16 384 | — |
+| window: listener scans waiting | the newest one | — |
+| session channels while the window is hidden | drained by `App::logic`, which eframe runs when `App::ui` is not | — |
+
+Dropped data is said once: a notice per kind in the session (Traffic,
+Logs, Connections, Heap), "N older dropped" in a table's status line, and
+"bodies dropped" in a row's details. `Session::subscribe` channels stay
+unbounded by design: an SDK caller must read them.
 
 ## In-process helpers
 

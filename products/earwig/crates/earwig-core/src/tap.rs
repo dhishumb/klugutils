@@ -12,7 +12,6 @@
 //! without the `proxy` feature. A blocking relay: one accept thread and
 //! two threads per connection, at most [`MAX_CONNECTIONS`] at once.
 
-use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -20,6 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::aging::RecentIds;
 use crate::decode::{AppDecoder, Flows, Out, Settings};
 use crate::event::TapStatus;
 use crate::model::{Direction, Flow, FlowKind, Millis, Protocol, now_ms};
@@ -27,6 +27,9 @@ use crate::net::reasm::Chunk;
 
 /// Connections relayed at once; more wait in the listen backlog.
 pub const MAX_CONNECTIONS: usize = 256;
+/// Exchange ids a connection remembers: well above the exchanges a
+/// decoder holds open at once ([`crate::decode::MAX_OPEN`]).
+const OPEN_IDS: usize = 4 * crate::decode::MAX_OPEN;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often blocked threads look at the stop flag.
 const TICK: Duration = Duration::from_millis(100);
@@ -232,19 +235,37 @@ struct Decoding {
     dec: Option<AppDecoder>,
     /// Not HTTP, or decoding gave up: relayed only.
     opaque: Option<String>,
-    seen: HashSet<u64>,
-    /// Exchanges reported complete (counted once).
-    done: HashSet<u64>,
+    /// The connection carried a flow (it is HTTP, not opaque).
+    any_flow: bool,
+    /// Exchanges reported, to tell a new one: the last [`OPEN_IDS`]
+    /// (a keep-alive connection carries requests for days).
+    seen: RecentIds,
+    /// Exchanges reported complete (counted once), likewise bounded.
+    done: RecentIds,
     bytes_out: u64,
     bytes_in: u64,
     first: Millis,
 }
 
 impl Decoding {
+    fn new() -> Decoding {
+        Decoding {
+            dec: None,
+            opaque: None,
+            any_flow: false,
+            seen: RecentIds::new(OPEN_IDS),
+            done: RecentIds::new(OPEN_IDS),
+            bytes_out: 0,
+            bytes_in: 0,
+            first: now_ms(),
+        }
+    }
+
     fn outputs(&mut self, shared: &Shared, outs: Vec<Out>) {
         for o in outs {
             match o {
                 Out::Flow(f) => {
+                    self.any_flow = true;
                     let new = self.seen.insert(f.id);
                     let finished = f.end_ms.is_some() && self.done.insert(f.id);
                     if finished {
@@ -303,7 +324,7 @@ impl Decoding {
             self.outputs(shared, outs);
         }
         if let Some(why) = self.opaque.take()
-            && self.seen.is_empty()
+            && !self.any_flow
             && self.bytes_in + self.bytes_out > 0
         {
             let mut fm = ConnFlows { shared, client };
@@ -396,15 +417,7 @@ fn relay(shared: &Shared, client: TcpStream, peer: SocketAddr) {
         let _ = s.set_nonblocking(false);
         let _ = s.set_read_timeout(Some(TICK));
     }
-    let dec = Mutex::new(Decoding {
-        dec: None,
-        opaque: None,
-        seen: HashSet::new(),
-        done: HashSet::new(),
-        bytes_out: 0,
-        bytes_in: 0,
-        first: now_ms(),
-    });
+    let dec = Mutex::new(Decoding::new());
     let (Ok(c2), Ok(u2)) = (client.try_clone(), upstream.try_clone()) else {
         return;
     };
@@ -579,6 +592,49 @@ mod tests {
             buf.extend_from_slice(&tmp[..n]);
         }
         (head, buf[head_end..head_end + len].to_vec())
+    }
+
+    #[test]
+    fn a_keep_alive_connection_remembers_a_bounded_number_of_requests() {
+        let sink = Arc::new(Collect::default());
+        let shared = Shared {
+            cfg: TapConfig {
+                listen_port: 0,
+                upstream: "127.0.0.1:9".parse().unwrap(),
+                pid: Some(42),
+                reveal: false,
+            },
+            sink: Arc::clone(&sink) as Arc<dyn TapSink>,
+            stop: Arc::default(),
+            addr: "127.0.0.1:9".parse().unwrap(),
+            open: AtomicUsize::new(0),
+            connections: AtomicU64::new(0),
+            requests: AtomicU64::new(0),
+            last_status: Mutex::new(Instant::now()),
+            threads: Mutex::default(),
+        };
+        let client: SocketAddr = "127.0.0.1:50000".parse().unwrap();
+        let mut d = Decoding::new();
+        // Days of requests on one connection.
+        let n = 3 * OPEN_IDS as u64;
+        for i in 0..n {
+            let req = format!("GET /r{i} HTTP/1.1\r\nhost: localhost\r\n\r\n");
+            d.feed(&shared, client, true, req.as_bytes());
+            d.feed(
+                &shared,
+                client,
+                false,
+                b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok",
+            );
+            assert!(d.seen.len() <= OPEN_IDS && d.done.len() <= OPEN_IDS);
+        }
+        assert_eq!(
+            shared.requests.load(Ordering::Relaxed),
+            n,
+            "each counted once"
+        );
+        assert!(d.any_flow);
+        sink.flows.lock().unwrap().clear();
     }
 
     #[test]

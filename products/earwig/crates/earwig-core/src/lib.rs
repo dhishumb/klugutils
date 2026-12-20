@@ -72,6 +72,7 @@
 
 mod accesslog;
 pub mod admin;
+pub mod aging;
 pub mod aws;
 pub mod aws_ranges;
 pub mod body;
@@ -104,6 +105,9 @@ mod session;
 pub mod summary;
 pub mod table;
 mod tap;
+
+#[cfg(all(test, target_os = "macos"))]
+mod soak_tests;
 
 pub use caps::{
     Capabilities, CaptureCheck, Feature, FeatureStatus, Mode, ProfileTools, capabilities,

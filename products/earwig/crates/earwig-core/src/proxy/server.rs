@@ -1,7 +1,6 @@
 //! The proxy server: one accept thread and one thread per client
 //! connection, no async runtime.
 
-use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -18,6 +17,7 @@ use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use super::ProxyOptions;
 use super::ca::LocalCa;
 use super::relay::{Endpoint, relay};
+use crate::aging::AgedSet;
 use crate::decode::{AppDecoder, Flows, Out, Settings};
 use crate::event::{NoticeLevel, ProxyStatus};
 use crate::model::{Direction, Flow, FlowKind, Millis, Protocol, now_ms};
@@ -59,7 +59,9 @@ struct Shared {
     stop: AtomicBool,
     active: AtomicUsize,
     status: Mutex<ProxyStatus>,
-    rejected: Mutex<HashSet<String>>,
+    /// Hosts whose client refused earwig's certificate (warned once).
+    /// Bounded, and each goes a day after it was last refused.
+    rejected: Mutex<AgedSet<String>>,
 }
 
 impl Shared {
@@ -94,6 +96,18 @@ impl Shared {
 
     fn next_id(&self) -> u64 {
         self.ids.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Let go of refused hosts not refused again for a day, from the set
+    /// and from the status (which says so with a new status).
+    fn forget_rejected(&self, now: Millis) {
+        let mut r = self.rejected.lock().unwrap_or_else(|e| e.into_inner());
+        if r.sweep(now) == 0 {
+            return;
+        }
+        // Lock order: refused hosts, then the status (as nowhere else
+        // holds the status while taking the refused hosts).
+        self.bump(|s| s.rejected_hosts.retain(|h| r.peek(h).is_some()));
     }
 }
 
@@ -211,7 +225,7 @@ impl Proxy {
             stop: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             status: Mutex::new(status.clone()),
-            rejected: Mutex::new(HashSet::new()),
+            rejected: Mutex::new(AgedSet::new(MAX_REJECTED)),
         });
         shared.send(ProxyEvent::Status(status));
         let workers: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::default();
@@ -237,6 +251,12 @@ impl Proxy {
 
     pub fn status(&self) -> ProxyStatus {
         self.shared.status().clone()
+    }
+
+    /// The accept loop's ten-minute sweep of refused hosts, at `now`.
+    #[cfg(test)]
+    pub(crate) fn forget_rejected_at(&self, now: Millis) {
+        self.shared.forget_rejected(now);
     }
 
     pub fn ca(&self) -> &LocalCa {
@@ -298,6 +318,7 @@ fn accept_loop(
     while !shared.stopping() {
         if swept.elapsed() >= Duration::from_secs(600) {
             shared.ca.forget_unused();
+            shared.forget_rejected(now_ms());
             swept = Instant::now();
         }
         match listener.accept() {
@@ -985,13 +1006,12 @@ fn mitm(
         }
     };
     if let Err(e) = client_hs {
-        let first_time = {
-            let mut r = shared.rejected.lock().unwrap_or_else(|e| e.into_inner());
-            if r.len() >= MAX_REJECTED {
-                r.clear();
-            }
-            r.insert(sni.clone())
-        };
+        let first_time = shared
+            .rejected
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(sni.clone(), (), now_ms())
+            .is_none();
         if client_rejected(&e) {
             if first_time {
                 shared.bump(|s| {

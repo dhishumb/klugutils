@@ -136,11 +136,7 @@ impl Sink for HubSink {
         let hub = self.late.hub()?;
         let tracker = self.late.tracker()?;
         {
-            let mut t = lock(&hub.inproc_tuples);
-            if t.len() > 50_000 {
-                t.clear();
-            }
-            t.insert((local, remote));
+            lock(&hub.inproc_tuples).insert((local, remote), (), ts);
         }
         let (id, changed) =
             lock(tracker).inprocess_open(pid, local, remote, direction, ts, process_name);

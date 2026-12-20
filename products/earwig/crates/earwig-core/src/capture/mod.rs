@@ -12,6 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::aging::AgedMap;
 use crate::aws_ranges::AwsRanges;
 use crate::decode::{self, AppDecoder, Flows, Out};
 use crate::model::{ConnState, Direction, Flow, FlowKind, HostSource, Millis, Protocol};
@@ -162,7 +163,8 @@ pub(crate) struct PipelineOptions {
 pub(crate) struct Pipeline {
     tcp: HashMap<Key, TcpConn>,
     udp: HashMap<Key, UdpSock>,
-    names: HashMap<IpAddr, String>,
+    /// Sniffed DNS answers; a name goes a day after its last answer.
+    names: AgedMap<IpAddr, String>,
     ignored: HashMap<Key, Millis>,
     ranges: Option<Arc<AwsRanges>>,
     /// Flow ids, shared with anything else that makes flows for the
@@ -194,7 +196,7 @@ impl Pipeline {
         Pipeline {
             tcp: HashMap::new(),
             udp: HashMap::new(),
-            names: HashMap::new(),
+            names: AgedMap::new(MAX_NAMES),
             ignored: HashMap::new(),
             ranges,
             ids,
@@ -228,7 +230,7 @@ impl Pipeline {
             return;
         };
         if seg.protocol == Protocol::Udp && seg.src.port() == 53 {
-            self.dns_answer(seg.payload);
+            self.dns_answer(seg.payload, ts);
         }
         match seg.protocol {
             Protocol::Tcp => self.tcp_segment(ts, &seg, attr),
@@ -239,16 +241,13 @@ impl Pipeline {
         }
     }
 
-    fn dns_answer(&mut self, payload: &[u8]) {
+    fn dns_answer(&mut self, payload: &[u8], ts: Millis) {
         let Some(answers) = dns::parse_response(payload) else {
             return;
         };
         for a in answers {
-            if self.names.len() >= MAX_NAMES {
-                self.names.clear();
-            }
-            if self.names.get(&a.ip) != Some(&a.name) {
-                self.names.insert(a.ip, a.name.clone());
+            if self.names.get(&a.ip, ts) != Some(&a.name) {
+                self.names.insert(a.ip, a.name.clone(), ts);
                 self.out.push(Output::DnsName {
                     ip: a.ip,
                     name: a.name,
@@ -303,7 +302,7 @@ impl Pipeline {
         owner
             .host
             .clone()
-            .or_else(|| self.names.get(&owner.remote.ip()).cloned())
+            .or_else(|| self.names.peek(&owner.remote.ip()).cloned())
     }
 
     fn service_for(&self, owner: &Owner, host: Option<&str>) -> Option<crate::model::Service> {
@@ -727,6 +726,7 @@ impl Pipeline {
     /// by the capture loop when no packets arrive.
     pub(crate) fn tick(&mut self, now: Millis) {
         self.last_tick = now;
+        self.names.tick(now);
         let mut idle = Vec::new();
         for (k, c) in self.tcp.iter_mut() {
             if c.flow_dirty

@@ -191,10 +191,7 @@ impl TapSink for HubTap {
             .tap_clients
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if set.len() > 50_000 {
-            set.clear();
-        }
-        set.insert(addr);
+        set.insert(addr, (), crate::model::now_ms());
     }
 }
 
@@ -472,6 +469,16 @@ impl Session {
             }
         }
         Session { hub }
+    }
+
+    /// Add an event to a session made by [`Session::open_demo`], as if a
+    /// source had reported it (the window's memory soak drives a "live"
+    /// session this way). Ignored by every other session.
+    #[doc(hidden)]
+    pub fn demo_emit(&self, event: Event) {
+        if self.hub.demo.load(Ordering::Relaxed) {
+            self.hub.emit(event);
+        }
     }
 }
 

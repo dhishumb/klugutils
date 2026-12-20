@@ -10,6 +10,28 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-19
+
+### Fixed
+
+- **Memory stays bounded over days, and what nothing used for a day is let go.** A soak of two simulated busy days with no network now holds earwig's own allocations at a ceiling instead of growing. What changed:
+  - **A hidden window no longer piles up events.** A window that is minimized, on another Space, or behind a locked screen still reads its sessions (they used to queue unread until it was shown). The window's listener list keeps only the newest scan.
+  - **Traffic and log tables have a memory budget** of about 64 MB each on top of their row caps. The oldest rows lose their bodies first (a row's details say "bodies dropped"; headers, sizes and summaries stay), and then the oldest rows go.
+  - **The shared proxy lets go of rows nobody has updated for a day** (`earwig proxy`, and the window's proxy-only sessions). Sessions on a process keep their rows, within the caps.
+  - **Old heap snapshots keep only their totals.** The breakdown is kept for the first and the newest 20.
+  - **Lost data is announced.** Each kind is said once as a notice in the session; a table's status line counts "older dropped".
+  - **Other things that grew without limit are now bounded:**
+    - rows waiting while a table is paused;
+    - ids hidden by Clear;
+    - process names seen over a long session;
+    - per-connection request ids on keep-alive connections (tap, in-process);
+    - flow ids remembered by `earwig stream`;
+    - a log line with no newline (cut at 64 KiB with a marker);
+    - a rotated log file, now read in 8 MiB turns instead of all at once;
+    - log files tailed: a date-named log's old file is closed a day after the process lets go of it.
+  - **More caches let go of entries after a day unused:** the tracker's and capture's DNS answers, the tap and in-process client addresses, and the proxy's refused hosts.
+  - **Schema 1 gains `Flow.detail_dropped`**, written only when true. See [ARCHITECTURE.md#memory](docs/ARCHITECTURE.md#memory).
+
 ## [0.3.1] - 2026-12-19
 
 ### Fixed

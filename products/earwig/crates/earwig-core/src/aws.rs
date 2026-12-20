@@ -1303,6 +1303,21 @@ impl AwsRow {
 impl Tabular for AwsRow {
     type Column = AwsColumn;
 
+    // A row is its flow: the same budget, the same detail to drop.
+    const BYTE_BUDGET: usize = crate::table::FLOW_BYTES;
+
+    fn heap_bytes(&self) -> usize {
+        self.flow.heap_bytes()
+    }
+
+    fn shed_detail(&mut self) -> bool {
+        self.flow.shed_detail()
+    }
+
+    fn touched_ms(&self) -> Option<crate::model::Millis> {
+        self.flow.touched_ms()
+    }
+
     fn columns() -> &'static [AwsColumn] {
         use AwsColumn::*;
         &[

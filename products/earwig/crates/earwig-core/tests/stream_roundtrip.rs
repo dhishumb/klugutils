@@ -278,6 +278,7 @@ fn envelopes() -> Vec<Envelope> {
         tapped: false,
         aws: None,
         body_summary: None,
+        detail_dropped: false,
         in_process: false,
     };
     let tls_flow = Flow {
@@ -311,6 +312,7 @@ fn envelopes() -> Vec<Envelope> {
         tapped: false,
         aws: None,
         body_summary: None,
+        detail_dropped: false,
         in_process: false,
     };
     let grpc_flow = Flow {

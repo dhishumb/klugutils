@@ -65,7 +65,10 @@ struct Conn {
     conn_flow: Option<Flow>,
     tls_hello: Option<Vec<u8>>,
     decided: bool,
-    seen: HashSet<u64>,
+    /// The connection carried a flow (so it is not one opaque flow). A
+    /// flag, not the ids: a keep-alive connection carries requests for
+    /// days.
+    any_flow: bool,
     first_ms: Millis,
     /// Descriptors open on this socket (a `dup` or `try_clone` adds one).
     refs: u32,
@@ -266,7 +269,7 @@ impl Decoder {
             conn_flow: None,
             tls_hello: None,
             decided: false,
-            seen: HashSet::new(),
+            any_flow: false,
             first_ms: ts,
             refs: 1,
             totals: None,
@@ -413,7 +416,7 @@ fn outputs(sink: &dyn Sink, c: &mut Conn, outs: Vec<Out>) {
     for o in outs {
         match o {
             Out::Flow(f) => {
-                c.seen.insert(f.id);
+                c.any_flow = true;
                 sink.flow(*f);
             }
             Out::Host(h) => {
@@ -423,7 +426,7 @@ fn outputs(sink: &dyn Sink, c: &mut Conn, outs: Vec<Out>) {
             }
             Out::Stopped(why) => {
                 c.dec = None;
-                if c.seen.is_empty() {
+                if !c.any_flow {
                     let mut f = new_flow(sink, c, FlowKind::Tcp, c.first_ms);
                     f.note = Some(format!("decoding stopped: {why}"));
                     c.conn_flow = Some(f);
@@ -524,7 +527,7 @@ fn feed(sink: &dyn Sink, reveal: bool, c: &mut Conn, dir: Dir, chunk: Chunk, ts:
             conn_flow: None,
             tls_hello: None,
             decided: true,
-            seen: HashSet::new(),
+            any_flow: false,
             first_ms: c.first_ms,
             refs: 0,
             totals: None,

@@ -720,6 +720,12 @@ fn a_client_that_rejects_the_certificate_gets_a_notice_and_the_proxy_carries_on(
         "{msg}"
     );
     assert_eq!(proxy.status().rejected_hosts, vec!["localhost".to_string()]);
+    // Refused hosts are let go a day after the last refusal.
+    let now = crate::model::now_ms();
+    proxy.forget_rejected_at(now + 1000);
+    assert_eq!(proxy.status().rejected_hosts.len(), 1, "refused just now");
+    proxy.forget_rejected_at(now + crate::aging::UNUSED_MS + 1000);
+    assert!(proxy.status().rejected_hosts.is_empty());
     // Still serving.
     let mut s = connect_tls(proxy.addr(), server.addr.port(), &[earwig_ca(&dir)], &[]).unwrap();
     write!(s, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();

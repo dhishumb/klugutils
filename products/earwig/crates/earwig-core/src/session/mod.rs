@@ -8,10 +8,10 @@
 
 #[cfg(feature = "pcap")]
 mod capture;
-mod conns;
-mod hub;
+pub(crate) mod conns;
+pub(crate) mod hub;
 mod inproc;
-mod logs;
+pub(crate) mod logs;
 mod profile;
 #[cfg(feature = "proxy")]
 mod proxy;
@@ -692,6 +692,9 @@ impl Session {
         let hub = Arc::clone(&s.hub);
         spawn_named("earwig-proxy-wait", move || {
             while !hub.stopping() {
+                // Nobody may look at this proxy for days: let go of what
+                // a day has not touched.
+                hub.sweep(now_ms());
                 thread::sleep(Duration::from_millis(100));
             }
             finish();

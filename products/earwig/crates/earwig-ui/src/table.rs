@@ -57,7 +57,9 @@ pub struct TableView<T: Tabular> {
     built_query: Option<Query<T::Column>>,
     built_at: Instant,
     paused: bool,
-    pending: Vec<T>,
+    /// Rows that arrived while paused, deduplicated by id and bounded
+    /// like the table (a table left paused for days).
+    pending: TableData<T>,
     selected: Option<u64>,
     follow: bool,
     style: TableStyle<T>,
@@ -133,7 +135,7 @@ impl<T: Tabular> TableView<T> {
             built_query: None,
             built_at: Instant::now(),
             paused: false,
-            pending: Vec::new(),
+            pending: TableData::new(cap),
             selected: None,
             follow: style.streaming,
             style,
@@ -241,7 +243,7 @@ impl<T: Tabular> TableView<T> {
     /// hidden by Clear shows again when it is updated.
     pub fn push(&mut self, row: T) {
         if self.paused {
-            self.pending.push(row);
+            self.pending.upsert(row);
         } else {
             if !self.cleared.is_empty() && self.cleared.remove(&row.row_id()) {
                 self.cleared_count = self.cleared_count.saturating_sub(1);
@@ -262,10 +264,12 @@ impl<T: Tabular> TableView<T> {
     /// Hide the rows there are now (the toolbar's Clear). Nothing is
     /// lost: [`TableView::show_cleared`] brings them back.
     pub fn clear_view(&mut self) {
+        // Every row there is now: ids of rows since dropped go.
+        self.cleared.clear();
         self.cleared
             .extend(self.data.rows().iter().map(Tabular::row_id));
         self.cleared
-            .extend(self.pending.iter().map(Tabular::row_id));
+            .extend(self.pending.rows().iter().map(Tabular::row_id));
         self.cleared_count = self.data.len();
         self.selected = None;
         self.built_query = None;
@@ -286,10 +290,30 @@ impl<T: Tabular> TableView<T> {
     pub fn set_paused(&mut self, paused: bool) {
         self.paused = paused;
         if !paused {
-            for r in std::mem::take(&mut self.pending) {
+            for r in self.take_pending() {
                 self.data.upsert(r);
             }
         }
+    }
+
+    fn take_pending(&mut self) -> Vec<T> {
+        let cap = self.pending.cap();
+        std::mem::replace(&mut self.pending, TableData::new(cap))
+            .rows()
+            .to_vec()
+    }
+
+    /// Let go of the rows nobody has updated since `before_ms` (a table
+    /// that runs for days, such as the shared proxy's); returns how many
+    /// went. The status line counts them with the other dropped rows.
+    pub fn expire(&mut self, before_ms: earwig_core::Millis) -> usize {
+        self.pending.expire(before_ms) + self.data.expire(before_ms)
+    }
+
+    /// Rows the table's bounds let go of (its row cap, its byte budget,
+    /// a day unused).
+    pub fn dropped(&self) -> u64 {
+        self.data.dropped() + self.pending.dropped()
     }
 
     pub fn is_paused(&self) -> bool {
@@ -303,7 +327,7 @@ impl<T: Tabular> TableView<T> {
         if recorded {
             // Nothing arrives: Pause and Follow mean nothing.
             self.paused = false;
-            for r in std::mem::take(&mut self.pending) {
+            for r in self.take_pending() {
                 self.data.upsert(r);
             }
             self.follow = false;
@@ -375,6 +399,12 @@ impl<T: Tabular> TableView<T> {
                     .iter()
                     .filter(|r| cleared.contains(&r.row_id()))
                     .count();
+                // Ids of rows the bounds have dropped since: forget them.
+                if self.cleared.len() > self.cleared_count + self.pending.len() {
+                    let (data, pending) = (&self.data, &self.pending);
+                    self.cleared
+                        .retain(|id| data.get(*id).is_some() || pending.get(*id).is_some());
+                }
             } else {
                 self.cleared_count = 0;
             }
@@ -911,9 +941,99 @@ impl<T: Tabular> TableView<T> {
             if self.cleared_count > 0 {
                 status.push_str(&format!(" · {} cleared", self.cleared_count));
             }
+            let dropped = self.dropped();
+            if dropped > 0 {
+                status.push_str(&format!(" · {dropped} older dropped"));
+            }
             // Whole, never broken across lines: the wrapped toolbar moves it
             // to the next line instead.
-            ui.add(egui::Label::new(RichText::new(status).weak()).extend());
+            let r = ui.add(egui::Label::new(RichText::new(status).weak()).extend());
+            if dropped > 0 {
+                r.on_hover_text(format!(
+                    "The oldest {} were let go to keep earwig's memory bounded \
+                     (a row cap, a memory budget, and for a proxy a day untouched).",
+                    self.style.noun
+                ));
+            }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use earwig_core::{Level, LineFormat, LogRecord, LogSource};
+
+    fn line(id: u64) -> LogRecord {
+        LogRecord {
+            id,
+            pid: 1,
+            ts_ms: id,
+            level: Level::Info,
+            source: LogSource::Stdout,
+            target: None,
+            message: format!("line {id}"),
+            fields: Default::default(),
+            format: LineFormat::Text,
+            raw: format!("line {id}"),
+            access: None,
+        }
+    }
+
+    #[test]
+    fn a_table_left_paused_holds_at_most_its_cap_waiting() {
+        let mut t = crate::views::logs_table();
+        let cap = t.data.cap();
+        t.set_paused(true);
+        // The same rows updated over and over: one waiting each.
+        for round in 0..20 {
+            for id in 0..100 {
+                let mut l = line(id);
+                l.message = format!("update {round}");
+                t.push(l);
+            }
+        }
+        assert_eq!(t.pending.len(), 100);
+        // More new rows than the table keeps.
+        for id in 100..(cap as u64 * 2) {
+            t.push(line(id));
+        }
+        assert!(t.pending.len() <= cap, "{} waiting", t.pending.len());
+        assert!(t.dropped() > 0, "the status line says rows were dropped");
+        t.set_paused(false);
+        assert!(t.len() <= cap && t.pending.is_empty());
+        assert_eq!(t.data.rows().last().unwrap().id, cap as u64 * 2 - 1);
+    }
+
+    #[test]
+    fn clear_forgets_the_ids_of_rows_since_dropped() {
+        let mut t = crate::views::logs_table();
+        let cap = t.data.cap() as u64;
+        let mut next = 0;
+        // Clear, then a table's worth of new rows, many times over.
+        for _ in 0..5 {
+            for _ in 0..cap {
+                t.push(line(next));
+                next += 1;
+            }
+            t.clear_view();
+        }
+        assert!(
+            t.cleared.len() <= cap as usize,
+            "{} ids kept for a table of {cap}",
+            t.cleared.len()
+        );
+        t.visible();
+        assert_eq!(
+            t.cleared_len(),
+            t.data.len(),
+            "every row there is was cleared"
+        );
+        // The cleared rows all dropped since: drawing forgets their ids.
+        for _ in 0..cap {
+            t.push(line(next));
+            next += 1;
+        }
+        t.visible();
+        assert!(t.cleared.is_empty(), "{} ids kept", t.cleared.len());
     }
 }

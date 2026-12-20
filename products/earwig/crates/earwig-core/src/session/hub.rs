@@ -1,7 +1,6 @@
 //! Shared state of one session: the stored rows, the subscribers, and the
 //! stop flag every worker thread watches.
 
-use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -10,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::aging::AgedSet;
 use crate::event::{
     Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
     TapStatus,
@@ -22,6 +22,8 @@ use crate::platform::ToolGuard;
 use crate::table::TableData;
 
 const MAX_NOTICES: usize = 200;
+/// Tap client addresses and in-process connections remembered.
+const MAX_ADDRS: usize = 50_000;
 /// Profiles kept (each has a call tree): the oldest are dropped first.
 pub(crate) const MAX_PROFILES: usize = 50;
 /// Heap snapshots kept: hours at the default poll interval.
@@ -71,8 +73,104 @@ pub(crate) struct Inner {
     /// What the interposer and the Python agent report (launched
     /// sessions).
     pub(crate) in_process: Option<crate::event::InProcessStatus>,
+    /// A heap snapshot's breakdown was dropped (only the newest keep it).
+    heap_shed: bool,
     /// Each subscriber with the seq of the next line it will receive.
     subscribers: Vec<(Sender<Envelope>, u64)>,
+    /// What the memory bounds took that a notice has already said
+    /// ([`Told`]), so each is said once.
+    told: u8,
+}
+
+/// Bits of [`Inner::told`].
+struct Told;
+
+impl Told {
+    const FLOW_BODIES: u8 = 1;
+    const FLOW_ROWS: u8 = 2;
+    const LOG_ROWS: u8 = 4;
+    const CONN_ROWS: u8 = 8;
+    const HEAP_DETAIL: u8 = 16;
+}
+
+impl Inner {
+    /// What the bounds have taken so far: (flow bodies, flow rows, log
+    /// rows, connection rows, heap detail).
+    fn bounds(&self) -> (u64, u64, u64, u64, bool) {
+        (
+            self.flows.shed(),
+            self.flows.dropped(),
+            self.logs.dropped(),
+            self.connections.dropped(),
+            self.heap_shed,
+        )
+    }
+
+    /// Notices for bounds that took something for the first time since
+    /// `before`.
+    fn bounds_news(&mut self, before: (u64, u64, u64, u64, bool)) -> Vec<String> {
+        let now = self.bounds();
+        if now == before {
+            return Vec::new();
+        }
+        let mut news = Vec::new();
+        let mut say = |bit: u8, took: bool, told: &mut u8, text: String| {
+            if took && *told & bit == 0 {
+                *told |= bit;
+                news.push(text);
+            }
+        };
+        let mb = |b: usize| b >> 20;
+        say(
+            Told::FLOW_BODIES,
+            now.0 > before.0,
+            &mut self.told,
+            format!(
+                "Traffic: the bodies of older rows were dropped to keep memory bounded \
+                 (earwig keeps about {} MB of traffic; headers, sizes and summaries stay)",
+                mb(crate::table::FLOW_BYTES)
+            ),
+        );
+        say(
+            Told::FLOW_ROWS,
+            now.1 > before.1,
+            &mut self.told,
+            format!(
+                "Traffic: older rows were dropped (earwig keeps the newest {} rows, about {} MB)",
+                self.flows.cap(),
+                mb(crate::table::FLOW_BYTES)
+            ),
+        );
+        say(
+            Told::LOG_ROWS,
+            now.2 > before.2,
+            &mut self.told,
+            format!(
+                "Logs: older lines were dropped (earwig keeps the newest {} lines, about {} MB)",
+                self.logs.cap(),
+                mb(crate::table::LOG_BYTES)
+            ),
+        );
+        say(
+            Told::CONN_ROWS,
+            now.3 > before.3,
+            &mut self.told,
+            format!(
+                "Connections: older rows were dropped (earwig keeps the newest {})",
+                self.connections.cap()
+            ),
+        );
+        say(
+            Told::HEAP_DETAIL,
+            now.4 && !before.4,
+            &mut self.told,
+            format!(
+                "Heap: older snapshots keep only their totals (the newest {} keep their types)",
+                crate::model::HEAP_DETAIL_KEPT
+            ),
+        );
+        news
+    }
 }
 
 pub(crate) struct Hub {
@@ -109,7 +207,8 @@ pub(crate) struct Hub {
     pub(crate) access_rows: AtomicBool,
     /// The tap's own connections to the app (their local addresses):
     /// the app logs these requests too, and the tap already shows them.
-    pub(crate) tap_clients: Mutex<HashSet<SocketAddr>>,
+    /// Bounded, and each goes a day after it was last seen.
+    pub(crate) tap_clients: Mutex<AgedSet<SocketAddr>>,
     /// The unified log follower (`log stream`), while it runs.
     pub(crate) oslog: Mutex<Option<Child>>,
     /// Stops the running tap.
@@ -121,8 +220,11 @@ pub(crate) struct Hub {
     pub(crate) demo: AtomicBool,
     /// The Python agents' server (launched sessions).
     pub(crate) agents: Mutex<Option<Arc<crate::inproc::agent::AgentServer>>>,
-    /// Connections decoded in-process, as (local, remote).
-    pub(crate) inproc_tuples: Mutex<HashSet<(SocketAddr, SocketAddr)>>,
+    /// Connections decoded in-process, as (local, remote). Bounded, and
+    /// each goes a day after it was last asked about.
+    pub(crate) inproc_tuples: Mutex<AgedSet<(SocketAddr, SocketAddr)>>,
+    /// When [`Hub::sweep`] last ran (ms).
+    swept: AtomicU64,
 }
 
 impl Hub {
@@ -169,8 +271,11 @@ impl Hub {
                 resources: Vec::new(),
                 tap: None,
                 in_process: None,
+                heap_shed: false,
                 subscribers: Vec::new(),
+                told: 0,
             }),
+            swept: AtomicU64::new(0),
             stop: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             pending_exit: Mutex::new(None),
@@ -182,13 +287,13 @@ impl Hub {
             stop_hooks: Mutex::new(Vec::new()),
             flow_ids,
             access_rows: AtomicBool::new(false),
-            tap_clients: Mutex::new(HashSet::new()),
+            tap_clients: Mutex::new(AgedSet::new(MAX_ADDRS)),
             oslog: Mutex::new(None),
             tap_stop: Mutex::new(None),
             reveal: AtomicBool::new(false),
             demo: AtomicBool::new(false),
             agents: Mutex::new(None),
-            inproc_tuples: Mutex::new(HashSet::new()),
+            inproc_tuples: Mutex::new(AgedSet::new(MAX_ADDRS)),
         }
     }
 
@@ -207,7 +312,7 @@ impl Hub {
         self.inproc_tuples
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&(local, remote))
+            .contains(&(local, remote), now_ms())
     }
 
     /// Run `f` when the session stops (now, if it already has).
@@ -240,7 +345,7 @@ impl Hub {
         self.tap_clients
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&addr)
+            .contains(&addr, now_ms())
     }
 
     /// Stop the unified log follower, if it runs.
@@ -474,6 +579,13 @@ impl Hub {
         }
     }
 
+    /// The soak's periodic sweep at `now` (ms).
+    #[cfg(test)]
+    pub(crate) fn sweep_for_soak(&self, now: crate::model::Millis) {
+        self.swept.store(0, Ordering::Relaxed);
+        self.sweep(now);
+    }
+
     pub(crate) fn exited(&self) -> bool {
         self.lock().exited.is_some()
     }
@@ -502,6 +614,7 @@ impl Hub {
         if g.exited.is_some() {
             return;
         }
+        let bounds_before = g.bounds();
         match &event {
             Event::Connection(c) => {
                 g.connections.upsert(c.clone());
@@ -535,6 +648,9 @@ impl Hub {
                     g.heap.remove(0);
                 }
                 g.heap.push((**h).clone());
+                if crate::model::shed_old_heap_detail(&mut g.heap) {
+                    g.heap_shed = true;
+                }
             }
             Event::Leaks(l) => g.leaks = Some((**l).clone()),
             Event::AllocSites(a) => g.alloc_sites = Some((**a).clone()),
@@ -560,6 +676,7 @@ impl Hub {
             Event::InProcess(t) => g.in_process = Some(t.clone()),
             _ => {}
         }
+        let news = g.bounds_news(bounds_before);
         let mut subs = std::mem::take(&mut g.subscribers);
         subs.retain_mut(|(tx, seq)| {
             let ok = tx.send(self.envelope(*seq, event.clone())).is_ok();
@@ -567,6 +684,54 @@ impl Hub {
             ok
         });
         g.subscribers = subs;
+        drop(g);
+        for n in news {
+            self.notice(NoticeLevel::Info, n);
+        }
+    }
+
+    /// Let go of what has not been used for a day, at most every ten
+    /// minutes (the session's poll loop, or the proxy's, calls this). A
+    /// proxy-only session (pid 0: the shared proxy, `earwig proxy`) runs
+    /// for days with nobody looking at it, so its rows go too once
+    /// nothing has updated them for a day; a session on a process keeps
+    /// its rows (the user's working data) within the row caps and byte
+    /// budgets.
+    pub(crate) fn sweep(&self, now: crate::model::Millis) {
+        let last = self.swept.load(Ordering::Relaxed);
+        if last != 0 && now >= last && now - last < crate::aging::SWEEP_EVERY_MS {
+            return;
+        }
+        self.swept.store(now.max(1), Ordering::Relaxed);
+        self.tap_clients
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sweep(now);
+        self.inproc_tuples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .sweep(now);
+        if self.pid != 0 {
+            return;
+        }
+        let gone = {
+            let mut g = self.lock();
+            if g.recorded.is_some() || g.exited.is_some() {
+                return;
+            }
+            let before = now.saturating_sub(crate::aging::UNUSED_MS);
+            g.flows.expire(before) + g.logs.expire(before) + g.connections.expire(before)
+        };
+        if gone > 0 {
+            self.notice(
+                NoticeLevel::Info,
+                format!(
+                    "{gone} row{} nobody updated for a day {} let go (a proxy keeps a day of traffic)",
+                    if gone == 1 { "" } else { "s" },
+                    if gone == 1 { "was" } else { "were" }
+                ),
+            );
+        }
     }
 
     pub(crate) fn notice(&self, level: NoticeLevel, message: impl Into<String>) {
@@ -630,5 +795,146 @@ impl Hub {
         }
         g.subscribers.push((tx, seq));
         rx
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::aging::{SWEEP_EVERY_MS, UNUSED_MS};
+    use crate::model::{Flow, HeapTypeStat, LogRecord, Millis, ProcessInfo};
+
+    pub(crate) fn hub(pid: u32, flows: usize, logs: usize) -> Hub {
+        let info = SessionInfo {
+            session: "t".into(),
+            process: ProcessInfo {
+                pid,
+                name: "server".into(),
+                command: "server".into(),
+                path: None,
+            },
+            launched: false,
+            capabilities: crate::caps::capabilities(),
+            earwig_version: "t".into(),
+        };
+        Hub::new(info, 100, flows, logs)
+    }
+
+    fn flow(id: u64, ts_ms: Millis) -> Event {
+        Event::Flow(Box::new(Flow {
+            id,
+            ts_ms,
+            ..Flow::default()
+        }))
+    }
+
+    fn notices(h: &Hub, about: &str) -> usize {
+        h.lock()
+            .notices
+            .iter()
+            .filter(|n| n.message.contains(about))
+            .count()
+    }
+
+    #[test]
+    fn a_proxy_lets_go_of_rows_untouched_for_a_day_and_says_so() {
+        let h = hub(0, 1000, 1000);
+        let t0 = 10 * UNUSED_MS;
+        h.emit(flow(1, t0));
+        h.emit(flow(2, t0 + UNUSED_MS));
+        h.sweep(t0 + UNUSED_MS + 1);
+        let ids: Vec<u64> = h.lock().flows.rows().iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![2]);
+        assert_eq!(notices(&h, "nobody updated for a day"), 1);
+        // Gated: a second sweep this soon does nothing.
+        h.emit(flow(3, t0));
+        h.sweep(t0 + UNUSED_MS + 2);
+        assert_eq!(h.lock().flows.len(), 2);
+        h.sweep(t0 + UNUSED_MS + 1 + SWEEP_EVERY_MS);
+        assert_eq!(h.lock().flows.len(), 1);
+    }
+
+    #[test]
+    fn a_session_on_a_process_keeps_its_rows_within_the_caps() {
+        let h = hub(4242, 1000, 1000);
+        h.emit(flow(1, 0));
+        h.sweep(5 * UNUSED_MS);
+        assert_eq!(h.lock().flows.len(), 1);
+    }
+
+    #[test]
+    fn the_shared_address_sets_go_after_a_day_unused() {
+        let h = hub(4242, 10, 10);
+        let a: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let t0 = 10 * UNUSED_MS;
+        h.tap_clients.lock().unwrap().insert(a, (), t0);
+        assert!(h.tap_clients.lock().unwrap().contains(&a, t0 + 1));
+        h.sweep(t0 + 2 * UNUSED_MS);
+        assert!(h.tap_clients.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dropped_rows_are_announced_once() {
+        let h = hub(4242, 10, 10);
+        for i in 0..100 {
+            h.emit(flow(i, i));
+            h.emit(Event::Log(LogRecord {
+                id: i,
+                pid: 4242,
+                ts_ms: i,
+                level: crate::model::Level::Info,
+                source: crate::model::LogSource::Stdout,
+                target: None,
+                message: "x".into(),
+                fields: Default::default(),
+                format: Default::default(),
+                raw: "x".into(),
+                access: None,
+            }));
+        }
+        assert_eq!(notices(&h, "Traffic: older rows were dropped"), 1);
+        assert_eq!(notices(&h, "Logs: older lines were dropped"), 1);
+        assert!(h.lock().flows.dropped() > 0);
+    }
+
+    #[test]
+    fn old_heap_snapshots_keep_their_totals_only() {
+        let h = hub(4242, 10, 10);
+        let snap = |i: u64| HeapSnapshot {
+            pid: 4242,
+            ts_ms: i,
+            physical_footprint: Some(i),
+            malloc_bytes: Some(i),
+            malloc_count: None,
+            by_type: vec![HeapTypeStat {
+                name: "T".into(),
+                module: None,
+                count: 1,
+                bytes: 1,
+                kind: None,
+            }],
+            id: i,
+            source: Default::default(),
+            footprint_peak: None,
+            size_classes: Vec::new(),
+            zones: Vec::new(),
+            regions: Vec::new(),
+            js_heap: None,
+            python: None,
+            notes: Vec::new(),
+        };
+        for i in 0..40 {
+            h.emit(Event::HeapSnapshot(Box::new(snap(i))));
+        }
+        let g = h.lock();
+        let with: Vec<usize> = (0..g.heap.len())
+            .filter(|&i| !g.heap[i].by_type.is_empty())
+            .collect();
+        let mut want = vec![0];
+        want.extend(40 - crate::model::HEAP_DETAIL_KEPT..40);
+        assert_eq!(with, want, "the first and the newest keep theirs");
+        assert!(g.heap.iter().all(|s| s.malloc_bytes.is_some()));
+        drop(g);
+        assert_eq!(notices(&h, "Heap: older snapshots keep only"), 1);
     }
 }

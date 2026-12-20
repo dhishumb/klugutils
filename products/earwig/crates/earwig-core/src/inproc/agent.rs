@@ -241,6 +241,19 @@ fn read_line(r: &mut BufReader<UnixStream>, buf: &mut Vec<u8>) -> std::io::Resul
     }
 }
 
+/// Empty `buf` for the next line, and give back the memory a big reply
+/// (a heap snapshot can be megabytes) took: an agent stays connected for
+/// as long as its program runs.
+fn release_line(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > KEEP_BUF {
+        *buf = Vec::new();
+    }
+}
+
+/// Reply buffer kept between lines.
+const KEEP_BUF: usize = 256 * 1024;
+
 fn serve(stream: UnixStream, shared: Arc<Shared>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -295,7 +308,7 @@ fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 {
                     let _ = tx.send(v);
                 }
-                buf.clear();
+                release_line(&mut buf);
             }
         }
     }
@@ -311,6 +324,17 @@ fn serve(stream: UnixStream, shared: Arc<Shared>) {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[test]
+    fn a_big_reply_does_not_keep_its_buffer() {
+        let mut buf = vec![0u8; 8 << 20];
+        release_line(&mut buf);
+        assert!(buf.is_empty() && buf.capacity() <= KEEP_BUF);
+        let mut small = Vec::with_capacity(1024);
+        small.extend_from_slice(b"{}");
+        release_line(&mut small);
+        assert_eq!(small.capacity(), 1024, "a small buffer is reused");
+    }
 
     #[test]
     fn hello_request_reply_and_disconnect() {

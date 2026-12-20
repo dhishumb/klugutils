@@ -46,10 +46,23 @@ there would otherwise use (and move into) your real one.
 - **Nothing held over a day.** Every long-lived in-memory structure in a
   long-running earwig (the window, the shared proxy) has a size bound and
   lets go of what has not been used for 24 hours, with a test for both.
-  Present: CA leaf certificates (`proxy/ca.rs`, also remade after 7 days),
-  the reverse-DNS cache (`dns.rs`), the session tables (row caps), other
-  builds' helper folders (`inproc::prune_helpers`). A new cache or map gets
-  both in the same change.
+  Present: one helper, `aging::AgedMap` / `AgedSet` / `RecentIds` (bound
+  plus a 24 h sweep, at most every 10 min, injectable clock). Its users:
+  the reverse-DNS cache (`dns.rs`); the tracker's process names and DNS
+  answers (`session/conns.rs`); capture DNS names (`capture/mod.rs`); the
+  hub's tap and in-process client addresses; the proxy's refused hosts;
+  tailed log files (`session/logs.rs`); CA leaf certificates
+  (`proxy/ca.rs`, also remade after 7 days); other builds' helper folders
+  (`inproc::prune_helpers`). Session tables have row caps plus a 64 MB
+  budget for traffic and logs (bodies go first, and the row says so), and
+  proxy-only sessions (pid 0) drop rows untouched for a day (`Hub::sweep`,
+  `SessionView::expire_unused`). Heap snapshots keep their breakdown for
+  the newest 20. Profiles are the user's data: bound only. The window
+  reads its sessions in `App::logic`, so a hidden window does not pile up
+  events. A bound that drops data says so once. The soak that measures
+  all this is `soak_tests.rs` and `earwig-ui/tests/memory.rs` (ignored
+  tests; `docs/ARCHITECTURE.md` "Memory"). A new cache or map gets both
+  in the same change.
 - **Commented config.** earwig has no config file today (the window
   remembers two choices in `window.json`). If one is added, every option
   goes in it as a commented line with its default, and every new option

@@ -701,10 +701,30 @@ pub fn shell_init(shell: proxy::shell::Shell, default_on: bool, json: bool) -> i
     0
 }
 
+/// What `human` has printed: flows by id (the last [`PRINTED_FLOWS`]: a
+/// stream can run for days), and marks for the one-off lines.
+struct Printed {
+    flows: earwig_core::aging::RecentIds,
+    marks: HashSet<u64>,
+}
+
+/// Flow ids remembered as printed. A flow is re-sent only while it is in
+/// progress, so a repeat never comes from this far back.
+const PRINTED_FLOWS: usize = 16_384;
+
+impl Default for Printed {
+    fn default() -> Self {
+        Printed {
+            flows: earwig_core::aging::RecentIds::new(PRINTED_FLOWS),
+            marks: HashSet::new(),
+        }
+    }
+}
+
 /// One line for a flow, printed once: an HTTP exchange when it
 /// completes, a TLS connection when its SNI is known, other flows when
 /// they end.
-fn human_flow(f: &Flow, printed: &mut HashSet<u64>) -> Option<String> {
+fn human_flow(f: &Flow, printed: &mut earwig_core::aging::RecentIds) -> Option<String> {
     let done = match f.kind {
         k if k.is_http() => {
             f.response.as_ref().is_some_and(|r| r.complete)
@@ -832,7 +852,7 @@ pub(crate) fn aws_line(a: &earwig_core::aws::AwsCall) -> String {
 
 /// Human-readable form of an event; `None` for ones not worth a line
 /// (byte-count updates of connections already shown).
-fn human(env: &Envelope, printed: &mut HashSet<u64>) -> Option<String> {
+fn human(env: &Envelope, printed: &mut Printed) -> Option<String> {
     match &env.event {
         Event::Started(i) => Some(format!(
             "earwig: watching {} (pid {}) · {}",
@@ -867,10 +887,10 @@ fn human(env: &Envelope, printed: &mut HashSet<u64>) -> Option<String> {
                 c.bytes_out.map(human_bytes).unwrap_or_else(|| "-".into()),
             ))
         }
-        Event::Flow(f) => human_flow(f, printed),
-        Event::Overview(o) => extra::human_overview_event(o, printed),
-        Event::Tap(t) => extra::human_tap(t, printed),
-        Event::InProcess(s) => extra::human_in_process(s, printed),
+        Event::Flow(f) => human_flow(f, &mut printed.flows),
+        Event::Overview(o) => extra::human_overview_event(o, &mut printed.marks),
+        Event::Tap(t) => extra::human_tap(t, &mut printed.marks),
+        Event::InProcess(s) => extra::human_in_process(s, &mut printed.marks),
         Event::Notice(n) => Some(format!("earwig: {}", n.message)),
         Event::Proxy(p) if p.running && p.connections == 0 => Some(format!(
             "earwig: HTTPS proxy on {} ({} {}); only programs given its variables are decrypted",
@@ -1109,7 +1129,7 @@ fn pump(session: &Session, o: &StreamOpts, json: bool, on_signal: OnSignal) -> O
         .map(|s| Instant::now() + Duration::from_secs_f64(s.max(0.0)));
     let stdout = std::io::stdout();
     let mut out = stdout.lock();
-    let mut printed = HashSet::new();
+    let mut printed = Printed::default();
     let mut tapper = extra::Tapper::new(o);
     loop {
         let sig = LAST_SIGNAL.swap(0, std::sync::atomic::Ordering::SeqCst);
@@ -1528,4 +1548,28 @@ pub fn run(
     // Stopping kills the child if --for ended the run first.
     session.stop();
     code.unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stream_remembers_a_bounded_number_of_printed_flows() {
+        let mut printed = Printed::default();
+        let done = |id: u64| Flow {
+            id,
+            end_ms: Some(1),
+            ..Flow::default()
+        };
+        for id in 1..=(3 * PRINTED_FLOWS as u64) {
+            assert!(human_flow(&done(id), &mut printed.flows).is_some());
+        }
+        assert!(printed.flows.len() <= PRINTED_FLOWS);
+        let last = 3 * PRINTED_FLOWS as u64;
+        assert!(
+            human_flow(&done(last), &mut printed.flows).is_none(),
+            "a recent flow is printed once"
+        );
+    }
 }

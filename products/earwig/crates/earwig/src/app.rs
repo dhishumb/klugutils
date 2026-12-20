@@ -168,7 +168,27 @@ impl EarwigApp {
     }
 }
 
+impl EarwigApp {
+    /// Take in what every session has sent. Runs before each frame and,
+    /// while the window is hidden (minimized, covered, the screen
+    /// locked), on its own: eframe then calls `logic` but not `ui`, and a
+    /// session's events would otherwise pile up unread for as long as the
+    /// window stays hidden.
+    fn keep_up(&mut self, ctx: &egui::Context) {
+        for s in &mut self.sessions {
+            s.pump();
+        }
+        if !self.sessions.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+}
+
 impl eframe::App for EarwigApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.keep_up(ctx);
+    }
+
     fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         // About a quarter of the window, within reason; the user can drag
@@ -194,14 +214,11 @@ impl eframe::App for EarwigApp {
             if let Some(e) = &self.error {
                 ui.colored_label(Tone::Bad.of(ui), e);
             }
-            // Keep background sessions' channels drained; names follow the
-            // list's "Names: Folder | Package".
+            // Names follow the list's "Names: Folder | Package" (`logic`
+            // keeps every session's channel drained).
             let naming = self.picker.naming();
-            for (i, s) in self.sessions.iter_mut().enumerate() {
+            for s in self.sessions.iter_mut() {
                 s.set_naming(naming);
-                if i != self.active {
-                    s.pump();
-                }
             }
             if self.sessions.is_empty() {
                 ui.add_space(24.0);

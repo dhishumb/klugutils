@@ -9,8 +9,8 @@
 //! directory and executable are in each card's tooltip.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -69,12 +69,21 @@ pub fn category_hue(c: AppCategory) -> Hue {
     }
 }
 
+/// The newest scan, waiting for the list to be drawn. Only the newest: a
+/// list nobody draws (the side panel hidden, the window minimized for a
+/// day) must not pile up a scan every two seconds.
+type Latest = Arc<Mutex<Option<Result<Vec<Listener>, String>>>>;
+
+fn publish(latest: &Latest, scan: Result<Vec<Listener>, String>) {
+    *latest.lock().unwrap_or_else(|e| e.into_inner()) = Some(scan);
+}
+
 /// The listening apps, refreshed in the background. See the module docs.
 pub struct ListenerPicker {
     listeners: Vec<Listener>,
     cards: Vec<Card>,
     error: Option<String>,
-    rx: Receiver<Result<Vec<Listener>, String>>,
+    latest: Latest,
     /// Wakes the background thread for an early scan.
     wake: Option<Sender<()>>,
     /// Pids selected for "Open N".
@@ -102,9 +111,10 @@ impl ListenerPicker {
     /// [`ListenerPicker::refresh`] asks) and repaints `ctx`. The thread
     /// ends when the picker is dropped.
     pub fn new(ctx: &egui::Context, every: Duration) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let latest = Latest::default();
         let (wake, woken) = mpsc::channel::<()>();
         let ctx = ctx.clone();
+        let slot = Arc::clone(&latest);
         let _ = thread::Builder::new()
             .name("earwig-listeners".into())
             .spawn(move || {
@@ -112,9 +122,7 @@ impl ListenerPicker {
                 let mut scanner = ListenerScanner::new();
                 loop {
                     let r = scanner.scan().map_err(|e| e.to_string());
-                    if tx.send(r).is_err() {
-                        return;
-                    }
+                    publish(&slot, r);
                     ctx.request_repaint();
                     match woken.recv_timeout(every) {
                         Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -122,7 +130,7 @@ impl ListenerPicker {
                     }
                 }
             });
-        let mut p = Self::empty(rx);
+        let mut p = Self::empty(latest);
         p.wake = Some(wake);
         p
     }
@@ -131,18 +139,17 @@ impl ListenerPicker {
     /// screenshots and demos. [`ListenerPicker::set_listeners`] replaces
     /// the list as a scan would.
     pub fn with_listeners(listeners: Vec<Listener>) -> Self {
-        let (_tx, rx) = mpsc::channel();
-        let mut p = Self::empty(rx);
+        let mut p = Self::empty(Latest::default());
         p.set_listeners(listeners);
         p
     }
 
-    fn empty(rx: Receiver<Result<Vec<Listener>, String>>) -> Self {
+    fn empty(latest: Latest) -> Self {
         ListenerPicker {
             listeners: Vec::new(),
             cards: Vec::new(),
             error: None,
-            rx,
+            latest,
             wake: None,
             selected: BTreeSet::new(),
             filter: String::new(),
@@ -259,12 +266,11 @@ impl ListenerPicker {
     }
 
     fn drain(&mut self) {
-        loop {
-            match self.rx.try_recv() {
-                Ok(Ok(l)) => self.set_listeners(l),
-                Ok(Err(e)) => self.error = Some(e),
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
+        let scan = self.latest.lock().unwrap_or_else(|e| e.into_inner()).take();
+        match scan {
+            Some(Ok(l)) => self.set_listeners(l),
+            Some(Err(e)) => self.error = Some(e),
+            None => {}
         }
     }
 
@@ -1185,5 +1191,21 @@ fn ago(t: earwig_core::Millis) -> String {
         60..3600 => format!("{}m", s / 60),
         3600..86_400 => format!("{}h", s / 3600),
         _ => format!("{}d", s / 86_400),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_list_nobody_draws_holds_only_the_newest_scan() {
+        let mut p = ListenerPicker::with_listeners(Vec::new());
+        for i in 0..1000 {
+            publish(&p.latest, Err(format!("scan {i}")));
+        }
+        p.drain();
+        assert_eq!(p.error.as_deref(), Some("scan 999"));
+        assert!(p.latest.lock().unwrap().is_none(), "taken");
     }
 }

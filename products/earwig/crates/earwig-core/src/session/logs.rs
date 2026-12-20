@@ -1,9 +1,8 @@
 //! Log sources: log files the process has open, the unified log, and the
 //! stdout/stderr of launched processes.
 
-use std::collections::HashMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -12,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::conns::nap;
 use super::hub::Hub;
 use super::{SessionOptions, UnifiedLog};
+use crate::aging::AgedMap;
 use crate::event::{Event, NoticeLevel};
 use crate::logparse::{LineParser, ParsedLine, parse_access, parse_line, parse_oslog};
 use crate::model::{
@@ -103,6 +103,91 @@ impl LineSink {
     }
 }
 
+/// Longest log line kept. A longer line (a progress bar redrawn with
+/// `\r` for hours, a binary file taken for a log) keeps its first
+/// [`MAX_LINE`] bytes and says it was cut; the rest is skipped up to the
+/// next newline.
+pub(crate) const MAX_LINE: usize = 64 * 1024;
+/// Appended to a line cut at [`MAX_LINE`].
+pub(crate) const CUT_NOTE: &str = " ... [earwig: line cut at 64 KiB]";
+/// Bytes read from a file or pipe at a time.
+const READ_CHUNK: usize = 64 * 1024;
+/// Bytes a tail reads per turn (a rotated file is read from its start in
+/// turns, never whole into memory).
+const READ_PER_TURN: u64 = 8 << 20;
+/// Files tailed at once; past this the one found least recently goes.
+const MAX_TAILS: usize = 256;
+
+/// Splits a byte stream into lines, holding at most [`MAX_LINE`] bytes of
+/// a line not yet ended.
+#[derive(Debug, Default)]
+pub(crate) struct LineSplitter {
+    partial: Vec<u8>,
+    cut: bool,
+}
+
+impl LineSplitter {
+    /// Feed bytes; `f` gets each line ended in them (lossy UTF-8, without
+    /// the newline; a cut line ends with [`CUT_NOTE`]).
+    pub(crate) fn feed(&mut self, mut data: &[u8], mut f: impl FnMut(String)) {
+        while let Some(nl) = data.iter().position(|b| *b == b'\n') {
+            self.push(&data[..nl]);
+            f(self.take());
+            data = &data[nl + 1..];
+        }
+        self.push(data);
+    }
+
+    fn push(&mut self, d: &[u8]) {
+        let room = MAX_LINE.saturating_sub(self.partial.len());
+        if d.len() > room {
+            self.cut = true;
+        }
+        self.partial.extend_from_slice(&d[..room.min(d.len())]);
+    }
+
+    fn take(&mut self) -> String {
+        let mut line = String::from_utf8_lossy(&self.partial).into_owned();
+        if self.cut {
+            line.push_str(CUT_NOTE);
+        }
+        self.reset();
+        line
+    }
+
+    /// Forget the line in progress (the file was truncated).
+    pub(crate) fn reset(&mut self) {
+        self.partial.clear();
+        self.cut = false;
+    }
+
+    /// The unended last line, at the end of the stream.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        (!self.partial.is_empty() || self.cut).then(|| self.take())
+    }
+}
+
+/// Feed `r` through a [`LineSplitter`] until end of stream or `stop`;
+/// `f` gets each line, the unended last one too.
+fn read_lines(mut r: impl Read, stop: impl Fn() -> bool, mut f: impl FnMut(String)) {
+    let mut split = LineSplitter::default();
+    let mut buf = vec![0u8; READ_CHUNK];
+    loop {
+        if stop() {
+            return;
+        }
+        match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => split.feed(&buf[..n], &mut f),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    if let Some(last) = split.finish() {
+        f(last);
+    }
+}
+
 /// A Traffic row for an access-log line, when no packet capture runs and
 /// the request did not come through earwig's tap (which shows it in
 /// full already).
@@ -180,7 +265,7 @@ struct Tail {
     file: File,
     ino: u64,
     pos: u64,
-    partial: Vec<u8>,
+    lines: LineSplitter,
     /// Opened mid-file: the first line read is partial and is dropped.
     skip_first: bool,
     sink: LineSink,
@@ -198,7 +283,7 @@ impl Tail {
             file,
             ino: meta.ino(),
             pos: start,
-            partial: Vec::new(),
+            lines: LineSplitter::default(),
             skip_first: start > 0,
             sink: LineSink::new(LogSource::File {
                 path: path.to_string(),
@@ -206,7 +291,8 @@ impl Tail {
         })
     }
 
-    /// Emit lines appended since the last read.
+    /// Emit lines appended since the last read (up to
+    /// [`READ_PER_TURN`] bytes; the rest next turn).
     fn read_new(&mut self, hub: &Hub) {
         let Ok(meta) = self.file.metadata() else {
             return;
@@ -215,37 +301,41 @@ impl Tail {
         if len < self.pos {
             // truncated: start over
             self.pos = 0;
-            self.partial.clear();
+            self.lines.reset();
             self.skip_first = false;
             if self.file.seek(SeekFrom::Start(0)).is_err() {
                 return;
             }
         }
-        if len == self.pos {
-            return;
+        let mut buf = vec![0u8; READ_CHUNK];
+        let mut left = (len - self.pos).min(READ_PER_TURN);
+        let Tail {
+            file,
+            pos,
+            lines,
+            skip_first,
+            sink,
+            pid,
+            ..
+        } = self;
+        while left > 0 {
+            let want = (left as usize).min(buf.len());
+            let n = match file.read(&mut buf[..want]) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            *pos += n as u64;
+            left -= n as u64;
+            lines.feed(&buf[..n], |line| {
+                if *skip_first {
+                    *skip_first = false;
+                } else {
+                    sink.line(hub, *pid, &line);
+                }
+            });
         }
-        let mut buf = Vec::new();
-        if (&mut self.file)
-            .take(len - self.pos)
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            return;
-        }
-        self.pos += buf.len() as u64;
-        self.partial.extend_from_slice(&buf);
-        let mut start = 0;
-        while let Some(nl) = self.partial[start..].iter().position(|b| *b == b'\n') {
-            let end = start + nl;
-            if self.skip_first {
-                self.skip_first = false;
-            } else {
-                let line = String::from_utf8_lossy(&self.partial[start..end]).into_owned();
-                self.sink.line(hub, self.pid, &line);
-            }
-            start = end + 1;
-        }
-        self.partial.drain(..start);
     }
 
     /// The path now names a different file (rotated): follow the new one
@@ -284,7 +374,9 @@ const READ_EVERY: Duration = Duration::from_millis(250);
 /// The file thread: rescans open files, tails log-like ones, and starts the
 /// unified log when the policy says so.
 pub(crate) fn run_files(hub: Arc<Hub>, opts: SessionOptions, launched: bool) {
-    let mut tails: HashMap<String, Tail> = HashMap::new();
+    // Files the process no longer has open go a day after it last had
+    // them (a log named by date is a new file every day).
+    let mut tails: AgedMap<String, Tail> = AgedMap::new(MAX_TAILS);
     let mut use_lsof = false;
     let mut last_scan: Option<Instant> = None;
     let mut oslog_decided = false;
@@ -315,25 +407,26 @@ pub(crate) fn run_files(hub: Arc<Hub>, opts: SessionOptions, launched: bool) {
                     }
                 }
             }
+            let now = now_ms();
             for (pid, path) in found {
-                if let Some(t) = tails.get(&path)
+                if let Some(t) = tails.get(&path, now)
                     && !t.rotated()
                 {
                     continue;
                 }
                 // New, or rotated: (re)open. A rotated file is read from its
                 // start; a newly found one from a little before its end.
-                let backfill = if tails.contains_key(&path) {
+                let backfill = if tails.peek(&path).is_some() {
                     u64::MAX
                 } else {
                     opts.log_backfill_bytes
                 };
                 match Tail::open(&path, pid, backfill) {
                     Ok(t) => {
-                        if !tails.contains_key(&path) {
+                        if tails.peek(&path).is_none() {
                             hub.notice(NoticeLevel::Info, format!("tailing {path}"));
                         }
-                        tails.insert(path, t);
+                        tails.insert(path, t, now);
                     }
                     Err(e) => hub.notice(NoticeLevel::Warn, format!("cannot read {path}: {e}")),
                 }
@@ -377,6 +470,7 @@ pub(crate) fn run_files(hub: Arc<Hub>, opts: SessionOptions, launched: bool) {
         for t in tails.values_mut() {
             t.read_new(&hub);
         }
+        tails.tick(now_ms());
         if stopping {
             return;
         }
@@ -475,37 +569,105 @@ fn run_oslog(hub: Arc<Hub>) {
         ),
     );
     let mut sink = LineSink::new(LogSource::UnifiedLog);
-    for line in BufReader::new(stdout).lines() {
-        let Ok(line) = line else { break };
-        if hub.stopping() {
-            break;
-        }
-        if let Some(p) = parse_oslog(&line) {
-            sink.parsed(&hub, hub.pid, p);
-        }
-    }
+    read_lines(
+        stdout,
+        || hub.stopping(),
+        |line| {
+            if let Some(p) = parse_oslog(&line) {
+                sink.parsed(&hub, hub.pid, p);
+            }
+        },
+    );
 }
 
 /// Read a launched process's stdout or stderr until EOF.
 pub(crate) fn run_pipe(hub: Arc<Hub>, pid: u32, source: LogSource, pipe: impl Read) {
     let mut sink = LineSink::new(source);
-    let mut reader = BufReader::new(pipe);
-    let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                let line = String::from_utf8_lossy(&buf);
-                sink.line(&hub, pid, &line);
-            }
-        }
-    }
+    read_lines(pipe, || false, |line| sink.line(&hub, pid, &line));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aging::{SWEEP_EVERY_MS, UNUSED_MS};
+
+    fn messages(hub: &Hub) -> Vec<String> {
+        hub.lock()
+            .logs
+            .rows()
+            .iter()
+            .map(|l| l.message.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_line_without_a_newline_keeps_at_most_64_kib() {
+        let mut split = LineSplitter::default();
+        let mut lines = Vec::new();
+        // A progress bar redrawn with \r for a long time: 8 MB, no newline.
+        let chunk = "progress 42%\r".repeat(5000);
+        for _ in 0..(8 << 20) / chunk.len() {
+            split.feed(chunk.as_bytes(), |l| lines.push(l));
+            assert!(split.partial.len() <= MAX_LINE);
+        }
+        split.feed(b"\ndone\n", |l| lines.push(l));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with(CUT_NOTE));
+        assert_eq!(lines[0].len(), MAX_LINE + CUT_NOTE.len());
+        assert_eq!(lines[1], "done");
+        assert!(split.finish().is_none());
+    }
+
+    #[test]
+    fn lines_from_a_pipe_are_cut_and_the_last_unended_one_kept() {
+        let hub = Arc::new(crate::session::hub::tests::hub(4242, 100, 100));
+        let mut out = vec![b'x'; 1 << 20];
+        out.extend_from_slice(b"\nnext\nlast without newline");
+        run_pipe(
+            Arc::clone(&hub),
+            4242,
+            LogSource::Stdout,
+            std::io::Cursor::new(out),
+        );
+        let m = messages(&hub);
+        assert_eq!(
+            m.len(),
+            3,
+            "{:?}",
+            m.iter().map(String::len).collect::<Vec<_>>()
+        );
+        assert!(m[0].len() <= MAX_LINE + CUT_NOTE.len() && m[0].ends_with("line cut at 64 KiB]"));
+        assert_eq!(m[1], "next");
+        assert_eq!(m[2], "last without newline");
+    }
+
+    #[test]
+    fn a_tail_reads_a_big_file_in_turns_and_goes_after_a_day_unused() {
+        let dir = std::env::temp_dir().join(format!("ew-tail-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("app.log");
+        let line = "INFO a line of a big log file that rotated\n";
+        let n = (READ_PER_TURN as usize * 3 / 2) / line.len();
+        std::fs::write(&path, line.repeat(n)).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let p = path.to_str().unwrap();
+        let hub = crate::session::hub::tests::hub(4242, 100, 100);
+        // From the start, as after a rotation.
+        let mut t = Tail::open(p, 4242, len).unwrap();
+        t.read_new(&hub);
+        assert_eq!(t.pos, READ_PER_TURN, "one turn's worth");
+        t.read_new(&hub);
+        assert_eq!(t.pos, len, "the rest next turn");
+        // A file the process no longer has open goes a day later.
+        let mut tails: AgedMap<String, Tail> = AgedMap::new(MAX_TAILS);
+        let t0 = 10 * UNUSED_MS;
+        tails.insert(p.to_string(), t, t0);
+        tails.tick(t0 + SWEEP_EVERY_MS);
+        assert!(!tails.is_empty(), "still in use");
+        tails.tick(t0 + UNUSED_MS + 2 * SWEEP_EVERY_MS);
+        assert!(tails.is_empty(), "dropped, and its file closed");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn log_like_paths() {

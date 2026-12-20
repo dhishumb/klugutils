@@ -88,6 +88,35 @@ pub trait Tabular: Clone {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// Bytes a [`TableData`] of these rows may hold (by
+    /// [`Tabular::heap_bytes`]) before it drops detail from its oldest
+    /// rows ([`Tabular::shed_detail`]), then the oldest rows. Unbounded by
+    /// default: the row cap is the only bound.
+    const BYTE_BUDGET: usize = usize::MAX;
+
+    /// About how many bytes the row holds (its strings and buffers), for
+    /// [`Tabular::BYTE_BUDGET`]. An estimate, cheap to compute.
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+
+    /// Drop the row's bulky detail (bodies, previews), keeping what the
+    /// table shows. Returns false when there was nothing to drop.
+    fn shed_detail(&mut self) -> bool {
+        false
+    }
+
+    /// When the row last changed, for tables that let go of rows nobody
+    /// has updated for a day ([`TableData::expire`]). `None`: never.
+    fn touched_ms(&self) -> Option<Millis> {
+        None
+    }
+}
+
+/// The length of an optional string.
+pub(crate) fn opt_len(s: &Option<String>) -> usize {
+    s.as_ref().map_or(0, String::len)
 }
 
 /// Sort, per-column filters and search over a [`Tabular`] type.
@@ -239,7 +268,11 @@ pub fn select<T: Tabular>(rows: &[T], query: &Query<T::Column>, now_ms: Millis) 
     idx
 }
 
-/// Rows keyed by [`Tabular::row_id`], in arrival order, capped in size.
+/// Rows keyed by [`Tabular::row_id`], in arrival order, capped in size:
+/// at most `cap` rows, and at most [`Tabular::BYTE_BUDGET`] bytes (the
+/// oldest rows lose their detail first, then go). [`TableData::dropped`]
+/// and [`TableData::shed`] count what the bounds took, so a view can say
+/// so.
 #[derive(Clone, Debug)]
 pub struct TableData<T: Tabular> {
     rows: Vec<T>,
@@ -247,6 +280,12 @@ pub struct TableData<T: Tabular> {
     cap: usize,
     version: u64,
     layout: u64,
+    /// [`Tabular::heap_bytes`] of every row (budgeted types only).
+    bytes: usize,
+    /// Rows before this index have had their detail dropped.
+    shed_to: usize,
+    dropped: u64,
+    shed: u64,
 }
 
 impl<T: Tabular> TableData<T> {
@@ -258,6 +297,22 @@ impl<T: Tabular> TableData<T> {
             cap: cap.max(1),
             version: 0,
             layout: 0,
+            bytes: 0,
+            shed_to: 0,
+            dropped: 0,
+            shed: 0,
+        }
+    }
+
+    fn budgeted() -> bool {
+        T::BYTE_BUDGET != usize::MAX
+    }
+
+    fn weight(row: &T) -> usize {
+        if Self::budgeted() {
+            row.heap_bytes() + std::mem::size_of::<T>()
+        } else {
+            0
         }
     }
 
@@ -266,24 +321,90 @@ impl<T: Tabular> TableData<T> {
     pub fn upsert(&mut self, row: T) -> bool {
         self.version += 1;
         let id = row.row_id();
+        let w = Self::weight(&row);
         if let Some(&i) = self.index.get(&id) {
+            self.bytes = self.bytes.saturating_sub(Self::weight(&self.rows[i])) + w;
             self.rows[i] = row;
+            self.keep_budget();
             return false;
         }
         self.index.insert(id, self.rows.len());
         self.rows.push(row);
+        self.bytes += w;
         if self.rows.len() > self.cap {
-            let drop = (self.cap / 10).max(1).min(self.rows.len());
-            self.rows.drain(..drop);
-            self.layout += 1;
-            self.index = self
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r.row_id(), i))
-                .collect();
+            self.drop_oldest((self.cap / 10).max(1));
         }
+        self.keep_budget();
         true
+    }
+
+    /// Drop the `n` oldest rows.
+    fn drop_oldest(&mut self, n: usize) {
+        let n = n.min(self.rows.len());
+        if n == 0 {
+            return;
+        }
+        if Self::budgeted() {
+            let gone: usize = self.rows[..n].iter().map(Self::weight).sum();
+            self.bytes = self.bytes.saturating_sub(gone);
+        }
+        self.rows.drain(..n);
+        self.shed_to = self.shed_to.saturating_sub(n);
+        self.dropped += n as u64;
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.layout += 1;
+        self.index = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.row_id(), i))
+            .collect();
+    }
+
+    /// Over the byte budget: drop the detail of the oldest rows until
+    /// under it, and when every row is down to its summary, the oldest
+    /// rows.
+    fn keep_budget(&mut self) {
+        if self.bytes <= T::BYTE_BUDGET {
+            return;
+        }
+        // Down to 90%, so this runs now and then rather than per row.
+        let target = T::BYTE_BUDGET / 10 * 9;
+        while self.bytes > target && self.shed_to < self.rows.len() {
+            let i = self.shed_to;
+            let before = Self::weight(&self.rows[i]);
+            if self.rows[i].shed_detail() {
+                self.shed += 1;
+                self.bytes = self.bytes.saturating_sub(before) + Self::weight(&self.rows[i]);
+            }
+            self.shed_to += 1;
+        }
+        while self.bytes > target && self.rows.len() > 1 {
+            self.drop_oldest((self.rows.len() / 10).max(1));
+        }
+    }
+
+    /// Let go of the rows nobody has updated since `before_ms`
+    /// ([`Tabular::touched_ms`]); returns how many went.
+    pub fn expire(&mut self, before_ms: Millis) -> usize {
+        let n = self.rows.len();
+        self.rows
+            .retain(|r| r.touched_ms().is_none_or(|t| t >= before_ms));
+        let gone = n - self.rows.len();
+        if gone > 0 {
+            self.version += 1;
+            self.dropped += gone as u64;
+            self.shed_to = 0;
+            self.bytes = self.rows.iter().map(Self::weight).sum();
+            self.reindex();
+            if self.rows.len() < self.rows.capacity() / 4 {
+                self.rows.shrink_to_fit();
+            }
+        }
+        gone
     }
 
     pub fn clear(&mut self) {
@@ -291,6 +412,29 @@ impl<T: Tabular> TableData<T> {
         self.layout += 1;
         self.rows.clear();
         self.index.clear();
+        self.bytes = 0;
+        self.shed_to = 0;
+    }
+
+    /// Rows the bounds dropped (the row cap, the byte budget, the day
+    /// unused): not counting [`TableData::clear`].
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    /// The row cap.
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    /// Rows whose detail the byte budget dropped.
+    pub fn shed(&self) -> u64 {
+        self.shed
+    }
+
+    /// The rows' [`Tabular::heap_bytes`] (0 for types without a budget).
+    pub fn bytes(&self) -> usize {
+        self.bytes
     }
 
     pub fn rows(&self) -> &[T] {
@@ -523,6 +667,10 @@ fn opt_num(v: Option<u64>) -> SortKey {
 impl Tabular for Connection {
     type Column = ConnColumn;
 
+    fn touched_ms(&self) -> Option<Millis> {
+        Some(self.closed_ms.unwrap_or(self.last_seen_ms))
+    }
+
     fn columns() -> &'static [ConnColumn] {
         use ConnColumn::*;
         &[
@@ -647,8 +795,102 @@ impl Flow {
     }
 }
 
+/// Traffic tables hold at most this much: past it, the oldest rows lose
+/// their bodies, then go.
+pub const FLOW_BYTES: usize = 64 << 20;
+/// Log tables hold at most this much (long lines mean fewer rows).
+pub const LOG_BYTES: usize = 64 << 20;
+
+fn pairs_len(p: &[(String, String)]) -> usize {
+    p.iter()
+        .map(|(k, v)| k.len() + v.len() + std::mem::size_of::<(String, String)>())
+        .sum()
+}
+
+fn message_bytes(m: &crate::model::HttpMessage) -> usize {
+    std::mem::size_of::<crate::model::HttpMessage>()
+        + opt_len(&m.method)
+        + opt_len(&m.path)
+        + m.version.len()
+        + pairs_len(&m.headers)
+        + pairs_len(&m.trailers)
+        + opt_len(&m.body_preview)
+}
+
+fn proto_bytes(f: &[crate::model::ProtoField]) -> usize {
+    f.iter()
+        .map(|f| {
+            std::mem::size_of::<crate::model::ProtoField>() + f.value.len() + proto_bytes(&f.fields)
+        })
+        .sum()
+}
+
+fn grpc_messages_bytes(m: &[crate::model::GrpcMessage]) -> usize {
+    m.iter()
+        .map(|m| {
+            std::mem::size_of::<crate::model::GrpcMessage>()
+                + opt_len(&m.note)
+                + opt_len(&m.hex)
+                + proto_bytes(&m.fields)
+        })
+        .sum()
+}
+
 impl Tabular for Flow {
     type Column = FlowColumn;
+
+    const BYTE_BUDGET: usize = FLOW_BYTES;
+
+    fn heap_bytes(&self) -> usize {
+        let mut n = opt_len(&self.sni)
+            + opt_len(&self.preview)
+            + opt_len(&self.host)
+            + opt_len(&self.note)
+            + opt_len(&self.process)
+            + opt_len(&self.body_summary)
+            + self.alpn.iter().map(String::len).sum::<usize>();
+        n += self.http.as_ref().map_or(0, message_bytes);
+        n += self.response.as_ref().map_or(0, message_bytes);
+        if let Some(g) = &self.grpc {
+            n += g.service.len()
+                + g.method.len()
+                + opt_len(&g.message)
+                + grpc_messages_bytes(&g.requests)
+                + grpc_messages_bytes(&g.responses);
+        }
+        // The AWS reading: a few names and numbers.
+        if self.aws.is_some() {
+            n += 512;
+        }
+        n
+    }
+
+    /// Bodies and gRPC messages go; the headers, sizes, status and the
+    /// body summary stay, so the row still reads the same in the table.
+    fn shed_detail(&mut self) -> bool {
+        let mut shed = false;
+        for m in [self.http.as_mut(), self.response.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            shed |= m.body_preview.take().is_some();
+        }
+        if let Some(g) = &mut self.grpc
+            && (!g.requests.is_empty() || !g.responses.is_empty())
+        {
+            g.requests = Vec::new();
+            g.responses = Vec::new();
+            shed = true;
+        }
+        if shed {
+            self.detail_dropped = true;
+        }
+        shed
+    }
+
+    fn touched_ms(&self) -> Option<Millis> {
+        Some(self.end_ms.unwrap_or(self.ts_ms).max(self.ts_ms))
+    }
 
     fn columns() -> &'static [FlowColumn] {
         use FlowColumn::*;
@@ -829,6 +1071,30 @@ impl Tabular for Flow {
 
 impl Tabular for LogRecord {
     type Column = LogColumn;
+
+    const BYTE_BUDGET: usize = LOG_BYTES;
+
+    fn heap_bytes(&self) -> usize {
+        self.message.len()
+            + self.raw.len()
+            + opt_len(&self.target)
+            + self
+                .fields
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 64)
+                .sum::<usize>()
+            + self.access.as_ref().map_or(0, |a| {
+                std::mem::size_of::<crate::model::AccessLog>()
+                    + a.method.len()
+                    + a.path.len()
+                    + opt_len(&a.client)
+                    + a.format.len()
+            })
+    }
+
+    fn touched_ms(&self) -> Option<Millis> {
+        Some(self.ts_ms)
+    }
 
     fn columns() -> &'static [LogColumn] {
         &[
@@ -1266,6 +1532,120 @@ mod tests {
         let v = t.version();
         t.clear();
         assert!(t.is_empty() && t.version() > v && t.layout() == 2);
+    }
+
+    /// A row with a body and a 10 KB budget, to see the budget work.
+    #[derive(Clone, Debug)]
+    struct Blob {
+        id: u64,
+        at: Millis,
+        body: Option<String>,
+    }
+
+    impl Tabular for Blob {
+        type Column = u8;
+        const BYTE_BUDGET: usize = 10_000;
+        fn columns() -> &'static [u8] {
+            &[0]
+        }
+        fn column_title(_: u8) -> &'static str {
+            "id"
+        }
+        fn row_id(&self) -> u64 {
+            self.id
+        }
+        fn cell(&self, _: u8, _: Millis) -> String {
+            self.id.to_string()
+        }
+        fn sort_key(&self, _: u8, _: Millis) -> SortKey {
+            SortKey::Num(self.id as i64)
+        }
+        fn heap_bytes(&self) -> usize {
+            opt_len(&self.body)
+        }
+        fn shed_detail(&mut self) -> bool {
+            self.body.take().is_some()
+        }
+        fn touched_ms(&self) -> Option<Millis> {
+            Some(self.at)
+        }
+    }
+
+    fn blob(id: u64, at: Millis, body: usize) -> Blob {
+        Blob {
+            id,
+            at,
+            body: Some("x".repeat(body)),
+        }
+    }
+
+    #[test]
+    fn over_the_byte_budget_the_oldest_rows_lose_their_bodies_first() {
+        let mut t = TableData::new(1000);
+        for i in 0..20 {
+            t.upsert(blob(i, i, 1000));
+        }
+        assert!(t.bytes() <= Blob::BYTE_BUDGET, "{} bytes", t.bytes());
+        assert_eq!(t.len(), 20, "no row dropped while bodies can go");
+        assert_eq!(t.dropped(), 0);
+        assert!(t.shed() > 0);
+        assert!(t.get(0).unwrap().body.is_none(), "the oldest shed first");
+        assert!(t.get(19).unwrap().body.is_some(), "the newest keep theirs");
+        // Summaries only: now rows go, the oldest first.
+        for i in 20..2000 {
+            t.upsert(blob(i, i, 1000));
+        }
+        assert!(t.bytes() <= Blob::BYTE_BUDGET, "{} bytes", t.bytes());
+        assert!(t.dropped() > 0 && t.get(0).is_none() && t.get(1999).is_some());
+        assert_eq!(
+            t.bytes(),
+            t.rows()
+                .iter()
+                .map(TableData::<Blob>::weight)
+                .sum::<usize>(),
+            "the running total matches the rows"
+        );
+    }
+
+    #[test]
+    fn rows_nobody_touched_for_a_day_expire() {
+        let day = crate::aging::UNUSED_MS;
+        let mut t = TableData::new(100);
+        t.upsert(blob(1, 0, 10));
+        t.upsert(blob(2, day, 10));
+        t.upsert(blob(3, 0, 10));
+        t.upsert(blob(3, day + 5, 10)); // updated: touched again
+        let layout = t.layout();
+        assert_eq!(t.expire(1), 1);
+        assert!(t.get(1).is_none() && t.get(2).is_some() && t.get(3).is_some());
+        assert_eq!(t.dropped(), 1);
+        assert!(t.layout() > layout, "indices moved");
+        assert_eq!(t.expire(day), 0, "nothing more to let go");
+        assert_eq!(t.bytes(), 2 * (10 + std::mem::size_of::<Blob>()));
+    }
+
+    #[test]
+    fn a_flows_detail_is_its_bodies_and_the_row_says_so() {
+        use crate::model::HttpMessage;
+        let mut f = Flow {
+            id: 1,
+            kind: FlowKind::Http,
+            http: Some(HttpMessage {
+                is_request: true,
+                body_preview: Some("x".repeat(5000)),
+                ..HttpMessage::default()
+            }),
+            response: Some(HttpMessage {
+                body_preview: Some("y".repeat(7000)),
+                ..HttpMessage::default()
+            }),
+            ..Flow::default()
+        };
+        let before = f.heap_bytes();
+        assert!(before >= 12_000);
+        assert!(f.shed_detail() && f.detail_dropped);
+        assert!(f.heap_bytes() < 1000, "{}", f.heap_bytes());
+        assert!(!f.shed_detail(), "nothing left to drop");
     }
 
     #[test]

@@ -5,14 +5,21 @@
 use std::collections::VecDeque;
 
 use earwig_core::LogRecord;
+use earwig_core::table::Tabular;
+
+fn weight(l: &LogRecord) -> usize {
+    l.heap_bytes() + std::mem::size_of::<LogRecord>()
+}
 use earwig_core::table::clock;
 use egui::{RichText, TextEdit, Ui};
 
 use crate::badge::{badge, level_tone, method_tone, status_tone};
 use crate::theme::Tone;
 
-/// Lines kept.
+/// Lines kept, and the bytes they may take (long lines mean fewer):
+/// the oldest go first.
 const KEEP: usize = 50_000;
+const KEEP_BYTES: usize = earwig_core::table::LOG_BYTES;
 const ROW_H: f32 = 18.0;
 
 pub struct ConsoleView {
@@ -25,6 +32,11 @@ pub struct ConsoleView {
     /// Index of the oldest line still shown after a Clear.
     cleared: usize,
     total: usize,
+    /// [`Tabular::heap_bytes`] of the lines kept, and their bound.
+    bytes: usize,
+    keep_bytes: usize,
+    /// Lines the bounds let go of.
+    dropped: u64,
 }
 
 impl Default for ConsoleView {
@@ -36,18 +48,30 @@ impl Default for ConsoleView {
             search: String::new(),
             cleared: 0,
             total: 0,
+            bytes: 0,
+            keep_bytes: KEEP_BYTES,
+            dropped: 0,
         }
     }
 }
 
 impl ConsoleView {
     pub fn push(&mut self, l: LogRecord) {
-        if self.lines.len() >= KEEP {
-            self.lines.pop_front();
-            self.cleared = self.cleared.saturating_sub(1);
-        }
+        self.bytes += weight(&l);
         self.lines.push_back(l);
         self.total += 1;
+        while self.lines.len() > KEEP || (self.bytes > self.keep_bytes && self.lines.len() > 1) {
+            if let Some(old) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(weight(&old));
+                self.cleared = self.cleared.saturating_sub(1);
+                self.dropped += 1;
+            }
+        }
+    }
+
+    /// Lines the bounds let go of (the oldest).
+    pub fn dropped(&self) -> u64 {
+        self.dropped
     }
 
     pub fn len(&self) -> usize {
@@ -92,7 +116,22 @@ impl ConsoleView {
                 self.cleared = 0;
             }
             extra(ui);
-            ui.label(RichText::new(format!("{} lines", self.len())).weak());
+            if self.dropped > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} lines · {} older dropped",
+                        self.len(),
+                        self.dropped
+                    ))
+                    .weak(),
+                )
+                .on_hover_text(
+                    "The oldest lines were let go to keep earwig's memory bounded \
+                     (50 000 lines, 64 MB).",
+                );
+            } else {
+                ui.label(RichText::new(format!("{} lines", self.len())).weak());
+            }
         });
         ui.separator();
         let shown: Vec<usize> = (self.cleared.min(self.lines.len())..self.lines.len())
@@ -184,5 +223,53 @@ impl ConsoleView {
                     });
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earwig_core::{Level, LineFormat, LogSource};
+
+    fn line(id: u64, len: usize) -> LogRecord {
+        LogRecord {
+            id,
+            pid: 1,
+            ts_ms: id,
+            level: Level::Info,
+            source: LogSource::Stdout,
+            target: None,
+            message: "m".repeat(len),
+            fields: Default::default(),
+            format: LineFormat::Text,
+            raw: "r".repeat(len),
+            access: None,
+        }
+    }
+
+    #[test]
+    fn the_console_keeps_a_bounded_number_of_lines_and_bytes() {
+        let mut c = ConsoleView::default();
+        for id in 0..(KEEP as u64 + 10) {
+            c.push(line(id, 4));
+        }
+        assert_eq!(c.lines.len(), KEEP);
+        assert_eq!(c.dropped(), 10);
+        // Long lines: the byte bound comes first.
+        let mut c = ConsoleView {
+            keep_bytes: 1 << 20,
+            ..ConsoleView::default()
+        };
+        for id in 0..1000 {
+            c.push(line(id, 10_000));
+        }
+        assert!(c.bytes <= c.keep_bytes, "{}", c.bytes);
+        assert!(c.lines.len() < 60 && c.dropped() > 900);
+        assert_eq!(c.lines.back().unwrap().id, 999, "the newest stay");
+        assert_eq!(
+            c.bytes,
+            c.lines.iter().map(weight).sum::<usize>(),
+            "the running total matches"
+        );
     }
 }

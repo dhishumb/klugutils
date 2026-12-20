@@ -302,6 +302,12 @@ pub fn flow_details(f: &Flow) -> String {
     if let Some(id) = f.stream_id {
         s.push_str(&format!("HTTP/2 stream {id}\n"));
     }
+    if f.detail_dropped {
+        s.push_str(
+            "bodies dropped: an older row, past the memory earwig keeps for traffic \
+             (headers and sizes remain)\n",
+        );
+    }
     if f.decrypted {
         s.push_str("\u{1F513} decrypted by earwig's HTTPS proxy\n");
     } else if f.proxied {
@@ -637,6 +643,8 @@ pub struct SessionView {
     has_summary: bool,
     /// "Tap incoming requests" on an app with several ports: which one.
     tap_picker: Option<TapPicker>,
+    /// When [`SessionView::expire_unused`] last ran (ms).
+    swept_ms: u64,
 }
 
 /// Choosing the port the tap relays to, for an app that listens on
@@ -731,6 +739,7 @@ impl SessionView {
             in_process: None,
             has_summary: false,
             tap_picker: None,
+            swept_ms: 0,
         };
         if v.recorded.is_some() {
             v.set_recorded();
@@ -907,8 +916,30 @@ impl SessionView {
         }
     }
 
-    /// Move pending events into the tables. Call every frame.
+    /// A live proxy-only session (the shared proxy, `earwig proxy`: pid
+    /// 0) runs for days: its rows nobody has updated for a day go, as the
+    /// session's own do. A session on a process keeps its rows (within
+    /// the tables' caps). Returns how many went.
+    pub fn expire_unused(&mut self, now_ms: u64) -> usize {
+        self.swept_ms = now_ms;
+        if self.session.pid() != 0 || self.ended || self.recorded.is_some() {
+            return 0;
+        }
+        let before = now_ms.saturating_sub(earwig_core::aging::UNUSED_MS);
+        self.traffic.expire(before)
+            + self.polled.expire(before)
+            + self.connections.expire(before)
+            + self.logs.expire(before)
+            + self.aws.table_mut().expire(before)
+    }
+
+    /// Move pending events into the tables. Call every frame (the window
+    /// also calls it while hidden).
     pub fn pump(&mut self) {
+        let now = earwig_core::now_ms();
+        if now.saturating_sub(self.swept_ms) >= earwig_core::aging::SWEEP_EVERY_MS {
+            self.expire_unused(now);
+        }
         // Bounded per frame so a flood of log lines cannot stall the UI.
         for _ in 0..20_000 {
             let Ok(env) = self.events.try_recv() else {

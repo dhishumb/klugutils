@@ -728,6 +728,8 @@ impl ProfileView {
             self.heap.remove(0);
         }
         self.heap.push(h);
+        // Only the newest keep their breakdown; the chart reads totals.
+        earwig_core::shed_old_heap_detail(&mut self.heap);
         self.growth = heap_growth(&self.heap);
     }
 

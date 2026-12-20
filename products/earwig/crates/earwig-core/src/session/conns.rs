@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use super::SessionOptions;
 use super::hub::Hub;
+use crate::aging::AgedMap;
 use crate::aws_ranges::AwsRanges;
 use crate::capture::Owner;
 use crate::dns::Resolver;
@@ -40,6 +41,9 @@ const CAPTURE_GRACE_MS: u64 = 10_000;
 const RECENT_MS: u64 = 30_000;
 const MAX_RECENT: usize = 4096;
 const MAX_DNS: usize = 8192;
+/// Process names kept (one per pid seen); a day unused, or the least
+/// recently used past this, and a pid is named afresh.
+const MAX_NAMES: usize = 4096;
 
 #[derive(Debug)]
 struct Entry {
@@ -72,9 +76,12 @@ pub(crate) struct Tracker {
     /// Bound UDP sockets without a peer (pid, local address).
     udp_bound: Vec<(u32, SocketAddr)>,
     recent: HashMap<Tuple, Recent>,
-    /// Sniffed DNS answers: address → the name asked for.
-    dns: HashMap<IpAddr, String>,
-    names: HashMap<u32, String>,
+    /// Sniffed DNS answers: address → the name asked for. A name goes a
+    /// day after its last answer.
+    dns: AgedMap<IpAddr, String>,
+    /// Process names by pid: a busy tree starts a new pid every few
+    /// seconds for days.
+    names: AgedMap<u32, String>,
     ranges: Option<Arc<AwsRanges>>,
     local_ips: HashSet<IpAddr>,
     /// The watched process tree, as of the last poll.
@@ -126,12 +133,31 @@ impl Tracker {
             listen: Vec::new(),
             udp_bound: Vec::new(),
             recent: HashMap::new(),
-            dns: HashMap::new(),
-            names: HashMap::new(),
+            dns: AgedMap::new(MAX_DNS),
+            names: AgedMap::new(MAX_NAMES),
             ranges,
             local_ips: HashSet::new(),
             pids: Vec::new(),
         }
+    }
+
+    /// Sizes of the tracker's maps, for the soak.
+    #[cfg(test)]
+    pub(crate) fn soak_sizes(&self) -> String {
+        format!(
+            "names={} dns={} recent={} open={}",
+            self.names.len(),
+            self.dns.len(),
+            self.recent.len(),
+            self.open.len()
+        )
+    }
+
+    /// The soak's periodic sweep at `now` (ms).
+    #[cfg(test)]
+    pub(crate) fn sweep_for_soak(&mut self, now: Millis) {
+        self.names.sweep(now);
+        self.dns.sweep(now);
     }
 
     pub(crate) fn set_local_ips(&mut self, ips: impl IntoIterator<Item = IpAddr>) {
@@ -164,7 +190,7 @@ impl Tracker {
         resolve: &impl Fn(IpAddr) -> Option<String>,
     ) -> bool {
         if c.direction == Direction::Outbound
-            && let Some(n) = self.dns.get(&c.remote.ip())
+            && let Some(n) = self.dns.peek(&c.remote.ip())
         {
             let n = n.clone();
             if self.offer_host(c, &n, HostSource::Dns) {
@@ -210,8 +236,24 @@ impl Tracker {
         Some(c)
     }
 
-    fn process_name(&mut self, pid: u32, name: &mut impl FnMut(u32) -> String) -> String {
-        self.names.entry(pid).or_insert_with(|| name(pid)).clone()
+    fn process_name(
+        &mut self,
+        pid: u32,
+        now: Millis,
+        name: &mut impl FnMut(u32) -> String,
+    ) -> String {
+        if let Some(n) = self.names.get(&pid, now) {
+            return n.clone();
+        }
+        let n = name(pid);
+        self.names.insert(pid, n.clone(), now);
+        n
+    }
+
+    /// Let go of names unused for a day (at most every ten minutes).
+    pub(crate) fn sweep(&mut self, now: Millis) {
+        self.names.tick(now);
+        self.dns.tick(now);
     }
 
     fn new_connection(
@@ -299,7 +341,7 @@ impl Tracker {
             } else {
                 Direction::Outbound
             };
-            let name = self.process_name(s.pid, process_name);
+            let name = self.process_name(s.pid, now, process_name);
             let mut c = self.new_connection(key, name, direction, s.state, now);
             c.bytes_in = s.bytes_in;
             c.bytes_out = s.bytes_out;
@@ -373,6 +415,7 @@ impl Tracker {
             }
         }
         self.recent.retain(|_, r| now < r.closed_ms + RECENT_MS);
+        self.sweep(now);
         changed
     }
 
@@ -470,7 +513,7 @@ impl Tracker {
                 };
                 let name = self
                     .names
-                    .get(&pid)
+                    .get(&pid, now)
                     .cloned()
                     .unwrap_or_else(|| format!("pid {pid}"));
                 let state = if opening {
@@ -512,7 +555,7 @@ impl Tracker {
                     local,
                     remote,
                     direction: Direction::Outbound,
-                    host: self.dns.get(&remote.ip()).cloned(),
+                    host: self.dns.peek(&remote.ip()).cloned(),
                 });
                 (owner, Vec::new())
             }
@@ -521,11 +564,8 @@ impl Tracker {
 
     /// A sniffed DNS answer. Names open outbound connections to `ip`
     /// that only have a weaker name.
-    pub(crate) fn set_dns_name(&mut self, ip: IpAddr, name: &str) -> Vec<Connection> {
-        if self.dns.len() >= MAX_DNS {
-            self.dns.clear();
-        }
-        self.dns.insert(ip, name.to_string());
+    pub(crate) fn set_dns_name(&mut self, ip: IpAddr, name: &str, now: Millis) -> Vec<Connection> {
+        self.dns.insert(ip, name.to_string(), now);
         let keys: Vec<Key> = self
             .open
             .iter()
@@ -569,7 +609,7 @@ impl Tracker {
             return (e.conn.id, Vec::new());
         }
         self.recent.remove(&(Protocol::Tcp, local, remote));
-        let name = self.process_name(pid, &mut process_name);
+        let name = self.process_name(pid, now, &mut process_name);
         let mut c = self.new_connection(key, name, direction, ConnState::Established, now);
         c.service = classify(&c, self.ranges.as_deref());
         let id = c.id;
@@ -760,6 +800,7 @@ pub(crate) fn run(
                 Err(_) => {}
             }
         }
+        hub.sweep(now_ms());
         nap(&hub, opts.poll_interval);
     }
     if let Some(f) = finish.take() {
@@ -806,6 +847,34 @@ mod tests {
 
     fn name(_: u32) -> String {
         "app".into()
+    }
+
+    #[test]
+    fn process_names_and_dns_names_are_bounded_and_go_after_a_day() {
+        let mut t = Tracker::new(None);
+        // A new short-lived process every few seconds, for days.
+        let mut now = 1_000;
+        for pid in 0..(MAX_NAMES as u32 + 500) {
+            let mut s = sock(
+                "10.0.0.2:50001",
+                "10.1.2.3:5432",
+                ConnState::Established,
+                Some(1),
+            );
+            s.pid = 100 + pid;
+            t.update(&[s], now, no_dns, name);
+            now += 10;
+        }
+        for i in 0..(MAX_DNS as u32 + 100) {
+            t.set_dns_name(IpAddr::from(i.to_be_bytes()), &format!("h{i}.test"), now);
+        }
+        assert!(t.names.len() <= MAX_NAMES, "{}", t.names.len());
+        assert!(t.dns.len() <= MAX_DNS, "{}", t.dns.len());
+        // Nothing for a day: all go at the next sweep.
+        let later = now + crate::aging::UNUSED_MS + crate::aging::SWEEP_EVERY_MS;
+        t.update(&[], later, no_dns, name);
+        assert!(t.names.is_empty(), "{} names left", t.names.len());
+        assert!(t.dns.is_empty(), "{} dns names left", t.dns.len());
     }
 
     #[test]
@@ -1007,7 +1076,11 @@ mod tests {
         );
         assert_eq!(c[0].host_source, Some(HostSource::ReverseDns));
         assert_eq!(c[0].service.as_ref().unwrap().label(), "AWS S3 (us-west-2)");
-        let c = t.set_dns_name("52.218.130.5".parse().unwrap(), "mybucket.s3.amazonaws.com");
+        let c = t.set_dns_name(
+            "52.218.130.5".parse().unwrap(),
+            "mybucket.s3.amazonaws.com",
+            1,
+        );
         assert_eq!(c[0].host.as_deref(), Some("mybucket.s3.amazonaws.com"));
         assert_eq!(c[0].host_source, Some(HostSource::Dns));
         let id = c[0].id;
@@ -1015,7 +1088,7 @@ mod tests {
         assert_eq!(c[0].host_source, Some(HostSource::Sni));
         // Weaker names no longer replace it.
         assert!(
-            t.set_dns_name("52.218.130.5".parse().unwrap(), "other.example")
+            t.set_dns_name("52.218.130.5".parse().unwrap(), "other.example", 1)
                 .is_empty()
         );
         assert!(

@@ -122,7 +122,7 @@ pub(crate) fn apply(hub: &Hub, tracker: &Mutex<Tracker>, outputs: Vec<Output>) {
             Output::Flow(f) if hub.is_in_process(f.local, f.remote) => {}
             Output::Flow(f) => hub.emit(Event::Flow(f)),
             Output::DnsName { ip, name } => {
-                let changed = lock(tracker).set_dns_name(ip, &name);
+                let changed = lock(tracker).set_dns_name(ip, &name, crate::model::now_ms());
                 emit_conns(hub, changed);
             }
             Output::ConnHost {
