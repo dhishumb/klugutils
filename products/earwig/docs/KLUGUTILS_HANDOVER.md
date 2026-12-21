@@ -10,7 +10,7 @@ the commit that adds this file. Delete it once the move is done.
   (egui 0.36 widgets), `crates/earwig` (window + CLI, binary `earwig`).
   egui/eframe 0.36 with the same features as Pluck.
 - macOS only in practice. Other systems compile against a stub.
-- `rust-version = "1.100"` in the root `Cargo.toml` is the toolchain this
+- `rust-version = "1.97"` in the root `Cargo.toml` is the toolchain this
   was built with; no other product sets one that high. Check it.
 
 ## Gates

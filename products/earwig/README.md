@@ -1007,5 +1007,5 @@ against real output of `sample`, `heap`, `vmmap`, `leaks`,
 (`crates/earwig-core/tests/fixtures/profile/`), cut and garbled. To try
 the profiler on a known program: `cargo run -p earwig-core --example
 profile_target` (a slow function, a growing buffer and a small leak), or
-`node crates/earwig-core/examples/profile_target.js`. Rust 1.100, edition 2024,
+`node crates/earwig-core/examples/profile_target.js`. Rust 1.97, edition 2024,
 egui/eframe 0.36 (matching Pluck).

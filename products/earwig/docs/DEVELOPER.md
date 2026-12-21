@@ -18,7 +18,7 @@ conventions that keep the SDK embeddable, and how another Rust app embeds
 
 ## Build and run
 
-Rust 1.100, edition 2024, macOS. libpcap ships with macOS; nothing else
+Rust 1.97, edition 2024, macOS. libpcap ships with macOS; nothing else
 needs installing.
 
 ```sh

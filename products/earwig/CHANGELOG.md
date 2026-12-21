@@ -10,6 +10,12 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-21
+
+### Fixed
+
+- earwig builds with Rust 1.97 and newer. It declared 1.100, which nothing in it needs, so a machine on Rust 1.99 could not install it. 1.97, 1.98 and 1.99.1 were built and linted on Linux; `rust-version` now says 1.97.
+
 ## [0.9.0] - 2026-12-21
 
 ### Added

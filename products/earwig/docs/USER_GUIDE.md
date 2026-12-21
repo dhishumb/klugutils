@@ -44,7 +44,7 @@ sniffer: every view is about one process (and its children).
 
 ## Five-minute first run
 
-There is no installer yet. Build and run from a checkout (Rust 1.100 or
+There is no installer yet. Build and run from a checkout (Rust 1.97 or
 newer):
 
 ```sh
