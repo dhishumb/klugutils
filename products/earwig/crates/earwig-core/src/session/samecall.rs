@@ -57,6 +57,15 @@ pub(crate) struct SameCall {
     /// In-process flow id → the row it updates, and how long its request
     /// waited before the app read it (when that was long).
     rows: AgedMap<u64, (u64, Option<Millis>)>,
+    /// The thread of the caller that last wrote a request on a
+    /// connection (its interposer's reading): the server's row of a call
+    /// between two watched processes says it ([`Flow::peer_thread`]), so
+    /// the call is tied to the caller's step that made it.
+    writers: AgedMap<Conn, u64>,
+    /// Server rows of such calls shown before the caller's thread was
+    /// known (the interposer reports a write after it returns, so the
+    /// server can read first): the row to name when it arrives.
+    unnamed: AgedMap<Conn, u64>,
 }
 
 /// Say on the row that its request waited for the app (what capture
@@ -82,7 +91,17 @@ impl SameCall {
         SameCall {
             shown: AgedMap::new(conns),
             rows: AgedMap::new(flows),
+            writers: AgedMap::new(conns),
+            unnamed: AgedMap::new(conns),
         }
+    }
+
+    /// The caller's reading `f` names its thread for a server row shown
+    /// without it: that row's id and the thread, once.
+    pub(crate) fn late_writer(&mut self, f: &Flow) -> Option<(u64, u64)> {
+        let t = f.thread.filter(|_| f.direction == Direction::Outbound)?;
+        let row = self.unnamed.remove(&conn(f.local, f.remote))?;
+        Some((row, t))
     }
 
     fn remember(&mut self, key: Conn, s: Shown, now: Millis) {
@@ -120,11 +139,34 @@ impl SameCall {
     /// the row it takes over), or `None` when another row shows the call.
     pub(crate) fn in_process(
         &mut self,
-        mut f: Flow,
+        f: Flow,
         other_end: Option<u32>,
         now: Millis,
     ) -> Option<Flow> {
+        let key = conn(f.local, f.remote);
+        let server = f.direction == Direction::Inbound && other_end.is_some();
+        let f = self.place(f, other_end, now)?;
+        if server {
+            // Shown without its caller's thread: named when that arrives
+            // ([`SameCall::late_writer`]).
+            if f.peer_thread.is_none() {
+                self.unnamed.insert(key, f.id, now);
+            } else {
+                self.unnamed.remove(&key);
+            }
+        }
+        Some(f)
+    }
+
+    fn place(&mut self, mut f: Flow, other_end: Option<u32>, now: Millis) -> Option<Flow> {
         let outbound = f.direction == Direction::Outbound;
+        let key = conn(f.local, f.remote);
+        if outbound && let Some(t) = f.thread {
+            self.writers.insert(key, t, now);
+        }
+        if !outbound && other_end.is_some() {
+            f.peer_thread = self.writers.get(&key, now).copied();
+        }
         // Both ends watched: the server's end shows the call.
         if outbound && other_end.is_some() {
             return None;
@@ -134,7 +176,6 @@ impl SameCall {
             note_wait(&mut f, waited);
             return Some(f);
         }
-        let key = conn(f.local, f.remote);
         let own = f.id;
         let mut waited = None;
         if let Some(v) = self.shown.get_mut(&key, now) {
@@ -171,11 +212,18 @@ impl SameCall {
     pub(crate) fn sweep(&mut self, now: Millis) {
         self.shown.sweep(now);
         self.rows.sweep(now);
+        self.writers.sweep(now);
+        self.unnamed.sweep(now);
     }
 
     #[cfg(test)]
-    fn sizes(&self) -> (usize, usize) {
-        (self.shown.len(), self.rows.len())
+    fn sizes(&self) -> (usize, usize, usize, usize) {
+        (
+            self.shown.len(),
+            self.rows.len(),
+            self.writers.len(),
+            self.unnamed.len(),
+        )
     }
 }
 
@@ -261,6 +309,53 @@ mod tests {
         );
     }
 
+    fn out_flow(from: &str, to: &str, thread: u64) -> Flow {
+        let mut f = flow(1, from, to, Direction::Outbound);
+        f.thread = Some(thread);
+        f
+    }
+
+    /// The interposer reports a write after it returns, so the server can
+    /// read (and its row show) before the caller's reading arrives: the
+    /// caller's thread then names the row that was shown without it (the
+    /// owner's `/flow/outer`, its call into the app "matched by time").
+    #[test]
+    fn a_callers_thread_known_late_names_the_servers_row() {
+        let mut s = SameCall::default();
+        let (srv, cli) = ("127.0.0.1:8000", "127.0.0.1:50000");
+        let inb = s
+            .in_process(flow(2, srv, cli, Direction::Inbound), Some(8), 0)
+            .unwrap();
+        assert_eq!(inb.peer_thread, None);
+        assert_eq!(s.late_writer(&out_flow(cli, srv, 4242)), Some((2, 4242)));
+        assert!(s.in_process(out_flow(cli, srv, 4242), Some(7), 1).is_none());
+        // Once: the row says it from now on.
+        assert_eq!(s.late_writer(&out_flow(cli, srv, 4242)), None);
+        let again = s
+            .in_process(flow(2, srv, cli, Direction::Inbound), Some(8), 3)
+            .unwrap();
+        assert_eq!(again.peer_thread, Some(4242));
+    }
+
+    #[test]
+    fn the_servers_row_names_the_callers_thread() {
+        let mut s = SameCall::default();
+        let (srv, cli) = ("127.0.0.1:8000", "127.0.0.1:50000");
+        let mut out = flow(1, cli, srv, Direction::Outbound);
+        out.thread = Some(4242);
+        assert!(s.in_process(out, Some(7), 0).is_none());
+        let inb = s
+            .in_process(flow(2, srv, cli, Direction::Inbound), Some(8), 1)
+            .unwrap();
+        assert_eq!(inb.peer_thread, Some(4242));
+        assert_eq!(s.late_writer(&out_flow(cli, srv, 4242)), None);
+        // A server whose caller is not watched: no caller's thread.
+        let lone = s
+            .in_process(flow(3, srv, "127.0.0.1:50001", Direction::Inbound), None, 2)
+            .unwrap();
+        assert_eq!(lone.peer_thread, None);
+    }
+
     #[test]
     fn bounded_and_released_after_a_day() {
         let mut s = SameCall::new(4, 8);
@@ -272,9 +367,21 @@ mod tests {
                 None,
                 i,
             );
+            let mut out = flow(5000 + i, &remote, "127.0.0.1:9001", Direction::Outbound);
+            out.thread = Some(i + 1);
+            s.in_process(out, Some(1), i);
+            // A server row shown before its caller's thread was known.
+            s.in_process(
+                flow(9000 + i, "127.0.0.1:9002", &remote, Direction::Inbound),
+                Some(2),
+                i,
+            );
         }
-        let (conns, flows) = s.sizes();
-        assert!(conns <= 4 && flows <= 8, "{conns} {flows}");
+        let (conns, flows, writers, unnamed) = s.sizes();
+        assert!(
+            conns <= 4 && flows <= 8 && writers <= 4 && unnamed <= 4,
+            "{conns} {flows} {writers} {unnamed}"
+        );
         // Many keep-alive exchanges on one connection: at most PER_CONN.
         let mut one = SameCall::default();
         for i in 0..100u64 {
@@ -294,6 +401,6 @@ mod tests {
                 <= PER_CONN
         );
         s.sweep(100 + UNUSED_MS);
-        assert_eq!(s.sizes(), (0, 0));
+        assert_eq!(s.sizes(), (0, 0, 0, 0));
     }
 }

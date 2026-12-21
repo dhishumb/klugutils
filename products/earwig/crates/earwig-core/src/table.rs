@@ -971,7 +971,13 @@ impl Tabular for Flow {
                 _ if self.kind.is_http() && self.end_ms.is_none() => "…".into(),
                 _ => String::new(),
             },
-            FlowColumn::Service => self.service.as_ref().map(|s| s.label()).unwrap_or_default(),
+            // Known by its address, else the AWS service its request names
+            // (S3 against a local emulator).
+            FlowColumn::Service => match (&self.service, &self.aws) {
+                (Some(s), _) => s.label(),
+                (None, Some(a)) => a.service.clone(),
+                (None, None) => String::new(),
+            },
             FlowColumn::BytesIn => human_bytes(self.bytes_in),
             FlowColumn::BytesOut => human_bytes(self.bytes_out),
             FlowColumn::Duration => {
@@ -1001,7 +1007,7 @@ impl Tabular for Flow {
             FlowColumn::BytesIn => SortKey::Num(self.bytes_in as i64),
             FlowColumn::BytesOut => SortKey::Num(self.bytes_out as i64),
             FlowColumn::Duration => SortKey::Num(self.duration_ms(now_ms) as i64),
-            FlowColumn::Service if self.service.is_none() => SortKey::Missing,
+            FlowColumn::Service if self.service.is_none() && self.aws.is_none() => SortKey::Missing,
             FlowColumn::Summary => match &self.body_summary {
                 Some(s) => SortKey::Text(s.to_lowercase()),
                 None => SortKey::Missing,
@@ -1358,6 +1364,26 @@ mod tests {
     use super::*;
     use crate::model::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn an_aws_call_to_a_local_emulator_names_its_service() {
+        // S3 against LocalStack on 127.0.0.1: no known service by address,
+        // but the request says it is S3 (the Profile pane says so too).
+        let f = Flow {
+            aws: Some(Box::new(crate::aws::AwsCall {
+                service: "S3".into(),
+                operation: Some("GetObject".into()),
+                ..Default::default()
+            })),
+            ..Flow::default()
+        };
+        assert_eq!(f.cell(FlowColumn::Service, 0), "S3");
+        assert!(matches!(
+            f.sort_key(FlowColumn::Service, 0),
+            SortKey::Text(ref t) if t == "s3"
+        ));
+        assert_eq!(Flow::default().cell(FlowColumn::Service, 0), "");
+    }
 
     fn log(id: u64, ts: u64, level: Level, target: &str, msg: &str) -> LogRecord {
         LogRecord {

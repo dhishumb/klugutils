@@ -79,6 +79,8 @@ struct EarwigApp {
     quitting: bool,
     /// The Profile pane's "how to read this" is hidden (`window.json`).
     guide_hidden: bool,
+    /// The Profile pane's open sections (`window.json`).
+    profile_sections: u8,
 }
 
 impl EarwigApp {
@@ -112,6 +114,7 @@ impl EarwigApp {
             quit_armed: None,
             quitting: false,
             guide_hidden: false,
+            profile_sections: 0,
         }
     }
 
@@ -320,10 +323,14 @@ impl EarwigApp {
     /// "mine" there joins `profile_own_packages`.
     fn sync_profile_panes(&mut self, ctx: &egui::Context) {
         let mut changed = None;
+        let mut sections = None;
         let mut mine = None;
         for s in &mut self.sessions {
             if let Some(h) = s.take_profile_guide_change() {
                 changed = Some(h);
+            }
+            if let Some(o) = s.take_profile_sections_change() {
+                sections = Some(o);
             }
             if let Some(p) = s.take_own_package_ask() {
                 mine = Some(p);
@@ -343,10 +350,14 @@ impl EarwigApp {
         if let Some(h) = changed {
             self.guide_hidden = h;
         }
+        if let Some(o) = sections {
+            self.profile_sections = o;
+        }
         for s in &mut self.sessions {
             s.set_profile_guide_hidden(self.guide_hidden);
+            s.set_profile_sections(self.profile_sections);
         }
-        if changed.is_some() {
+        if changed.is_some() || sections.is_some() {
             self.save_prefs();
         }
     }

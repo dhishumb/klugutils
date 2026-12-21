@@ -18,6 +18,16 @@ use skrifa::MetadataProvider;
 /// egui draws with Hack first: they need not be in the proportional fonts.
 const MONOSPACE_ONLY: &[char] = &['─', '→', '←'];
 
+/// The files whose text with [`MONOSPACE_ONLY`] characters is drawn in
+/// monospace (a details pane's body, the text dumps). Anywhere else one
+/// is drawn proportional and shows as an empty box (the Profile pane's
+/// Heap line, the "back to" link, until 0.11).
+const MONOSPACE_FILES: &[&str] = &[
+    "earwig-ui/src/views.rs",
+    "earwig-ui/src/detail/build.rs",
+    "earwig-core/src/aws.rs",
+];
+
 fn families() -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
     let defs = FontDefinitions::default();
     let chain = |family: FontFamily| -> Vec<Vec<u8>> {
@@ -194,7 +204,12 @@ fn every_drawn_glyph_is_in_eguis_default_fonts() {
         for (c, line) in literal_chars(without_tests(&src)) {
             let at = format!("{}:{line}", f.strip_prefix(&root).unwrap_or(f).display());
             seen.entry(c).or_insert_with(|| at.clone());
-            let ok = if MONOSPACE_ONLY.contains(&c) {
+            let rel = f
+                .strip_prefix(&root)
+                .unwrap_or(f)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let ok = if MONOSPACE_ONLY.contains(&c) && MONOSPACE_FILES.contains(&rel.as_str()) {
                 covered(&mono, c)
             } else {
                 covered(&prop, c)

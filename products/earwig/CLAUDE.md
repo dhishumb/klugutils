@@ -53,7 +53,10 @@ there would otherwise use (and move into) your real one.
   answers (`session/conns.rs`); capture DNS names (`capture/mod.rs`); the
   hub's tap and in-process client addresses; the proxy's refused hosts;
   the hub's two-readings-of-one-call table (`session/samecall.rs`:
-  20,000 connections and 50,000 row aliases);
+  20,000 connections and 50,000 row aliases, plus the writing thread
+  per connection and server rows waiting for their caller's thread,
+  20,000 each); exact step records (`profile/`: bounded per session,
+  oldest first, nothing kept while profiling is off);
   the Traffic details panes (`earwig-ui/src/detail/`: built for the open
   row only, each body cut at 64 KB and a JSON tree at 5,000 values, let
   go when the row closes; the Profile pane too);

@@ -181,6 +181,9 @@ impl Sink for HubSink {
         // One call, one row: the server's end of a call between two
         // watched processes, and a row capture put up first, taken over.
         let other_end = hub.in_process_end(f.remote, f.local);
+        if let Some(named) = hub.caller_thread_late(&f) {
+            hub.emit(Event::Flow(Box::new(named)));
+        }
         let Some(mut f) = hub.place_in_process(f, other_end) else {
             return;
         };

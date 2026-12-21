@@ -226,9 +226,6 @@ fn the_profile_pane_of_real_calls_pictured() {
         profile::NOT_RUNNING,
         "served this call",
         "samples in the call over",
-        "api_crunch_for_earwig",
-        "service_crunch_for_earwig",
-        profile::PYTHON_CAN,
         // That recording's node ran without its inspector, in a program
         // earwig started (`earwig run`): how to start it with one.
         profile::NODE_STARTED_NO_INSPECTOR,
@@ -242,8 +239,22 @@ fn the_profile_pane_of_real_calls_pictured() {
     assert!(!has(&h, "Restart under earwig"));
     shot(&mut h, "call-profile-01-api-call");
 
+    // The call path starts closed under its heading; open, the functions
+    // show (and it stays open for the next call: remembered).
+    h.get_all_by_label("\u{23F5} Call path")
+        .next()
+        .unwrap()
+        .click();
+    settle(&mut h);
+    assert!(has(&h, "api_crunch_for_earwig"));
+    assert!(has(&h, "service_crunch_for_earwig"));
+
     // The same call, the API's flame graph open.
-    h.get_all_by_label("Flame graph").next().unwrap().click();
+    // The flame graph, as a click on its heading (below the harness's
+    // fold, where a click does not land).
+    if sv(&mut h).profile_sections() & profile::SECTION_FLAME == 0 {
+        sv(&mut h).toggle_profile_section(profile::SECTION_FLAME);
+    }
     settle(&mut h);
     shot(&mut h, "call-profile-02-api-call-flame");
 
@@ -257,8 +268,8 @@ fn the_profile_pane_of_real_calls_pictured() {
     assert!(has(&h, "served this call"));
     assert!(has(&h, "service_crunch_for_earwig"));
     assert_ne!(f.pid, Some(api));
-    h.get_all_by_label("Flame graph").next().unwrap().click();
-    settle(&mut h);
+    // The flame graph stays open from the call before (remembered).
+    assert!(sv(&mut h).profile_sections() & profile::SECTION_FLAME != 0);
     shot(&mut h, "call-profile-03-service-call-flame");
 
     // h/l reach it after Timing, and round to Headers.
@@ -646,7 +657,9 @@ fn the_profile_pane_of_a_python_and_node_call_pictured() {
         .expect("a Node block");
     let js = node.slice.as_ref().expect("Node's samples in the call");
     assert!(js.clock_error_us > 0 && js.clock_error_us <= 10_000);
-    assert_eq!(node.can, profile::NODE_CAN);
+    // Its tooltip: what the runtime's profiler sees, then busy / waiting.
+    assert!(node.can.starts_with(profile::NODE_CAN), "{}", node.can);
+    assert!(node.can.contains(profile::NODE_BUSY), "{}", node.can);
     assert!(
         text.contains("Times placed on earwig's clock to within ±"),
         "{text}"
@@ -655,11 +668,16 @@ fn the_profile_pane_of_a_python_and_node_call_pictured() {
 
     let mut h = harness(e);
     open(&mut h, |f| f.id == chain.id);
+    // The call path opens under its heading (one click opens it in every
+    // block); what each profiler sees is the blocks' tooltip.
+    h.get_all_by_label("\u{23F5} Call path")
+        .next()
+        .unwrap()
+        .click();
+    settle(&mut h);
     for want in [
         "api_crunch_for_earwig",
         "node_crunch_for_earwig",
-        profile::PYTHON_CAN,
-        profile::NODE_CAN,
         "Times placed on earwig's clock to within ±",
     ] {
         assert!(has(&h, want), "{want}");
@@ -668,7 +686,11 @@ fn the_profile_pane_of_a_python_and_node_call_pictured() {
     shot(&mut h, "call-profile-06-python-and-node");
 
     // Node's flame graph (the second block's).
-    h.get_all_by_label("Flame graph").nth(1).unwrap().click();
+    // The flame graph, as a click on its heading (below the harness's
+    // fold, where a click does not land).
+    if sv(&mut h).profile_sections() & profile::SECTION_FLAME == 0 {
+        sv(&mut h).toggle_profile_section(profile::SECTION_FLAME);
+    }
     settle(&mut h);
     shot(&mut h, "call-profile-07-python-and-node-flame");
 
@@ -682,8 +704,8 @@ fn the_profile_pane_of_a_python_and_node_call_pictured() {
     assert_ne!(f.pid, Some(api));
     assert!(has(&h, "served this call"));
     assert!(has(&h, "node_crunch_for_earwig"));
-    h.get_all_by_label("Flame graph").next().unwrap().click();
-    settle(&mut h);
+    // Still open (remembered across rows).
+    assert!(sv(&mut h).profile_sections() & profile::SECTION_FLAME != 0);
     shot(&mut h, "call-profile-08-node-call-flame");
 }
 

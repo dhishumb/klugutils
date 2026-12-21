@@ -28,7 +28,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::model::{CallNode, FunctionTime, Millis, ProfileSample, ProfileSource, TimedFrame};
+use crate::model::{
+    CallNode, ExactCall, FunctionTime, Millis, ProfileSample, ProfileSource, TimedFrame,
+};
 use crate::profile::callpath::{CallPath, PathAcc};
 use crate::profile::tree::{prune, rollup};
 
@@ -48,6 +50,11 @@ pub const FEW_SAMPLES: u64 = 10;
 pub const MAX_GC_EVENTS: usize = 10_000;
 /// The most step labels one timeline keeps.
 pub const MAX_STEP_LABELS: usize = 10_000;
+/// The most exactly timed step calls one timeline keeps (the agent sends
+/// at most as many per window; past it they are counted as lost).
+pub const MAX_EXACT_CALLS: usize = 10_000;
+/// The most threads one timeline names with their OS id.
+pub const MAX_THREADS: usize = 1_000;
 
 /// Keep `profiles` (oldest first) under [`TIMELINE_BYTES`] of timelines:
 /// the oldest windows let theirs go first. Returns true when one was
@@ -268,6 +275,12 @@ pub fn slice_call_owning(
         ..CallSlice::default()
     };
     let mut by_pid: BTreeMap<u32, Acc> = BTreeMap::new();
+    type Exact<'a> = (
+        Vec<&'a ExactCall>,
+        Vec<&'a (String, u64)>,
+        Vec<&'a crate::model::ExactState>,
+    );
+    let mut exact_by_pid: HashMap<u32, Exact> = HashMap::new();
     for p in profiles {
         let p_start = p.ts_ms.saturating_mul(1000);
         let p_end = p_start + p.duration_ms.max(1) * 1000;
@@ -290,6 +303,24 @@ pub fn slice_call_owning(
             continue;
         }
         for t in &p.timelines {
+            // Step calls timed exactly that overlap the call: a window
+            // reports those that ended since the window before, so one
+            // after the call can hold them.
+            if !t.calls.is_empty() || !t.threads.is_empty() {
+                let e = exact_by_pid.entry(t.pid).or_default();
+                let before = e.0.len();
+                for c in &t.calls {
+                    if c.start_us < end_us && c.end_us > start_us {
+                        e.0.push(c);
+                    }
+                }
+                e.1.extend(t.threads.iter());
+                if e.0.len() > before
+                    && let Some(s) = &t.exact
+                {
+                    e.2.push(s);
+                }
+            }
             let t_end = t.start_us.saturating_add(t.span_us.max(1));
             let from = t.start_us.max(start_us);
             let to = t_end.min(end_us);
@@ -312,6 +343,9 @@ pub fn slice_call_owning(
             acc.cut |= t.cut;
             acc.clock_error_us = acc.clock_error_us.max(t.clock_error_us);
             acc.path.next_timeline();
+            if let Some(s) = &t.exact {
+                acc.path.exact_state(s);
+            }
             let local: Vec<u32> = t.frames.iter().map(|f| acc.path.frame(f)).collect();
             for g in &t.gc {
                 acc.path.gc(
@@ -373,7 +407,18 @@ pub fn slice_call_owning(
             }
         }
     }
-    for (pid, acc) in by_pid {
+    for (pid, mut acc) in by_pid {
+        if let Some((calls, threads, states)) = exact_by_pid.get(&pid) {
+            for (name, id) in threads {
+                acc.path.thread_native(name, *id);
+            }
+            for s in states {
+                acc.path.exact_state(s);
+            }
+            for c in calls {
+                acc.path.exact(c);
+            }
+        }
         let average_us = (acc.interval_sum / acc.windows.max(1) as u64).max(1);
         let path = acc.path.finish(start_us, end_us, average_us);
         // What one sample stands for in this call: the windows' average
@@ -594,6 +639,74 @@ mod tests {
         let total: usize = ps.iter().map(ProfileSample::timeline_bytes).sum();
         assert!(total <= one * 3);
         assert!(!keep_budget_of(&mut ps, one * 3), "nothing more to shed");
+    }
+
+    fn with_exact(mut t: SampleTimeline, n: u64) -> SampleTimeline {
+        t.threads = vec![("Thread-1".into(), 77)];
+        t.exact = Some(crate::model::ExactState {
+            on: true,
+            ..Default::default()
+        });
+        t.calls = (0..n)
+            .map(|i| ExactCall {
+                seq: i + 1,
+                start_us: 1_250_000 + i * 10,
+                end_us: 1_250_000 + i * 10 + 5,
+                thread: "Thread-1".into(),
+                native: 77,
+                label: format!("node_id=n{i}"),
+                function: "run".into(),
+                ..ExactCall::default()
+            })
+            .collect();
+        t
+    }
+
+    #[test]
+    fn exact_calls_reported_by_a_later_window_belong_to_the_call() {
+        // The call ran in the first window; its step ended there but the
+        // agent reported it with the next window.
+        let mut later = with_exact(timeline(7), 1);
+        later.start_us = 2_050_000;
+        let ps = [window(1000, vec![timeline(7)]), window(2050, vec![later])];
+        let s = slice_call(&ps, 1200, 1400);
+        let path = &s.processes[0].path;
+        assert_eq!(path.home_native, Some(77));
+        assert!(
+            path.exact.iter().any(|r| r.is_step() && r.name() == "n0"),
+            "{:?}",
+            path.exact
+        );
+        // A call the step does not overlap does not get it.
+        let s = slice_call(&ps, 1300, 1400);
+        assert!(s.processes[0].path.exact.iter().all(|r| !r.is_step()));
+    }
+
+    #[test]
+    fn exact_calls_count_toward_the_budget_and_go_after_a_day() {
+        let plain = window(1000, vec![timeline(7)]).timeline_bytes();
+        let mut ps = vec![
+            window(1000, vec![with_exact(timeline(7), 2000)]),
+            window(2000, vec![with_exact(timeline(7), 2000)]),
+        ];
+        let heavy = ps[0].timeline_bytes();
+        assert!(
+            heavy > plain + 2000 * std::mem::size_of::<ExactCall>(),
+            "{heavy} {plain}"
+        );
+        // The bound: the oldest window's timeline (and its calls) goes.
+        assert!(keep_budget_of(&mut ps, heavy + heavy / 2));
+        assert!(ps[0].timelines.is_empty() && !ps[1].timelines.is_empty());
+        // The day rule: unused for a day, the calls go with the timeline.
+        let day = crate::aging::UNUSED_MS;
+        assert_eq!(expire(&mut ps, 2000 + day + 1, |_| 0), 1);
+        assert!(ps.iter().all(|p| p.timelines.is_empty()));
+        assert!(
+            slice_call(&ps, 1200, 1400)
+                .processes
+                .iter()
+                .all(|p| p.path.exact.is_empty())
+        );
     }
 
     #[test]

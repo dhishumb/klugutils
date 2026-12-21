@@ -28,9 +28,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::model::{
-    AllocSite, AllocSites, CallNode, CodeOrigin, Frame, GcEvent, Millis, ProcessInfo,
-    ProfileSample, ProfileSource, PyAllocSite, PyHeap, SampleTimeline, StepLabel, TimedFrame,
-    TimedStack,
+    AllocSite, AllocSites, CallNode, CodeOrigin, ExactCall, ExactState, Frame, GcEvent, Millis,
+    ProcessInfo, ProfileSample, ProfileSource, PyAllocSite, PyHeap, SampleTimeline, StepLabel,
+    TimedFrame, TimedStack,
 };
 use crate::profile::timeline::MAX_TIMELINE_SAMPLES;
 use crate::profile::tree::{prune, rollup};
@@ -530,7 +530,118 @@ fn timeline_of(r: &AgentProfile) -> Option<SampleTimeline> {
         })
         .take(crate::profile::timeline::MAX_GC_EVENTS)
         .collect();
+    t.threads = times
+        .get("threads")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|p| {
+            let name = p.get(0)?.as_str()?;
+            let id = p.get(1)?.as_u64()?;
+            (id != 0).then(|| (name.chars().take(200).collect(), id))
+        })
+        .take(crate::profile::timeline::MAX_THREADS)
+        .collect();
+    t.exact = times.get("exact").map(|e| ExactState {
+        on: e.get("on").and_then(Value::as_bool).unwrap_or(false),
+        functions: e
+            .get("functions")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32,
+        lost: e.get("lost").and_then(Value::as_u64).unwrap_or(0),
+        first_seen: e.get("first_seen").and_then(Value::as_bool).unwrap_or(true),
+        why: e
+            .get("why")
+            .and_then(Value::as_str)
+            .map(|w| w.chars().take(200).collect()),
+    });
+    let mut lost = 0;
+    t.calls = exact_calls(
+        times.get("calls").and_then(Value::as_array),
+        t.start_us,
+        &mut lost,
+    );
+    if lost > 0
+        && let Some(e) = t.exact.as_mut()
+    {
+        e.lost += lost;
+    }
     Some(t)
+}
+
+/// The exact calls of an agent's reply: `[seq, parent, start, end,
+/// thread, native id, label, function, module, file:line, origin,
+/// raised]`, times in microseconds from the window's start (negative:
+/// before it). Garbage is dropped; `["lost", n]` adds to `lost`; at most
+/// [`crate::profile::timeline::MAX_EXACT_CALLS`].
+fn exact_calls(v: Option<&Vec<Value>>, start_us: u64, lost: &mut u64) -> Vec<ExactCall> {
+    let mut out = Vec::new();
+    let at = |off: i64| -> u64 { (start_us as i64).saturating_add(off).max(0) as u64 };
+    let text = |c: &Value, i: usize, max: usize| -> String {
+        c.get(i)
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.chars()
+                    .take(max)
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for c in v.map(Vec::as_slice).unwrap_or_default() {
+        if c.get(0).and_then(Value::as_str) == Some("lost") {
+            *lost += c.get(1).and_then(Value::as_u64).unwrap_or(0);
+            continue;
+        }
+        let (Some(seq), Some(start), Some(end)) = (
+            c.get(0).and_then(Value::as_u64),
+            c.get(2).and_then(Value::as_i64),
+            c.get(3).and_then(Value::as_i64),
+        ) else {
+            continue;
+        };
+        if out.len() >= crate::profile::timeline::MAX_EXACT_CALLS {
+            *lost += 1;
+            continue;
+        }
+        let raw_label = text(c, 6, 400);
+        let label = if raw_label.is_empty() {
+            String::new()
+        } else {
+            match label_text(&raw_label) {
+                Some(l) => l,
+                // A name that may not be read: the call is not kept.
+                None => continue,
+            }
+        };
+        let start_us = at(start);
+        out.push(ExactCall {
+            seq,
+            parent: c.get(1).and_then(Value::as_u64).unwrap_or(0),
+            start_us,
+            end_us: at(end).max(start_us),
+            thread: text(c, 4, 200),
+            native: c.get(5).and_then(Value::as_u64).unwrap_or(0),
+            label,
+            function: text(c, 7, 300),
+            module: text(c, 8, 300),
+            source: text(c, 9, 400),
+            origin: Some(match c.get(10).and_then(Value::as_str) {
+                Some("library") => CodeOrigin::Library,
+                Some("stdlib") => CodeOrigin::Stdlib,
+                Some("runtime") => CodeOrigin::Runtime,
+                _ => CodeOrigin::App,
+            }),
+            raised: c
+                .get(11)
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty())
+                .map(|r| r.chars().take(100).collect()),
+        });
+    }
+    out
 }
 
 /// A local's name the agent may be asked to read: an identifier that
@@ -835,6 +946,138 @@ mod tests {
         )
         .unwrap();
         assert!(p.timelines.is_empty());
+    }
+
+    fn with_calls(calls: Value, exact: Value) -> SampleTimeline {
+        let mut v = reply();
+        v["times"] = json!({
+            "start_us": 1_700_000_000_000_000u64, "span_us": 1_000_000, "cut": false,
+            "at": [0], "ids": [[0]],
+            "threads": [["worker", 77], ["MainThread", 0], ["x"]],
+            "exact": exact,
+            "calls": calls,
+        });
+        let p = profile_from_agents(
+            &[AgentProfile {
+                pid: 4242,
+                process: "python3.13".into(),
+                reply: v,
+            }],
+            7,
+        )
+        .unwrap();
+        p.timelines.into_iter().next().unwrap()
+    }
+
+    #[test]
+    fn exact_calls_become_absolute_times_and_garbage_is_dropped() {
+        let t = with_calls(
+            json!([
+                // Began 2 ms before the window, ended inside it.
+                [
+                    1,
+                    0,
+                    -2000,
+                    3000,
+                    "worker",
+                    77,
+                    "node_id=agentExecutor_react0001",
+                    "call_node.<locals>.run",
+                    "app.services.flow_graph",
+                    "flow_graph.py:41",
+                    "app",
+                    null
+                ],
+                [
+                    2,
+                    1,
+                    3500,
+                    9000,
+                    "worker",
+                    77,
+                    "node_id=boom",
+                    "run",
+                    "m",
+                    "m.py:1",
+                    "library",
+                    "ValueError"
+                ],
+                // A secret-looking name: not kept.
+                [
+                    3,
+                    0,
+                    0,
+                    10,
+                    "worker",
+                    77,
+                    "api_token=sekrit",
+                    "run",
+                    "m",
+                    "m.py:1",
+                    "app",
+                    null
+                ],
+                // A step function named up front, no label.
+                [
+                    4, 0, 10, 20, "worker", 77, "", "run", "m", "m.py:1", "app", null
+                ],
+                // Garbage.
+                ["x"],
+                [5, 0, "a", 1],
+                7,
+                ["lost", 12]
+            ]),
+            json!({"on": true, "functions": 2, "lost": 3, "first_seen": false}),
+        );
+        let start = 1_700_000_000_000_000u64;
+        assert_eq!(t.threads, [("worker".to_string(), 77)]);
+        let e = t.exact.as_ref().unwrap();
+        assert!(e.on && !e.first_seen);
+        assert_eq!(e.lost, 15, "the agent's count and the reply's entry");
+        assert_eq!(t.calls.iter().map(|c| c.seq).collect::<Vec<_>>(), [1, 2, 4]);
+        let c = &t.calls[0];
+        assert_eq!((c.start_us, c.end_us), (start - 2000, start + 3000));
+        assert_eq!(c.name(), "agentExecutor_react0001");
+        assert_eq!(c.us(), 5000);
+        assert_eq!(c.origin, Some(CodeOrigin::App));
+        assert_eq!(t.calls[1].raised.as_deref(), Some("ValueError"));
+        assert_eq!(t.calls[1].parent, 1);
+        assert_eq!(t.calls[2].name(), "run");
+        assert!(t.heap_bytes() > 3 * std::mem::size_of::<ExactCall>());
+        // Off, and why.
+        let t = with_calls(
+            json!([]),
+            json!({"on": false, "why": "Python 3.11 has no sys.monitoring"}),
+        );
+        assert_eq!(
+            t.exact.unwrap().why.as_deref(),
+            Some("Python 3.11 has no sys.monitoring")
+        );
+    }
+
+    #[test]
+    fn exact_calls_are_bounded() {
+        let many: Vec<Value> = (0..crate::profile::timeline::MAX_EXACT_CALLS as u64 + 50)
+            .map(|i| {
+                json!([
+                    i + 1,
+                    0,
+                    i,
+                    i + 1,
+                    "w",
+                    1,
+                    "node_id=n",
+                    "run",
+                    "m",
+                    "m.py:1",
+                    "app",
+                    null
+                ])
+            })
+            .collect();
+        let t = with_calls(Value::Array(many), json!({"on": true}));
+        assert_eq!(t.calls.len(), crate::profile::timeline::MAX_EXACT_CALLS);
+        assert_eq!(t.exact.unwrap().lost, 50);
     }
 
     #[test]

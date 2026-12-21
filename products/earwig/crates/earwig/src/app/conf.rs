@@ -167,6 +167,7 @@ impl EarwigApp {
             s.set_relative_time(relative);
             s.set_own_packages(&c.profile_own_packages);
             s.set_step_labels(&c.profile_step_labels);
+            s.set_step_functions(&c.profile_step_functions);
             if secs_changed {
                 s.profile_mut().set_default_secs(c.profile_seconds);
             }
@@ -187,6 +188,7 @@ impl EarwigApp {
         v.profile_mut().set_default_secs(c.profile_seconds);
         v.set_own_packages(&c.profile_own_packages);
         v.set_step_labels(&c.profile_step_labels);
+        v.set_step_functions(&c.profile_step_functions);
         let mut restart = self.session_options();
         restart.in_process = earwig_core::InProcessOptions::ON;
         v.set_restart_options(restart);

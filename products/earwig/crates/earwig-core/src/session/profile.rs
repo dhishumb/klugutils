@@ -35,6 +35,7 @@ fn python_window(
     agents: &AgentServer,
     req: &ProfileRequest,
     labels: &[String],
+    functions: &[String],
 ) -> Result<ProfileSample, String> {
     let interval_ms = (req.interval.as_millis() as u64).max(MIN_INTERVAL_MS);
     let seconds = req.duration.as_secs_f64().max(0.1);
@@ -42,8 +43,12 @@ fn python_window(
     let replies = agents.request_all(
         |id| {
             let mut v = json!({"t": "profile", "id": id, "interval_ms": interval_ms, "seconds": seconds, "times": true});
+            // The calls these name are timed exactly (Python 3.12+).
             if !labels.is_empty() {
                 v["labels"] = json!(labels);
+            }
+            if !functions.is_empty() {
+                v["step_functions"] = json!(functions);
             }
             v
         },
@@ -326,8 +331,11 @@ fn timed_windows(
             .collect();
         let mut out = Vec::new();
         if let Some(a) = agents {
-            let labels = h.lock().step_labels.clone();
-            out.push((h.pid, python_window(a, req, &labels)));
+            let (labels, functions) = {
+                let g = h.lock();
+                (g.step_labels.clone(), g.step_functions.clone())
+            };
+            out.push((h.pid, python_window(a, req, &labels, &functions)));
         }
         for (pid, handle) in nodes {
             let r = match handle {
@@ -345,6 +353,17 @@ fn timed_windows(
 pub(crate) fn stop_sampling(hub: &Hub) {
     if let Some(g) = hub.profile_ctl().sampler.take() {
         g.cancel();
+    }
+    // Step calls are timed exactly only while profiling: off now (the
+    // agent answers once its window in flight ends; it also lets go by
+    // itself when no window comes for a moment).
+    if let Some(a) = python_agents(hub) {
+        std::thread::spawn(move || {
+            let _ = a.request_all(
+                |id| json!({"t": "exact_off", "id": id}),
+                Duration::from_secs(30),
+            );
+        });
     }
 }
 

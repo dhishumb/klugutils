@@ -26,6 +26,8 @@ pub struct SettingsView {
     own_text: String,
     /// The "step labels" box as typed (read when it loses focus).
     labels_text: String,
+    /// The "step functions" box as typed (read when it loses focus).
+    functions_text: String,
     /// When it was opened ([`crate::keys::tick`]): Esc order.
     pub opened_at: u64,
 }
@@ -37,6 +39,7 @@ impl SettingsView {
             dragging: None,
             own_text: cfg.profile_own_packages.join(", "),
             labels_text: cfg.profile_step_labels.join(", "),
+            functions_text: cfg.profile_step_functions.join(", "),
             opened_at: crate::keys::tick(),
         }
     }
@@ -57,6 +60,7 @@ impl SettingsView {
             self.edit = cfg.clone();
             self.own_text = cfg.profile_own_packages.join(", ");
             self.labels_text = cfg.profile_step_labels.join(", ");
+            self.functions_text = cfg.profile_step_functions.join(", ");
         }
         let mut open = true;
         let mut changed = None;
@@ -87,6 +91,7 @@ impl SettingsView {
         let e = &mut self.edit;
         let own_text = &mut self.own_text;
         let labels_text = &mut self.labels_text;
+        let functions_text = &mut self.functions_text;
         section(ui, "Window");
         egui::Grid::new("settings-window")
             .num_columns(2)
@@ -187,6 +192,23 @@ impl SettingsView {
                     drag = Some("profile_step_labels");
                 }
                 ui.end_row();
+                ui.label("Profile: step functions");
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(functions_text)
+                            .hint_text("call_node.<locals>.run")
+                            .desired_width(220.0),
+                    )
+                    .on_hover_text(
+                        "Python step functions timed exactly from their very first call while \
+                         profiling (Python 3.12+): qualified names, * for any characters, \
+                         optionally module:name; without them a function is timed exactly once \
+                         samples have seen it carry a step label",
+                    );
+                if r.has_focus() {
+                    drag = Some("profile_step_functions");
+                }
+                ui.end_row();
             });
         section(ui, "HTTPS proxy for my shells");
         ui.horizontal(|ui| {
@@ -246,6 +268,17 @@ impl SettingsView {
                     self.edit.profile_step_labels = l.config.profile_step_labels;
                 }
                 _ => self.labels_text = self.edit.profile_step_labels.join(", "),
+            }
+        }
+        if drag.is_none() && self.dragging == Some("profile_step_functions") {
+            match earwig_core::config::parse(&format!(
+                "profile_step_functions = \"{}\"",
+                self.functions_text.replace(['"', '\\'], "")
+            )) {
+                l if l.problems.is_empty() => {
+                    self.edit.profile_step_functions = l.config.profile_step_functions;
+                }
+                _ => self.functions_text = self.edit.profile_step_functions.join(", "),
             }
         }
         // A drag writes once, when it lets go.

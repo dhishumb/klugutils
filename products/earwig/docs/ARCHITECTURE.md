@@ -526,6 +526,85 @@ earwig's own connections to an inspector are remembered
 (`profile::node::mark_own`, 256 at most, a day unused) so the interposer
 in node does not report them as the app's requests.
 
+**Steps timed exactly** (Python 3.12 and later). With
+`profile_step_labels` set (`node_id`), each window's request carries
+`labels`, and with `profile_step_functions` (`call_node.<locals>.run`)
+also `step_functions`; the agent then times step calls with
+`sys.monitoring` under its own tool id (4, else 3, else 2; none free:
+it says so and stays sampled):
+
+- which functions: with step functions named, PY_START is on globally
+  until each function's first call, which either adopts it (its
+  qualified name, or `module:name`, matches) or returns `DISABLE`; the
+  named functions are the steps, and the labels name their calls. With
+  labels only, a function is adopted when a sample first sees it
+  carrying a label, so its calls before that read "timed from samples
+  (first time this function was seen)" in the pane;
+- adopted functions get local PY_START and PY_RETURN; PY_UNWIND cannot
+  be local, so it is global with a callback that returns at once for
+  functions not timed;
+- per call: a sequence number, the timed call it runs inside, start and
+  end (`perf_counter`), thread name and OS id, the label (read at the
+  start, as the samples read it: `str`/`int` values only, cut at 80
+  characters; a secret-looking name is dropped by `profile::python`),
+  function, module, source, origin, and the exception type when it
+  raised. A call passing its caller's label down (`run` to
+  `execute_node`) is not a step of its own; a function only ever called
+  so stops being timed after 32 calls;
+- the reply's `times.calls` (offsets from the window's start, negative
+  when a call began before it), `times.threads` and `times.exact`
+  (`{on, functions, lost, first_seen}` or `{on: false, why}`);
+  `profile::python::timeline_of` makes them `SampleTimeline::calls`,
+  `threads` and `exact`;
+- off: when profiling stops (`{"t": "exact_off"}`), after 2 s with no
+  window, when earwig disconnects, and in a forked child. Off removes
+  every event, unregisters the callbacks, frees the tool id and calls
+  `restart_events()` (a `DISABLE` outlives the tool id).
+
+`profile::callpath` builds `CallPath::exact` from the calls of the
+call's own thread that overlap it (`exact_steps`): nested calls indent
+under their parent, the time outside the steps gets rows (before /
+between / after, named from the samples), and labelled calls the
+samples saw that no timed call covers are rows marked as such (labels
+only). Without a handler seen in the samples, the thread whose step
+began first is the call's when every other thread's steps lie inside
+one of its steps (the inner call it made to the app). The pane's rows
+(`detail::profile::step_rows`) add busy and waiting from the samples,
+the outbound calls made inside each step, the process's memory change
+when two readings bracket the step and no neighbour, and GC.
+
+Measured cost (`agent_exact.py`-style bench, 200 000 calls of a small
+function, Apple M-series): per timed call 2.69 µs (3.12.13), 2.87 µs
+(3.13.5), 2.47 µs (3.14.7); untimed functions with exact timing on, and
+other functions in step-function mode once each was seen: no
+measurable change (35.0 against 34.3 million calls a second on 3.12);
+an exception passing through any frame: 0.07 to 0.10 µs more (the
+global PY_UNWIND). The agent keeps 10 000 calls between replies (the
+rest are counted as lost and said in the caption), 10 000 open calls
+(a generator never closed), 1 000 timed functions and 16 patterns.
+
+Node.js stays sampled: the inspector's Profiler only samples, and the
+Debugger's breakpoints (the one exact hook it offers) pause the thread
+for a round trip to earwig on every call, far above a microsecond.
+
+**Which thread made an outbound call.** The interposer sends a
+`K_THREAD` message (kind 6: the connection and the writing thread's
+`pthread_threadid_np`, which Python's `threading.get_native_id()`
+reports too) before the first write and whenever the writing thread
+changes. The receiver keeps it per connection (`Conn::writer`) and
+stamps outbound flows (`Flow::thread`); for a call between two of the
+app's processes, `session/samecall.rs` copies the caller's thread onto
+the server's row (`Flow::peer_thread`). The interposer reports a write
+after it returns, so the server can read, and its row show, before the
+caller's reading arrives: that row is remembered (`unnamed`, one per
+connection) and shown again with the thread when it comes
+(`Hub::caller_thread_late`). The pane ties each outbound
+call (`callpath::link_outbound`): written by the call's own thread,
+"made by this call"; by the thread of an inner call this call made to
+the app (up to 8 looked at), folded under that call's row; by another
+thread or with none known, "matched by time". asyncio calls share one
+thread, so they stay matched by time.
+
 ### To the UI
 
 `SessionView::new(session)` subscribes once. `pump()` drains up to 20 000
@@ -783,6 +862,8 @@ by days.
 | a call's story (`profile::callpath::CallPath`, built on demand for the open row) | 5 000 path nodes (`MAX_PATH_NODES`), 400 frames deep, 500 000 sample records while building, 40 flow stretches, 200 outbound calls, 200 GC spans, 200 named calls, 100 000 step labels while building | with its row |
 | the pane's open/closed lines (`CallView::flipped`) | 10 000 | with its row |
 | GC events / step labels per timeline (`SampleTimeline::gc`, `labels`) | 10 000 each (`MAX_GC_EVENTS`, `MAX_STEP_LABELS`), counted in `TIMELINE_BYTES` | with the timeline's times |
+| step calls timed exactly per timeline (`SampleTimeline::calls`, `threads`) | 10 000 calls (`timeline::MAX_EXACT_CALLS`), 1 000 threads, counted in `TIMELINE_BYTES`; a call's story reads 20 000 and shows 500 rows | with the timeline's times |
+| Python agent: exact timing (in the app's process) | 10 000 finished calls between replies, 10 000 open, 1 000 functions, 16 patterns | the app's process: all of it dropped 2 s after the last window, on disconnect and on fork |
 | resource readings (`Hub::resource_log`, memory and CPU around a call) | 3 600 (an hour at one a second, `RESOURCE_LOG`) | yes |
 | Python agent: distinct names of same-named threads (`_tid_names`, in the app's process) | 1 000 (ended threads go first) | the app's process, not earwig's |
 | rows waiting while a table is paused | the table's cap, one per row id | with the table |
@@ -791,7 +872,7 @@ by days.
 | tracker process names / DNS answers (`session/conns.rs`) | 4 096 / 8 192 | yes |
 | capture DNS names (`capture/mod.rs`) | 8 192 | yes |
 | tap and in-process client addresses (hub) | 50 000 each | yes |
-| one call, one row (`session/samecall.rs`, sessions with the interposer only) | 20 000 connections × 16 rows; 50 000 row aliases | yes |
+| one call, one row (`session/samecall.rs`, sessions with the interposer only) | 20 000 connections × 16 rows; 50 000 row aliases; 20 000 connections' writing threads, and as many server rows waiting for their caller's thread | yes |
 | proxy: refused hosts | 256 | yes (also from `ProxyStatus.rejected_hosts`) |
 | proxy: CA leaf certificates | 1 024 | yes (remade after 7 days) |
 | log files tailed | 256 | yes: a file the process no longer has open is closed a day later |
@@ -863,7 +944,9 @@ Additions to the wire format, all within schema 1: event `in_process`
 (`Event::InProcess(InProcessStatus)`, replaces the previous one; also
 `SessionExport::in_process`), `Flow::in_process`, `FunctionTime::origin`
 (`CodeOrigin`), `HeapSnapshot::python` (`PyHeap`),
-`ProfileSource::PythonAgent`. `KNOWN_TYPES` has 15 entries.
+`ProfileSource::PythonAgent`, and (0.11) `Flow::thread`,
+`Flow::peer_thread`, `SampleTimeline::calls` / `threads` / `exact`
+(all optional, left out when empty). `KNOWN_TYPES` has 15 entries.
 
 The bytes the interposer sends go through the same `AppDecoder` and the
 same redaction as capture, the proxy and the tap. Outbound plain-HTTP

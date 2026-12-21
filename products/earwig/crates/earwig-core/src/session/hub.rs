@@ -78,6 +78,10 @@ pub(crate) struct Inner {
     /// Names of locals the Python agent reads at a new call of a step
     /// (`profile_step_labels`; at most [`crate::config::MAX_STEP_LABELS`]).
     pub(crate) step_labels: Vec<String>,
+    /// Step functions the Python agent times exactly from their first
+    /// call (`profile_step_functions`; at most
+    /// [`crate::config::MAX_STEP_FUNCTIONS`]).
+    pub(crate) step_functions: Vec<String>,
     /// The inbound tap's last status.
     pub(crate) tap: Option<TapStatus>,
     /// What the interposer and the Python agent report (launched
@@ -306,6 +310,7 @@ impl Hub {
                 resources: Vec::new(),
                 resource_log: std::collections::VecDeque::new(),
                 step_labels: Vec::new(),
+                step_functions: Vec::new(),
                 tap: None,
                 in_process: None,
                 heap_shed: false,
@@ -387,6 +392,16 @@ impl Hub {
     /// `None` when another row shows the call.
     pub(crate) fn place_in_process(&self, f: Flow, other_end: Option<u32>) -> Option<Flow> {
         self.same_call().in_process(f, other_end, now_ms())
+    }
+
+    /// The server's row of a call between two watched processes, shown
+    /// before the caller's reading named its thread, now naming it (to be
+    /// emitted again), when `f` is that reading.
+    pub(crate) fn caller_thread_late(&self, f: &Flow) -> Option<Flow> {
+        let (row, thread) = self.same_call().late_writer(f)?;
+        let mut shown = self.lock().flows.get(row)?.clone();
+        shown.peer_thread = Some(thread);
+        Some(shown)
     }
 
     /// Run `f` when the session stops (now, if it already has).

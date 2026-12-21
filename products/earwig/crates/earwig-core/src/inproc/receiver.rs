@@ -74,6 +74,9 @@ struct Conn {
     refs: u32,
     /// Bytes in and out over descriptors already closed.
     totals: Option<(u64, u64)>,
+    /// The thread writing on it lately (the interposer's `thread`
+    /// message): an outbound call's [`Flow::thread`].
+    writer: Option<u64>,
 }
 
 /// Another descriptor of an open socket (`dup`, `fcntl(F_DUPFD)`,
@@ -132,6 +135,11 @@ fn new_flow(sink: &dyn Sink, c: &Conn, kind: FlowKind, ts: Millis) -> Flow {
         pid: Some(c.pid),
         in_process: true,
         service: sink.service(None, c.remote),
+        thread: if c.direction() == Direction::Outbound {
+            c.writer
+        } else {
+            None
+        },
         ..Flow::default()
     }
 }
@@ -198,6 +206,17 @@ impl Decoder {
                 bytes_out,
                 ts_us,
             } => self.release((pid, conn), (bytes_in, bytes_out), ms(ts_us)),
+            Message::Thread {
+                pid, conn, thread, ..
+            } => {
+                let key = match self.aliases.get(&(pid, conn)) {
+                    Some(a) => (pid, a.primary),
+                    None => (pid, conn),
+                };
+                if let Some(c) = self.conns.get_mut(&key) {
+                    c.writer = Some(thread);
+                }
+            }
         }
     }
 
@@ -273,6 +292,7 @@ impl Decoder {
             first_ms: ts,
             refs: 1,
             totals: None,
+            writer: None,
         };
         if !skip && role != Role::Found {
             c.connection_id = self.sink.opened(pid, local, remote, c.direction(), ts);
@@ -531,6 +551,7 @@ fn feed(sink: &dyn Sink, reveal: bool, c: &mut Conn, dir: Dir, chunk: Chunk, ts:
             first_ms: c.first_ms,
             refs: 0,
             totals: None,
+            writer: c.writer,
         };
         let mut fm = ConnFlows { sink, c: &view };
         dec.feed(from_client, &chunk, ts, &mut fm)
@@ -777,6 +798,47 @@ mod tests {
             (101, req.len() as u64, resp.len() as u64)
         );
         assert_eq!(d.open_count(), 0);
+    }
+
+    fn writer(conn: u32, thread: u64) -> Message {
+        proto::parse(&encode(6, 7, conn, 1, 0, 0, 8, &thread.to_le_bytes())).unwrap()
+    }
+
+    #[test]
+    fn an_outbound_call_carries_the_thread_that_wrote_it() {
+        let sink = Arc::new(Collect::default());
+        let mut d = Decoder::new(sink.clone(), false);
+        // A keep-alive connection used by one thread, then another.
+        d.handle(open(2, 1, "127.0.0.1:50000", "127.0.0.1:9000"));
+        let req = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n";
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        d.handle(writer(1, 111));
+        d.handle(data(1, 1, 0, req));
+        d.handle(data(1, 0, 0, resp));
+        d.handle(writer(1, 222));
+        d.handle(data(1, 1, req.len() as u64, req));
+        d.handle(data(1, 0, resp.len() as u64, resp));
+        // An inbound call: the thread that writes its response is not the
+        // caller's.
+        d.handle(open(1, 2, "127.0.0.1:8000", "127.0.0.1:50001"));
+        d.handle(data(2, 0, 0, req));
+        d.handle(writer(2, 333));
+        d.handle(data(2, 1, 0, resp));
+        // A thread for a connection never opened is ignored.
+        d.handle(writer(9, 444));
+        d.finish();
+        let flows = sink.flows.lock().unwrap().clone();
+        let threads: Vec<(Direction, Option<u64>)> =
+            flows.iter().map(|f| (f.direction, f.thread)).collect();
+        assert_eq!(
+            threads,
+            [
+                (Direction::Outbound, Some(111)),
+                (Direction::Outbound, Some(222)),
+                (Direction::Inbound, None),
+            ],
+            "{flows:#?}"
+        );
     }
 
     #[test]

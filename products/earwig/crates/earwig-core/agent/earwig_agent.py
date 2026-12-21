@@ -11,6 +11,7 @@ Protocol: newline-delimited JSON both ways (see earwig_core::inproc::agent).
 """
 
 import gc
+import itertools
 import json
 import os
 import socket
@@ -136,6 +137,12 @@ def _profile(req):
     interval = max(0.001, float(req.get("interval_ms", 5)) / 1000.0)
     seconds = min(600.0, max(0.05, float(req.get("seconds", 3))))
     me = threading.get_ident()
+    # Exact timing of the calls the user's step labels name (or the step
+    # functions named up front), while windows run: Python 3.12+.
+    if req.get("times"):
+        _exact_on(_label_names(req.get("labels")), _function_patterns(req.get("step_functions")))
+    else:
+        _exact_off()
     codes = {}  # code -> index
     frames = []  # [qualname, module, file, firstline, origin, hotline]
     lines = []  # per index: {line: samples}
@@ -159,6 +166,8 @@ def _profile(req):
     }
     started = time.time()
     t0 = time.perf_counter()
+    timed["t0"] = t0
+    timed["threads"] = {}
     end = t0 + seconds
     rounds = 0
     current_frames = sys._current_frames
@@ -302,6 +311,10 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
             # Named as it runs now: a request's thread has often ended by
             # the time the window replies, and its id is reused.
             thread = _distinct_name(tid, _thread_name(tid))
+            if record and thread not in timed["threads"]:
+                # The OS's id of the thread, as the interposer reports it
+                # with each outbound call (pthread_threadid_np).
+                timed["threads"][thread] = _native_of(tid)
             path = []
             objs = [] if record else None
             depth = 0
@@ -358,6 +371,11 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
                         text = _labels_of(objs[j], names, label_cache)
                         if text is not None and len(timed["labels"]) < MAX_LABELS:
                             timed["labels"].append([r, len(ids) - 1, j, text])
+                            # From now on its calls are timed exactly (when
+                            # no step function is named: those are found
+                            # at their first call instead).
+                            if not _exact["global"]:
+                                _exact_adopt(objs[j].f_code)
         if record:
             before = seen
             if len(timed["at"]) < MAX_TIMED_ROUNDS:
@@ -414,6 +432,406 @@ def _thread_name(tid):
     return "thread %d" % tid
 
 
+def _native_of(tid):
+    """The OS's id of a thread (0 when Python does not know it)."""
+    try:
+        t = threading._active.get(tid)
+        if t is not None:
+            return int(getattr(t, "native_id", None) or 0)
+    except Exception:
+        pass
+    return 0
+
+
+# ---- exact timing of step calls (sys.monitoring, Python 3.12+) ----------
+#
+# While profile windows run and the user named step labels (or step
+# functions), the calls of the functions that carry them are timed at
+# their start and end, not from samples: sys.monitoring's PY_START and
+# PY_RETURN as LOCAL events on just those code objects, so no other
+# function pays anything. PY_UNWIND (a call that raised) cannot be local:
+# it is on for every function, and its callback returns at once for the
+# rest. With step functions named up front (`profile_step_functions`),
+# PY_START is on for every function until each has been seen once:
+# DISABLE turns it off where it is not wanted, so even the first call of a
+# step is timed. Everything is removed (the tool id freed) when no window
+# has run for a moment, when earwig says profiling stopped, and when
+# earwig goes away.
+
+# The most calls one reply carries, calls open at once, and functions
+# timed; past them calls are counted as lost.
+MAX_EXACT_CALLS = 10000
+MAX_OPEN_CALLS = 10000
+MAX_STEP_CODES = 1000
+MAX_FUNCTION_PATTERNS = 16
+# A function whose calls ran inside a call with the same label this many
+# times (a node's id passed down), and never on their own, stops being
+# timed.
+NESTED_GIVE_UP = 32
+# Seconds without a window after which the timing is removed.
+EXACT_IDLE_S = 2.0
+# Tool ids free by convention (0 debugger, 1 coverage, 2 profiler, 5
+# optimizer): earwig's first, the profiler's last.
+_EXACT_TOOL_IDS = (4, 3, 2)
+
+_exact = {
+    "tool": None,
+    "why": None,
+    "names": (),
+    "patterns": (),
+    "global": False,
+    "disabled_any": False,
+    "codes": {},
+    "skip": set(),
+    "nested": {},
+    "open": {},
+    "done": [],
+    "lcache": {},
+    "keep": [],
+    "lost": 0,
+    "last": 0.0,
+}
+_exact_seq = itertools.count(1)
+
+
+def _function_patterns(patterns):
+    """`call_node.<locals>.run`, `pkg.mod:run_*`: what earwig asked for
+    that may be matched (`*` any run of characters)."""
+    out = []
+    for p in patterns or ():
+        if isinstance(p, str) and p and len(p) <= 200 and len(out) < MAX_FUNCTION_PATTERNS:
+            out.append(p)
+    return tuple(out)
+
+
+def _glob(pattern, name):
+    parts = pattern.split("*")
+    if len(parts) == 1:
+        return pattern == name
+    first, last = parts[0], parts[-1]
+    if not name.startswith(first) or not name.endswith(last) or len(name) < len(first) + len(last):
+        return False
+    rest = name[len(first) : len(name) - len(last)]
+    for mid in parts[1:-1]:
+        i = rest.find(mid)
+        if i < 0:
+            return False
+        rest = rest[i + len(mid) :]
+    return True
+
+
+def _pattern_match(patterns, qual, module):
+    for p in patterns:
+        if ":" in p:
+            m, q = p.split(":", 1)
+            if _glob(m, module) and _glob(q, qual):
+                return True
+        elif _glob(p, qual):
+            return True
+    return False
+
+
+def _exact_said():
+    """What the reply says about exact timing: None when not asked."""
+    st = _exact
+    if st["tool"] is not None:
+        return {
+            "on": True,
+            "functions": len(st["codes"]),
+            "lost": st["lost"],
+            "first_seen": not st["global"],
+        }
+    if st["why"]:
+        return {"on": False, "why": st["why"]}
+    return None
+
+
+def _exact_on(names, patterns):
+    """Start (or keep) exact timing for `names` (step labels) and
+    `patterns` (step functions); stop it when both are empty."""
+    st = _exact
+    st["last"] = time.perf_counter()
+    if not names and not patterns:
+        _exact_off()
+        st["why"] = None
+        return
+    same = (st["names"], st["patterns"]) == (names, patterns)
+    if st["tool"] is not None and same:
+        return
+    _exact_off()
+    if not same:
+        # Functions found for other labels are not these steps.
+        st["keep"] = []
+    st["names"], st["patterns"] = names, patterns
+    mon = getattr(sys, "monitoring", None)
+    if mon is None:
+        st["why"] = "Python %d.%d has no sys.monitoring (3.12 and later have it)" % sys.version_info[:2]
+        return
+    tool = None
+    for t in _EXACT_TOOL_IDS:
+        try:
+            mon.use_tool_id(t, "earwig")
+            tool = t
+            break
+        except Exception:
+            continue
+    if tool is None:
+        st["why"] = "another tool holds every sys.monitoring id earwig could use"
+        return
+    E = mon.events
+    try:
+        mon.register_callback(tool, E.PY_START, _ex_start)
+        mon.register_callback(tool, E.PY_RETURN, _ex_return)
+        mon.register_callback(tool, E.PY_UNWIND, _ex_unwind)
+        events = E.PY_UNWIND
+        if patterns:
+            # Every function's first call is looked at once (DISABLE turns
+            # PY_START off where it is not a step).
+            events |= E.PY_START
+            st["global"] = True
+            st["disabled_any"] = True
+        st["tool"] = tool
+        st["why"] = None
+        mon.set_events(tool, events)
+    except Exception as e:
+        st["tool"] = tool
+        _exact_off()
+        st["why"] = "sys.monitoring refused: %s" % e
+        return
+    # Functions found by an earlier window's samples stay timed.
+    for code in list(st.get("keep", ())):
+        _exact_adopt(code)
+
+
+def _exact_off():
+    """Remove every trace of exact timing and free the tool id."""
+    st = _exact
+    tool = st["tool"]
+    st["tool"] = None
+    st["global"] = False
+    if tool is not None:
+        # Found by samples: timed from the first call next time (only
+        # while earwig stays connected).
+        st["keep"] = list(st["codes"])[:MAX_STEP_CODES]
+        mon = sys.monitoring
+        E = mon.events
+        try:
+            mon.set_events(tool, 0)
+        except Exception:
+            pass
+        for code in list(st["codes"]):
+            try:
+                mon.set_local_events(tool, code, 0)
+            except Exception:
+                pass
+        for ev in (E.PY_START, E.PY_RETURN, E.PY_UNWIND):
+            try:
+                mon.register_callback(tool, ev, None)
+            except Exception:
+                pass
+        try:
+            mon.free_tool_id(tool)
+        except Exception:
+            pass
+        if st["disabled_any"]:
+            # A DISABLE outlives the tool id: undo ours, or the next tool
+            # given this id would find functions silenced.
+            st["disabled_any"] = False
+            try:
+                mon.restart_events()
+            except Exception:
+                pass
+    st["codes"] = {}
+    st["skip"] = set()
+    st["nested"] = {}
+    st["open"] = {}
+    st["done"] = []
+    st["lcache"] = {}
+    st["lost"] = 0
+
+
+def _exact_forget():
+    """Not even the functions to time again (earwig went away)."""
+    _exact_off()
+    _exact["keep"] = []
+    _exact["why"] = None
+    _exact["names"] = ()
+    _exact["patterns"] = ()
+
+
+def _exact_idle():
+    """Called while waiting for earwig: no window for a while, so off."""
+    st = _exact
+    if st["tool"] is not None and time.perf_counter() - st["last"] > EXACT_IDLE_S:
+        _exact_off()
+
+
+def _code_info(code, frame):
+    mod = "?"
+    try:
+        mod = frame.f_globals.get("__name__") or "?"
+    except Exception:
+        pass
+    qual = getattr(code, "co_qualname", None) or code.co_name
+    origin = _origin(code.co_filename)
+    named = bool(_exact["patterns"]) and _pattern_match(_exact["patterns"], qual, mod)
+    return [qual, mod, "%s:%d" % (_short(code.co_filename, origin), code.co_firstlineno), origin, named]
+
+
+def _exact_adopt(code, frame=None):
+    """Time `code`'s calls from now on (a function found carrying a step
+    label, or matching a step function)."""
+    st = _exact
+    tool = st["tool"]
+    if tool is None or code in st["codes"] or code in st["skip"] or len(st["codes"]) >= MAX_STEP_CODES:
+        return False
+    if code.co_filename in _AGENT_FILES:
+        return False
+    try:
+        E = sys.monitoring.events
+        sys.monitoring.set_local_events(tool, code, E.PY_START | E.PY_RETURN)
+    except Exception:
+        st["skip"].add(code)
+        return False
+    st["codes"][code] = _code_info(code, frame) if frame is not None else None
+    return True
+
+
+def _ex_start(code, offset):
+    # Runs in the app's threads: never raises into the app.
+    try:
+        st = _exact
+        codes = st["codes"]
+        frame = sys._getframe(1)
+        info = codes.get(code)
+        if info is None:
+            if code not in codes:
+                if not st["global"]:
+                    return None
+                # First sight of this function: is it a step?
+                if code in st["skip"] or code.co_filename in _AGENT_FILES:
+                    return sys.monitoring.DISABLE
+                info = _code_info(code, frame)
+                # With step functions named, they are the steps (the labels
+                # name their calls): a function that merely carries a label
+                # (the factory that makes a node's `run`) is not one.
+                if not info[4]:
+                    return sys.monitoring.DISABLE
+                if not _exact_adopt(code, frame):
+                    return sys.monitoring.DISABLE
+            info = codes[code] = _code_info(code, frame)
+        text = _labels_of(frame, st["names"], st["lcache"]) if st["names"] else None
+        opened = st["open"]
+        # The call it runs inside, if timed: nested calls indent under it.
+        parent = None
+        f = frame.f_back
+        depth = 0
+        while f is not None and depth < 64:
+            p = opened.get(id(f))
+            if p is not None:
+                parent = p
+                break
+            f = f.f_back
+            depth += 1
+        nested = st["nested"]
+        if parent is not None and text is not None and parent[5] == text:
+            # The same label passed down (run -> execute_node): the outer
+            # call is the step. A function only ever called so stops being
+            # timed.
+            n = nested.get(code, 0)
+            if n >= 0:
+                nested[code] = n + 1
+                if n + 1 >= NESTED_GIVE_UP:
+                    _exact_drop(code)
+            return None
+        nested[code] = -1  # ran on its own: kept
+        if len(opened) >= MAX_OPEN_CALLS:
+            # Calls that never ended (a generator left open): the oldest go.
+            opened.pop(next(iter(opened)))
+            st["lost"] += 1
+        tid = threading.get_ident()
+        opened[id(frame)] = [
+            next(_exact_seq),
+            parent[0] if parent is not None else 0,
+            time.perf_counter(),
+            _distinct_name(tid, _thread_name(tid)),
+            threading.get_native_id() if hasattr(threading, "get_native_id") else 0,
+            text,
+            code,
+            info[4],
+        ]
+    except Exception:
+        pass
+    return None
+
+
+def _exact_drop(code):
+    st = _exact
+    st["codes"].pop(code, None)
+    st["skip"].add(code)
+    try:
+        sys.monitoring.set_local_events(st["tool"], code, 0)
+    except Exception:
+        pass
+
+
+def _ex_end(code, raised):
+    st = _exact
+    frame = sys._getframe(2)
+    rec = st["open"].pop(id(frame), None)
+    if rec is None or rec[6] is not code:
+        return
+    end = time.perf_counter()
+    text = rec[5]
+    # A label is read when the call begins, as the samples read it: a
+    # local set later (the loop variable of the function that runs the
+    # nodes) does not make that function a step.
+    if text is None and not rec[7]:
+        return
+    if len(st["done"]) >= MAX_EXACT_CALLS:
+        st["lost"] += 1
+        return
+    info = st["codes"].get(code) or ["?", "?", "", "app", False]
+    st["done"].append([rec[0], rec[1], rec[2], end, rec[3], rec[4], text or "", info[0], info[1], info[2], info[3], raised])
+
+
+def _ex_return(code, offset, value):
+    try:
+        _ex_end(code, None)
+    except Exception:
+        pass
+    return None
+
+
+def _ex_unwind(code, offset, exc):
+    # On for every function (PY_UNWIND cannot be local): return at once
+    # for those not timed.
+    if code not in _exact["codes"]:
+        return None
+    try:
+        _ex_end(code, type(exc).__name__)
+    except Exception:
+        pass
+    return None
+
+
+def _exact_take(t0):
+    """The calls that ended since the last reply, their times in
+    microseconds from `t0` (negative: before this window began)."""
+    st = _exact
+    done, st["done"] = st["done"], []
+    lost = st["lost"]
+    st["lost"] = 0
+    out = []
+    for c in done:
+        out.append(
+            [c[0], c[1], int((c[2] - t0) * 1e6), int((c[3] - t0) * 1e6), c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11]]
+        )
+    if lost:
+        out.append(["lost", lost])
+    return out
+
+
 def _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stacks, timed):
     for i, fr in enumerate(frames):
         lc = lines[i]
@@ -451,6 +869,14 @@ def _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stack
         }
         if timed["labels"]:
             reply["times"]["labels"] = timed["labels"]
+        if timed.get("threads"):
+            reply["times"]["threads"] = [[n, t] for n, t in timed["threads"].items()]
+        exact = _exact_said()
+        if exact is not None:
+            reply["times"]["exact"] = exact
+            calls = _exact_take(timed.get("t0", 0.0))
+            if calls:
+                reply["times"]["calls"] = calls
     return reply
 
 
@@ -644,8 +1070,21 @@ def _heap_stop():
 def _serve(sock):
     buf = b""
     while _state["sock"] is sock:
+        timing = _exact["tool"] is not None
         try:
+            # While calls are timed exactly, wake now and then to remove
+            # the timing once windows stop coming.
+            sock.settimeout(1.0 if timing else None)
             chunk = sock.recv(65536)
+            if timing:
+                sock.settimeout(None)
+        except socket.timeout:
+            try:
+                sock.settimeout(None)
+            except Exception:
+                break
+            _exact_idle()
+            continue
         except Exception:
             break
         if not chunk:
@@ -666,6 +1105,10 @@ def _serve(sock):
                 elif t == "heap_stop":
                     _heap_stop()
                     _send({"t": "heap_stop", "id": req.get("id"), "pid": os.getpid()})
+                elif t == "exact_off":
+                    # Profiling stopped: no call is timed any more.
+                    _exact_off()
+                    _send({"t": "exact_off", "id": req.get("id"), "pid": os.getpid()})
                 elif t == "ping":
                     _send({"t": "pong", "id": req.get("id"), "pid": os.getpid()})
             except Exception as e:
@@ -673,6 +1116,7 @@ def _serve(sock):
     if _state["sock"] is sock:
         _drop()
         _heap_stop()
+    _exact_forget()
 
 
 def _connect():
@@ -714,6 +1158,11 @@ def _after_fork_child():
             s.close()
         except Exception:
             pass
+    try:
+        # The parent's timing came along with the fork: not this one's.
+        _exact_forget()
+    except Exception:
+        pass
     try:
         _connect()
     except Exception:

@@ -324,24 +324,48 @@ pub const TOPICS: &[Topic] = &[
         rows: &[
             said(
                 "the sentence",
-                "what the call did, at the top of its Profile pane: its time, the steps that took \
-                 most, its outbound calls, the process's memory change and garbage collection",
+                "what the call did, at the top of its Profile pane: its time, the steps (a \
+                 workflow's nodes) that took most, its outbound calls, the process's memory change \
+                 and garbage collection",
             ),
             said(
-                "samples",
-                "earwig looks at each process every few milliseconds (the pane says how often): \
-                 a time is samples × that interval, and anything shorter can be missed",
+                "Steps, timed exactly",
+                "with profile_step_labels set (node_id, say) on Python 3.12+: each call whose \
+                 locals hold a label when it begins (with step functions: each call of those, \
+                 named by its label), timed at its start and end, in order, nested ones indented, \
+                 each with its share, busy / waiting from samples, the outbound calls it made, the \
+                 process's memory change (\u{2014} when no two readings bracket it), GC and \
+                 whether it raised; the time between steps has rows of its own",
             ),
             said(
-                "Steps",
-                "your own functions under the handler in the order they ran, on the call's time \
-                 axis, the largest named first; busy = running or in a call that is not a known \
-                 wait, waiting = in a known wait (neither is measured CPU)",
+                "step functions",
+                "profile_step_functions (call_node.<locals>.run): the steps are those functions' \
+                 calls, timed from the very first; without it earwig finds a labelled function \
+                 from samples, and its calls before that read \"timed from samples\"",
+            ),
+            said(
+                "Steps, from samples",
+                "without labels, or Python 3.11 and older, or Node: your own functions under the \
+                 handler in the order they ran, from samples every few milliseconds (the pane says \
+                 how often): a time is samples \u{d7} that interval, and anything shorter can be \
+                 missed",
+            ),
+            said(
+                "busy / waiting",
+                "busy = running or in a call that is not a known wait (a sleep, a blocking read); \
+                 waiting = in a known wait (select, a lock, a queue); neither is measured CPU",
             ),
             said(
                 "Outbound",
-                "what the process sent out while the call ran (purple on the axis), matched by \
-                 time: another call handled at the same time can mix in",
+                "what the process sent out while the call ran (purple on the axis): \"made by this \
+                 call\" when its own thread wrote it, \"matched by time\" when earwig cannot tell \
+                 (another call in flight can mix in)",
+            ),
+            said(
+                "into the app",
+                "a call to one of the app's own processes is that process's incoming row; what it \
+                 made is folded under it (\"\u{2026} and 2 calls the inner call made\"), and its \
+                 pane opens the call that made it on a click",
             ),
             row(
                 &[
@@ -353,25 +377,15 @@ pub const TOPICS: &[Topic] = &[
                 "",
             ),
             said(
-                "into the app",
-                "an outbound call to one of the app's own processes is that process's incoming \
-                 row; its pane says which call made it (by time) and opens that call on a click",
-            ),
-            said(
-                "named calls",
-                "with profile_step_labels set (node_id, say), each call of your code whose locals \
-                 hold one, from its first to its last sample: a workflow's nodes",
-            ),
-            said(
                 "memory, CPU, GC",
                 "the whole process's, read about once a second, before / during / after the call \
                  (orange on the axis: garbage collections); other calls in flight share them",
             ),
             said(
-                "Call path",
-                "who called whom, busiest first: total = the function with what it called, \
-                 share = of the call's time, self = its own code only; lines under a tenth of \
-                 the thread start folded",
+                "Call path, functions, flame",
+                "closed under their headings until clicked (remembered): who called whom (total = \
+                 with what it called, self = its own code; other threads are other work in the \
+                 process and start folded), the busiest functions, the flame graph",
             ),
             row(
                 &[("e", A::ExpandPath, "expand all")],
@@ -387,7 +401,8 @@ pub const TOPICS: &[Topic] = &[
             ),
             said(
                 "how to read this",
-                "the pane's three-line guide; hide closes it (remembered), the link shows it again",
+                "the pane's short guide; hide closes it (remembered), the link shows it again; a \
+                 heading's tooltip says how its section is read",
             ),
         ],
     },

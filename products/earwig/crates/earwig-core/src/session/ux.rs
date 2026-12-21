@@ -244,6 +244,21 @@ impl Session {
         self.hub.lock().step_labels = names;
     }
 
+    /// Step functions earwig's Python agent times exactly from their very
+    /// first call while profiling (Python 3.12+): qualified names with
+    /// `*` (`call_node.<locals>.run`), or `module:qualname`. Without them
+    /// a function is timed exactly once samples have seen it carry a step
+    /// label. Empty: none (the default).
+    pub fn set_step_functions(&self, patterns: &[String]) {
+        let patterns: Vec<String> = patterns
+            .iter()
+            .filter(|p| crate::config::step_function_ok(p))
+            .take(crate::config::MAX_STEP_FUNCTIONS)
+            .cloned()
+            .collect();
+        self.hub.lock().step_functions = patterns;
+    }
+
     /// The environment the process started with. `values: false` gives
     /// names only. Values of secret-looking variables (tokens, keys,
     /// passwords, URLs with passwords) are redacted unless the session

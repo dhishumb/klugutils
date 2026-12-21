@@ -198,6 +198,129 @@ print("listening on %d" % port, flush=True)
 uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
 "#;
 
+/// A workflow app shaped like the owner's: a route reads its definition
+/// (an "S3" GET to the upstream), runs its nodes through
+/// `call_node(node_id, work)(state)` (the node id in the closure, as in
+/// the owner's `flow_graph.py`), whose `run` calls a library package's
+/// `dispatch.execute_node` (installed under a `site-packages` folder, so
+/// the agent sees a library), then records the run (a "DynamoDB" POST).
+/// `/flow/inner` runs `agentExecutor_fix0001` (60 ms, an "LLM" call,
+/// 20 ms) then `flowResponse_fix0001` (30 ms); `/flow/outer` runs
+/// `callFlow_fix0001`, which calls `/flow/inner` on this same app.
+const PY_FLOW: &str = r#"
+import os, sys, time, urllib.request
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "lib", "site-packages"))
+from flowlib import dispatch
+
+UPSTREAM = int(sys.argv[1])
+PORT = [0]
+
+def spin(ms):
+    end = time.perf_counter() + ms / 1000.0
+    x = 0
+    while time.perf_counter() < end:
+        x += sum(i * i for i in range(200))
+    return x
+
+def upstream(path, data=None):
+    req = urllib.request.Request("http://127.0.0.1:%d%s" % (UPSTREAM, path), data=data)
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return r.read()
+
+def fetch_definition(name):
+    upstream("/bucket/flows/%s.json" % name)
+    spin(15)
+
+def record_run(name):
+    upstream("/table/runs", data=b"{}")
+
+def call_node(node_id, work):
+    def run(state):
+        return dispatch.execute_node(node_id, work, state)
+    return run
+
+def agent_executor(state):
+    spin(60)
+    upstream("/model/converse")
+    spin(20)
+    return state
+
+def flow_response(state):
+    spin(30)
+    return state
+
+def call_flow(state):
+    with urllib.request.urlopen("http://127.0.0.1:%d/flow/inner" % PORT[0], timeout=20) as r:
+        r.read()
+    return state
+
+GRAPHS = {
+    "inner": [("agentExecutor_fix0001", agent_executor), ("flowResponse_fix0001", flow_response)],
+    "outer": [("callFlow_fix0001", call_flow)],
+}
+
+def run_flow(name):
+    fetch_definition(name)
+    state = {}
+    for node_id, work in GRAPHS[name]:
+        state = call_node(node_id, work)(state)
+    record_run(name)
+    return state
+"#;
+
+/// The library the nodes run through (`flowlib.dispatch`).
+const PY_FLOWLIB: &str = r#"
+def execute_node(node_id, work, state):
+    return work(state)
+"#;
+
+/// The flow app served one thread per request.
+const PY_FLOW_THREADS: &str = r#"
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def do_GET(self):
+        if self.path.startswith("/flow/"):
+            run_flow(self.path.split("/")[2])
+        out = b"ok"
+        self.send_response(200)
+        self.send_header("content-length", str(len(out)))
+        self.send_header("connection", "close")
+        self.end_headers()
+        self.wfile.write(out)
+    def log_message(self, *a):
+        pass
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+PORT[0] = server.server_address[1]
+print("listening on %d" % PORT[0], flush=True)
+server.serve_forever()
+"#;
+
+/// The flow app under FastAPI: a sync route, so its body runs in anyio's
+/// worker threads (as the owner's `run_flow`).
+const PY_FLOW_FASTAPI: &str = r#"
+import socket
+import uvicorn
+from fastapi import FastAPI
+
+app = FastAPI()
+
+@app.get("/flow/{name}")
+def flow(name: str):
+    run_flow(name)
+    return {"ok": True}
+
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+PORT[0] = s.getsockname()[1]
+s.close()
+print("listening on %d" % PORT[0], flush=True)
+uvicorn.run(app, host="127.0.0.1", port=PORT[0], log_level="warning")
+"#;
+
 const NODE_APP: &str = r#"
 const http = require("http");
 function spin(ms) {
@@ -395,11 +518,30 @@ fn row(v: &SessionView, path: &str, pid: u32, at: Instant, took: Duration) -> Fl
     })
 }
 
-/// The pane pictured as the window draws it.
-fn picture(name: &str, built: CallBuilt) {
+/// The pane pictured as the window draws it, with the session's state
+/// now (profiling on or off: the line and the button come from it, as in
+/// the window).
+fn picture(name: &str, v: &mut SessionView, f: &Flow) {
+    let sampling = v.session().profile_status().sampling;
+    picture_built(name, v.call_pane(f), sampling, 0);
+}
+
+/// [`picture`] with the call path and the other sections open.
+fn picture_open(name: &str, v: &mut SessionView, f: &Flow) {
+    let sampling = v.session().profile_status().sampling;
+    picture_built(
+        name,
+        v.call_pane(f),
+        sampling,
+        profile::SECTION_PATH | profile::SECTION_FUNCTIONS,
+    );
+}
+
+fn picture_built(name: &str, built: CallBuilt, sampling: bool, sections: u8) {
     struct S {
         built: CallBuilt,
         view: CallView,
+        sampling: bool,
     }
     let mut h = Harness::builder()
         .with_size(Vec2::new(1100.0, 1500.0))
@@ -416,7 +558,7 @@ fn picture(name: &str, built: CallBuilt) {
                     profiles: &[],
                     heap: &[],
                     processes: Vec::new(),
-                    sampling: true,
+                    sampling: s.sampling,
                     live: true,
                     timed: true,
                     launched: true,
@@ -432,7 +574,12 @@ fn picture(name: &str, built: CallBuilt) {
             },
             S {
                 built,
-                view: CallView::default(),
+                view: {
+                    let mut view = CallView::default();
+                    view.sections = sections;
+                    view
+                },
+                sampling,
             },
         );
     h.run_ok();
@@ -639,7 +786,7 @@ fn python_threading_server_tells_the_calls_story() {
     let (f, built) = profile_a_call(&mut v, port, pid, "/steps", Duration::from_millis(320));
     let text = built.text();
     print_pane("python ThreadingHTTPServer, step_a then step_b", &text);
-    picture("python-threading-story", v.call_pane(&f));
+    picture("python-threading-story", &mut v, &f);
     let i = check_steps(&built, pid, "Handler.do_GET", (150, 300));
     let block = &built.blocks[i];
     let path = &block.slice.as_ref().unwrap().path;
@@ -660,11 +807,14 @@ fn python_threading_server_tells_the_calls_story() {
         built.summary
     );
 
-    // The guide, with this call's interval.
+    // The guide, with this call's interval (in the pane, not repeated in
+    // each section).
     assert!(
-        text.contains("How to read this: earwig looked at each process every "),
-        "{text}"
+        built.guide()[0].starts_with("How to read this: earwig looked at each process every "),
+        "{:?}",
+        built.guide()
     );
+    assert!(!text.contains("How to read this"), "{text}");
 
     // The outbound call, inside step_b, after step_a.
     let traffic = v.session().flows(&Default::default());
@@ -704,7 +854,10 @@ fn python_threading_server_tells_the_calls_story() {
     );
     let at = up_out.from_us / 1000;
     assert!((120..=280).contains(&at), "outbound at +{at} ms");
-    assert!(text.contains(profile::OUTBOUND_HOW), "{text}");
+    assert!(!text.contains(profile::OUTBOUND_HOW), "{text}");
+    // Its thread wrote it: tied for sure, not by time.
+    assert_eq!(up_out.link, callpath::Link::Made, "{text}");
+    assert!(text.contains("made by this call"), "{text}");
     assert!(built.summary.contains("outbound"), "{}", built.summary);
     v.session().stop();
     drop(v);
@@ -736,7 +889,7 @@ fn node_with_its_inspector_tells_the_calls_story() {
     let (f, built) = profile_a_call(&mut v, app.port, pid, "/steps", Duration::from_millis(310));
     let text = built.text();
     print_pane("node --inspect, step_a then step_b", &text);
-    picture("node-inspect-story", v.call_pane(&f));
+    picture("node-inspect-story", &mut v, &f);
     check_steps(&built, pid, "handle_steps", (150, 260));
     assert!(text.contains(profile::NODE_SAME_CALL), "{text}");
     assert!(built.summary.contains("step_b"), "{}", built.summary);
@@ -780,7 +933,7 @@ fn fastapi_sync_and_async_routes_tell_the_calls_story() {
         let (f, built) = profile_a_call(&mut v, port, pid, route, Duration::from_millis(330));
         let text = built.text();
         print_pane(&format!("fastapi {route}"), &text);
-        picture(name, v.call_pane(&f));
+        picture(name, &mut v, &f);
         let i = check_steps(&built, pid, handler, (120, 320));
         let block = &built.blocks[i];
         let path = &block.slice.as_ref().unwrap().path;
@@ -809,7 +962,7 @@ fn fastapi_sync_and_async_routes_tell_the_calls_story() {
         profile_a_call(&mut v, port, pid, "/flow/outer", Duration::from_millis(800));
     let text = built.text();
     print_pane("fastapi /flow/outer", &text);
-    picture("fastapi-nested-outer", v.call_pane(&outer));
+    picture("fastapi-nested-outer", &mut v, &outer);
     let i = check_steps(&built, pid, "run_flow", (120, 320));
     let block = &built.blocks[i];
     let labels: Vec<String> = block
@@ -834,7 +987,7 @@ fn fastapi_sync_and_async_routes_tell_the_calls_story() {
     let built = v.call_pane(&inner);
     let text = built.text();
     print_pane("fastapi /flow/inner (made by /flow/outer)", &text);
-    picture("fastapi-nested-inner", v.call_pane(&inner));
+    picture("fastapi-nested-inner", &mut v, &inner);
     assert_eq!(
         built.called_from.as_ref().map(|c| c.0),
         Some(outer.id),
@@ -857,6 +1010,294 @@ fn fastapi_sync_and_async_routes_tell_the_calls_story() {
         })
         .unwrap_or_default();
     assert_eq!(inner_steps, ["step_a", "step_b"], "{text}");
+    v.session().stop();
+    drop(v);
+    drop(up);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The step functions the flow apps (the fixture and the owner's) run
+/// their nodes through.
+const STEP_FUNCTION: &str = "call_node.<locals>.run";
+
+/// `p`, then `call()` until `done` holds for the pane of its row
+/// (`path`), up to three calls; the last call's row and pane.
+fn profile_until(
+    v: &mut SessionView,
+    path: &str,
+    pid: u32,
+    call: &dyn Fn() -> Instant,
+    done: &dyn Fn(&CallBuilt) -> bool,
+) -> (Flow, CallBuilt) {
+    let said = v.toggle_profile_calls().expect("profiling starts");
+    println!("p said: {said}");
+    pump_for(v, Duration::from_millis(1500));
+    let mut last = None;
+    for attempt in 1..=3 {
+        let at = call();
+        let ok = pump_until(v, Duration::from_secs(8), |v| {
+            done(&v.call_pane(&row(v, path, pid, at, Duration::ZERO)))
+        });
+        // Outbound rows and the agent's timed calls land a moment after.
+        pump_for(v, Duration::from_millis(800));
+        let f = row(v, path, pid, at, Duration::ZERO);
+        let built = v.call_pane(&f);
+        let ok = ok && done(&built);
+        if !ok {
+            println!("call {attempt} not yet\n{}", built.text());
+        }
+        last = Some((f, built));
+        if ok {
+            break;
+        }
+    }
+    let _ = v.toggle_profile_calls();
+    pump_for(v, Duration::from_millis(300));
+    last.unwrap()
+}
+
+/// The served block of `pid` with steps timed exactly.
+fn exact_block(built: &CallBuilt, pid: u32) -> Option<&profile::Block> {
+    built
+        .blocks
+        .iter()
+        .find(|b| b.pid == pid && !b.step_rows.is_empty())
+}
+
+/// The names of the steps (not the time between), in order.
+fn step_names(b: &profile::Block) -> Vec<String> {
+    b.step_rows
+        .iter()
+        .filter(|r| !r.gap)
+        .map(|r| r.name.clone())
+        .collect()
+}
+
+fn has_steps(built: &CallBuilt, pid: u32, want: &[&str]) -> bool {
+    exact_block(built, pid).is_some_and(|b| {
+        let names = step_names(b);
+        want.iter().all(|w| names.iter().any(|n| n == w))
+    })
+}
+
+/// The flow app's two calls, checked as the owner reads them: the inner
+/// flow's nodes timed exactly, in order, with the "LLM" call inside the
+/// first, the "S3" read before the first and the "DynamoDB" write after
+/// the last; the outer flow's node with the call into the app made by
+/// it, and the inner call's own outbound calls folded under that call.
+fn check_flow_app(v: &mut SessionView, port: u16, pid: u32, case: &str) {
+    v.set_step_labels(&["node_id".to_string()]);
+    v.set_step_functions(&[STEP_FUNCTION.to_string()]);
+    let nodes = ["agentExecutor_fix0001", "flowResponse_fix0001"];
+    let (f, built) = profile_until(v, "/flow/inner", pid, &|| get(port, "/flow/inner"), &|b| {
+        has_steps(b, pid, &nodes)
+    });
+    let text = built.text();
+    print_pane(&format!("{case} /flow/inner"), &text);
+    picture(&format!("{case}-flow-inner"), v, &f);
+    let b = exact_block(&built, pid).unwrap_or_else(|| panic!("no exact steps:\n{text}"));
+    assert_eq!(step_names(b), nodes, "{text}");
+    assert!(b.steps_caption.contains(profile::TIMED_EXACTLY), "{text}");
+    assert!(!text.contains("named calls"), "{text}");
+    let step = |n: &str| b.step_rows.iter().find(|r| r.name == n).unwrap();
+    let (agent, resp) = (step(nodes[0]), step(nodes[1]));
+    // The function beside the label, and each node's time: 60 ms busy,
+    // the 40 ms upstream call, 20 ms busy; then 30 ms.
+    assert_eq!(agent.function.as_deref(), Some(STEP_FUNCTION), "{text}");
+    let ms = |r: &profile::StepRow| r.us() / 1000;
+    assert!((100..=400).contains(&ms(agent)), "{} ms\n{text}", ms(agent));
+    assert!((25..=200).contains(&ms(resp)), "{} ms\n{text}", ms(resp));
+    assert!(agent.to_us <= resp.from_us, "{text}");
+    assert_eq!(agent.status, "ok");
+    assert_eq!(resp.status, "ok");
+    // The "LLM" call inside the first node, made by this call.
+    let model = b
+        .outbound
+        .iter()
+        .find(|o| o.request.contains("/model/converse"))
+        .unwrap_or_else(|| panic!("no /model/converse:\n{text}"));
+    assert_eq!(model.link, callpath::Link::Made, "{text}");
+    assert!(
+        agent.outbound.iter().any(|(id, _)| *id == model.id),
+        "{text}"
+    );
+    // The definition read before the first node, the run written after
+    // the last, both with rows for the time outside the nodes.
+    let s3 = b
+        .outbound
+        .iter()
+        .find(|o| o.request.contains("/bucket/flows"))
+        .unwrap_or_else(|| panic!("no definition read:\n{text}"));
+    let ddb = b
+        .outbound
+        .iter()
+        .find(|o| o.request.contains("/table/runs"))
+        .unwrap_or_else(|| panic!("no run written:\n{text}"));
+    // Flows are timed to the millisecond: the write may read as begun in
+    // the millisecond the last node ended.
+    assert!(s3.from_us < agent.from_us, "{text}");
+    assert!(ddb.from_us + 1000 > resp.to_us, "{text}");
+    assert_eq!(
+        (s3.link, ddb.link),
+        (callpath::Link::Made, callpath::Link::Made)
+    );
+    let first = b.step_rows.first().unwrap();
+    let last = b.step_rows.last().unwrap();
+    assert!(first.gap && first.name == "before the first step", "{text}");
+    assert!(last.gap && last.name == "after the last step", "{text}");
+    assert!(built.summary.contains(nodes[0]), "{}", built.summary);
+    assert!(text.contains("Took most: agentExecutor_fix0001"), "{text}");
+
+    // The outer flow: its node makes the call into the app.
+    let (outer, built) = profile_until(v, "/flow/outer", pid, &|| get(port, "/flow/outer"), &|b| {
+        has_steps(b, pid, &["callFlow_fix0001"])
+            && b.blocks.iter().any(|x| {
+                x.outbound
+                    .iter()
+                    .any(|o| matches!(o.link, callpath::Link::Inner(_)))
+            })
+    });
+    let text = built.text();
+    print_pane(&format!("{case} /flow/outer"), &text);
+    picture(&format!("{case}-flow-outer"), v, &outer);
+    let b = exact_block(&built, pid).unwrap_or_else(|| panic!("no exact steps:\n{text}"));
+    assert_eq!(step_names(b), ["callFlow_fix0001"], "{text}");
+    let into = b
+        .outbound
+        .iter()
+        .find(|o| o.request.contains("/flow/inner") && o.to_app)
+        .unwrap_or_else(|| panic!("no call into the app:\n{text}"));
+    assert_eq!(into.link, callpath::Link::Made, "{text}");
+    let node = b.step_rows.iter().find(|r| !r.gap).unwrap();
+    // Only the call into the app: the run written just after the node
+    // ended is not the node's.
+    assert_eq!(
+        node.outbound.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        [into.id],
+        "{text}"
+    );
+    // The inner call's S3 and DynamoDB calls: under the inner call, not
+    // the outer's own.
+    let inner_ids: Vec<u64> = b
+        .outbound
+        .iter()
+        .filter(|o| o.link == callpath::Link::Inner(into.id))
+        .map(|o| o.id)
+        .collect();
+    assert!(inner_ids.len() >= 3, "{text}");
+    assert!(
+        text.contains(&format!(
+            "… and {} calls the inner call made",
+            inner_ids.len()
+        )),
+        "{text}"
+    );
+    for o in &b.outbound {
+        if o.request.contains("/model/converse") {
+            assert_eq!(o.link, callpath::Link::Inner(into.id), "{text}");
+        }
+    }
+    // The outer's own definition read and run write are its own.
+    let own: Vec<&str> = b
+        .outbound
+        .iter()
+        .filter(|o| o.link == callpath::Link::Made)
+        .map(|o| o.request.as_str())
+        .collect();
+    assert!(
+        own.iter().any(|r| r.contains("/bucket/flows/outer.json")),
+        "{own:?}\n{text}"
+    );
+    assert!(
+        !own.iter().any(|r| r.contains("/bucket/flows/inner.json")),
+        "{own:?}\n{text}"
+    );
+}
+
+/// Writes the flow app and its library; the app's path.
+fn write_flow_app(dir: &Path, server: &str) -> PathBuf {
+    let lib = dir.join("lib/site-packages/flowlib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(lib.join("__init__.py"), "").unwrap();
+    std::fs::write(lib.join("dispatch.py"), PY_FLOWLIB).unwrap();
+    let app = dir.join("app.py");
+    std::fs::write(&app, format!("{PY_FLOW}\n{server}")).unwrap();
+    app
+}
+
+/// Is `py` 3.12 or later (sys.monitoring)?
+fn has_monitoring(py: &Path) -> bool {
+    Command::new(py)
+        .args([
+            "-c",
+            "import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)",
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// The owner's shape, one thread per request: each node timed exactly,
+/// the outbound calls tied by the thread that wrote them.
+#[test]
+fn a_flow_apps_nodes_are_timed_exactly_with_their_calls() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(py) = python() else {
+        return skip("no Python 3.8+");
+    };
+    if !has_monitoring(&py) {
+        return skip("Python before 3.12: no sys.monitoring");
+    }
+    let up = Upstream::start(Duration::from_millis(40));
+    let dir = tmp_dir("flow");
+    let app = write_flow_app(&dir, PY_FLOW_THREADS);
+    let cmd = [
+        py.to_string_lossy().into_owned(),
+        "-B".into(),
+        app.to_string_lossy().into_owned(),
+        up.port.to_string(),
+    ];
+    let (mut v, port, pid) = launch_python(&cmd, &dir);
+    pump_for(&mut v, Duration::from_millis(1200));
+    check_flow_app(&mut v, port, pid, "threads");
+    v.session().stop();
+    drop(v);
+    drop(up);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The same under FastAPI (a sync route: its body in anyio's worker
+/// threads, the inner call on another of them), when `$EARWIG_TEST_VENV`
+/// has fastapi and uvicorn.
+#[test]
+fn a_fastapi_flow_apps_nodes_are_timed_exactly_with_their_calls() {
+    let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(venv) = std::env::var_os("EARWIG_TEST_VENV").map(PathBuf::from) else {
+        return skip("no $EARWIG_TEST_VENV (a venv with fastapi and uvicorn)");
+    };
+    let py = venv.join("bin/python");
+    let has = Command::new(&py)
+        .args(["-B", "-c", "import fastapi, uvicorn"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !has {
+        return skip("the venv has no fastapi/uvicorn");
+    }
+    if !has_monitoring(&py) {
+        return skip("the venv's Python is before 3.12: no sys.monitoring");
+    }
+    let up = Upstream::start(Duration::from_millis(40));
+    let dir = tmp_dir("flow-fastapi");
+    let app = write_flow_app(&dir, PY_FLOW_FASTAPI);
+    // -B: no bytecode written into the venv.
+    let cmd = [
+        py.to_string_lossy().into_owned(),
+        "-B".into(),
+        app.to_string_lossy().into_owned(),
+        up.port.to_string(),
+    ];
+    let (mut v, port, pid) = launch_python(&cmd, &dir);
+    pump_for(&mut v, Duration::from_millis(1200));
+    check_flow_app(&mut v, port, pid, "fastapi");
     v.session().stop();
     drop(v);
     drop(up);
@@ -959,6 +1400,8 @@ fn the_owners_flow_app_tells_its_calls_story() {
     let s = Session::launch_with(&cmd, opts).expect("launch");
     let mut v = SessionView::new(s);
     v.set_step_labels(&["node_id".to_string()]);
+    v.set_step_functions(&[STEP_FUNCTION.to_string()]);
+    v.set_own_packages(&["cfaas_engine", "cfaas_llm", "node_*"].map(String::from));
     let until = Instant::now() + Duration::from_secs(60);
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(Instant::now() < until, "the server did not listen");
@@ -976,45 +1419,123 @@ fn the_owners_flow_app_tells_its_calls_story() {
     let (_, warm) = post(port, "/flow/react-agent", body);
     println!("warm-up answer: {}", warm.lines().last().unwrap_or(""));
     pump_for(&mut v, Duration::from_millis(1500));
-    for (path, name, own) in [
-        ("/flow/react-agent", "real-react-agent", false),
-        ("/flow/react-agent", "real-react-agent-own-packages", true),
-        ("/flow/outer", "real-outer", true),
-        (
-            "/flow/react-agent?bedrock=true",
-            "real-react-agent-bedrock",
-            true,
-        ),
-    ] {
-        let own_list: Vec<String> = if own {
-            ["cfaas_engine", "cfaas_llm", "node_*"]
-                .map(String::from)
-                .to_vec()
-        } else {
-            Vec::new()
-        };
-        v.set_own_packages(&own_list);
-        let (f, built) = profile_calls_of(&mut v, pid, path, Duration::from_secs(2), &|| {
+    let call = |path: &'static str| {
+        move || {
             let (t, out) = post(port, path, body);
             assert!(out.starts_with("HTTP/1.1 200"), "{out}");
             t
-        });
-        let text = built.text();
-        let case = format!("{path}{}", if own { " (own packages)" } else { "" });
-        print_pane(&case, &text);
-        picture(name, v.call_pane(&f));
-        if path == "/flow/outer" {
-            // The inner call it caused: the latest /flow/react-agent.
-            let inner = row(&v, "/flow/react-agent", pid, Instant::now(), Duration::ZERO);
-            if inner.ts_ms >= f.ts_ms {
-                print_pane(
-                    "/flow/react-agent called by /flow/outer",
-                    &v.call_pane(&inner).text(),
-                );
-                picture("real-outer-inner", v.call_pane(&inner));
-            }
         }
+    };
+    let aws = |o: &callpath::Outbound, what: &str| o.service.contains(what);
+
+    // The react agent: its two nodes timed exactly, S3 before, DynamoDB
+    // after.
+    let nodes = ["agentExecutor_react0001", "flowResponse_react0001"];
+    let (f, built) = profile_until(
+        &mut v,
+        "/flow/react-agent",
+        pid,
+        &call("/flow/react-agent"),
+        &|b| has_steps(b, pid, &nodes),
+    );
+    let text = built.text();
+    print_pane("/flow/react-agent", &text);
+    picture("real-react-agent", &mut v, &f);
+    picture_open("real-react-agent-open", &mut v, &f);
+    let b = exact_block(&built, pid).unwrap_or_else(|| panic!("no exact steps:\n{text}"));
+    let names = step_names(b);
+    println!("react-agent runs: {names:?}");
+    let at = |n: &str| names.iter().position(|x| x == n);
+    assert!(
+        at(nodes[0]).is_some() && at(nodes[0]) < at(nodes[1]),
+        "{text}"
+    );
+    let step = |n: &str| b.step_rows.iter().find(|r| r.name == n).unwrap();
+    let (first, last) = (step(nodes[0]), step(nodes[1]));
+    assert_eq!(first.function.as_deref(), Some(STEP_FUNCTION), "{text}");
+    assert!(b.steps_caption.contains(profile::TIMED_EXACTLY), "{text}");
+    assert!(!text.contains("named calls"), "{text}");
+    let get = b
+        .outbound
+        .iter()
+        .find(|o| aws(o, "S3 GetObject"))
+        .unwrap_or_else(|| panic!("no S3 GetObject:\n{text}"));
+    let put = b
+        .outbound
+        .iter()
+        .find(|o| aws(o, "DynamoDB PutItem"))
+        .unwrap_or_else(|| panic!("no DynamoDB PutItem:\n{text}"));
+    assert!(get.from_us < first.from_us, "{text}");
+    assert!(put.from_us + 1000 > last.to_us, "{text}");
+    assert_eq!(
+        (get.link, put.link),
+        (callpath::Link::Made, callpath::Link::Made)
+    );
+    assert!(
+        built.summary.contains("agentExecutor_react0001"),
+        "{}",
+        built.summary
+    );
+
+    // The outer flow: its node calls the react agent on this same app.
+    let (outer, built) = profile_until(&mut v, "/flow/outer", pid, &call("/flow/outer"), &|b| {
+        has_steps(b, pid, &["callFlow_outer0001"])
+            && b.blocks.iter().any(|x| {
+                x.outbound
+                    .iter()
+                    .any(|o| matches!(o.link, callpath::Link::Inner(_)))
+            })
+    });
+    let text = built.text();
+    print_pane("/flow/outer", &text);
+    picture("real-outer", &mut v, &outer);
+    let b = exact_block(&built, pid).unwrap_or_else(|| panic!("no exact steps:\n{text}"));
+    println!("outer runs: {:?}", step_names(b));
+    let into = b
+        .outbound
+        .iter()
+        .find(|o| o.to_app && o.request.contains("/flow/react-agent"))
+        .unwrap_or_else(|| panic!("no call into the app:\n{text}"));
+    assert_eq!(into.link, callpath::Link::Made, "{text}");
+    let node = b
+        .step_rows
+        .iter()
+        .find(|r| r.name == "callFlow_outer0001")
+        .unwrap();
+    assert!(node.outbound.iter().any(|(id, _)| *id == into.id), "{text}");
+    let inner: Vec<&callpath::Outbound> = b
+        .outbound
+        .iter()
+        .filter(|o| o.link == callpath::Link::Inner(into.id))
+        .collect();
+    assert!(inner.iter().any(|o| aws(o, "S3 GetObject")), "{text}");
+    assert!(inner.iter().any(|o| aws(o, "DynamoDB PutItem")), "{text}");
+    assert!(text.contains("calls the inner call made"), "{text}");
+    // The inner call itself.
+    let inner_row = row(&v, "/flow/react-agent", pid, Instant::now(), Duration::ZERO);
+    if inner_row.ts_ms >= outer.ts_ms {
+        let built = v.call_pane(&inner_row);
+        print_pane("/flow/react-agent called by /flow/outer", &built.text());
+        picture("real-outer-inner", &mut v, &inner_row);
+        assert_eq!(built.called_from.as_ref().map(|c| c.0), Some(outer.id));
     }
+
+    // Bedrock: its calls' times read (under a millisecond: "<1ms").
+    let (f, built) = profile_until(
+        &mut v,
+        "/flow/react-agent",
+        pid,
+        &call("/flow/react-agent?bedrock=true"),
+        &|b| has_steps(b, pid, &nodes[..1]),
+    );
+    let text = built.text();
+    print_pane("/flow/react-agent?bedrock=true", &text);
+    picture("real-react-agent-bedrock", &mut v, &f);
+    let bedrock = text
+        .lines()
+        .find(|l| l.contains("· Bedrock"))
+        .unwrap_or_else(|| panic!("no Bedrock call:\n{text}"));
+    assert!(!bedrock.contains(" 0µs "), "{bedrock}");
     println!("\ntraffic the session saw:");
     for f in v.session().flows(&Default::default()) {
         use earwig_core::Tabular;

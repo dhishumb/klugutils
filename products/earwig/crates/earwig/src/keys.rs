@@ -40,7 +40,7 @@ mod tests {
         let json = out(&[], true, false).unwrap();
         assert!(json.contains("\"product\":\"earwig\""), "{json}");
         let tsv = out(&["flame".into()], false, true).unwrap();
-        assert_eq!(tsv.lines().count(), 2, "{tsv}");
+        assert_eq!(tsv.lines().count(), 3, "{tsv}");
         assert!(out(&["nothing-like-this".into()], false, false).is_none());
     }
 }

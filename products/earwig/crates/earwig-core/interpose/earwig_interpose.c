@@ -31,6 +31,10 @@
  *   DATA  payload: the bytes (flag SKIPPED: none; `len` says how many)
  *   CLOSE payload: u64 bytes read, u64 bytes written
  *   DROPS payload: u64 messages, u64 bytes dropped so far
+ *   THREAD payload: u64 thread id (pthread_threadid_np) that writes on the
+ *                  connection from now on; sent before a write whenever
+ *                  the writing thread differs from the last one sent for
+ *                  that connection (so once for most connections)
  */
 
 #include <errno.h>
@@ -53,7 +57,7 @@
 #define EW_MAGIC 0x31495745u /* "EWI1" */
 #define EW_PROTOCOL 1u
 
-enum { K_HELLO = 1, K_OPEN = 2, K_DATA = 3, K_CLOSE = 4, K_DROPS = 5 };
+enum { K_HELLO = 1, K_OPEN = 2, K_DATA = 3, K_CLOSE = 4, K_DROPS = 5, K_THREAD = 6 };
 enum { ROLE_ACCEPT = 1, ROLE_CONNECT = 2, ROLE_FOUND = 3 };
 enum { DIR_IN = 0, DIR_OUT = 1 };
 enum { FL_SKIPPED = 1 };
@@ -97,6 +101,8 @@ struct ew_fd {
     _Atomic uint8_t mode;
     _Atomic uint32_t conn;
     _Atomic uint64_t off[2];
+    /* The thread last reported writing on it (K_THREAD), 0 for none. */
+    _Atomic uint64_t writer;
 };
 
 static struct ew_fd g_fds[EW_MAXFD];
@@ -307,6 +313,7 @@ static void ew_reset(int fd) {
     atomic_store(&e->conn, 0);
     atomic_store(&e->off[0], 0);
     atomic_store(&e->off[1], 0);
+    atomic_store(&e->writer, 0);
 }
 
 /* The connection on `fd` ended (close, or dup2 over it). */
@@ -356,6 +363,7 @@ static int ew_track(int fd, int role, const struct sockaddr *peer) {
     atomic_store(&e->mode, MODE_UNDECIDED);
     atomic_store(&e->off[0], 0);
     atomic_store(&e->off[1], 0);
+    atomic_store(&e->writer, 0);
     atomic_store(&e->conn, conn);
     atomic_store(&e->state, ST_TCP);
     uint8_t r = (uint8_t)role;
@@ -408,6 +416,19 @@ static void ew_io(int fd, int dir, const struct iovec *iov, int iovcnt, ssize_t 
         mode = atomic_load(&e->mode);
     }
     uint32_t conn = atomic_load(&e->conn);
+    if (dir == DIR_OUT) {
+        /* Which thread writes: earwig ties an outbound call to the
+         * incoming call (and the step) running on that thread. */
+        uint64_t tid = 0;
+        if (pthread_threadid_np(NULL, &tid) == 0 && tid != 0 &&
+            atomic_exchange(&e->writer, tid) != tid) {
+            struct ew_hdr th;
+            ew_hdr_init(&th, K_THREAD, fd, conn);
+            th.dir = DIR_OUT;
+            th.len = sizeof tid;
+            ew_send_bytes(&th, &tid, sizeof tid);
+        }
+    }
     size_t total = (size_t)r;
     if (mode == MODE_FIRST) {
         if (off != 0) return; /* only the first message each way */

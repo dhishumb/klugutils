@@ -34,7 +34,8 @@ use std::hash::{Hash, Hasher};
 use earwig_core::model::{CodeOrigin, HeapSnapshot, Millis, ProfileSample, ProfileSource};
 use earwig_core::overview::ResourceSample;
 use earwig_core::profile::callpath::{
-    self, CallPath, Outbound, PathKind, PathNode, ProcessDuring, StepWhat, SummaryOf,
+    self, CallPath, ExactWhat, Link, Outbound, PathKind, PathNode, ProcessDuring, StepWhat,
+    SummaryOf,
 };
 use earwig_core::profile::timeline::{CallSlice, ProcessSlice, slice_call_owning};
 use earwig_core::table::{clock, human_bytes, human_duration, human_us};
@@ -50,11 +51,13 @@ use crate::theme::Tone;
 pub const WHAT: &str = "What each process of the app was doing while this call was in flight, \
      from sampling: not a trace of this request (other work at the same time shows too). Times \
      are samples × the interval between them.";
-pub const SAMPLING_ON: &str = "Profiling is on: earwig samples window after window, so calls \
-     made now get a profile. p (or Stop profiling) stops it.";
-pub const SAMPLING_OFF: &str = "Profiling is off, so calls get no samples. Press p (or Profile \
-     the next calls, or :profile on), then make the call again: earwig samples window after \
-     window until you press p again.";
+/// The state line beside the Stop profiling button (one line, drawn from
+/// the session's state when the pane is drawn, so the line and the button
+/// always agree).
+pub const SAMPLING_ON: &str = "Profiling is on: calls made now get a profile. Press p to stop.";
+/// The state line beside the Profile the next calls button.
+pub const SAMPLING_OFF: &str =
+    "Profiling is off. Press p (or the button), then make the call again.";
 /// The start of what the pane (and `p`) says when no process can be
 /// profiled call by call; [`cannot_profile`] adds why and what would
 /// make it work.
@@ -107,16 +110,28 @@ pub const NOT_SAMPLED_GAP: &str = "No sampling window covered this call (it came
 pub const SHED: &str = "This call's samples were let go to keep memory bounded (an older window \
      of a busy session, or one unused for a day); the Profile tab keeps the window's totals.";
 
-/// "How to read this", at the top of the pane: `{every}` is the time
-/// between samples.
-pub const GUIDE: [&str; 3] = [
+/// "How to read this", at the top of the pane (hidden with a click and
+/// remembered; the help topic "read a profile" says the same): `{every}`
+/// is the time between samples. What the pane used to repeat above each
+/// section lives here and in the sections' tooltips.
+pub const GUIDE: [&str; 5] = [
     "How to read this: earwig looked at each process every {every} while the call ran (each \
-     look is a sample), so times are samples × {every}, and anything shorter can be missed.",
-    "Steps: your own functions in the order they ran, the largest named first. Call path: who \
-     called whom; total = the function with what it called, self = its own code only; framework \
-     frames are folded (f shows them).",
-    "Outbound: what the process sent out while the call ran. Memory, CPU and garbage collection \
-     are the whole process's, shared with any other call in flight.",
+     look is a sample): what comes from samples is samples × {every}, and anything shorter can be \
+     missed. Other work in the process at the same time shows too.",
+    "Steps: with profile_step_labels set, each call that carries a label (a workflow's node) is \
+     timed exactly at its start and end on Python 3.12+ (\"timed exactly\"); the time outside them \
+     gets rows of its own, named from the samples. A function's first call before earwig saw it \
+     reads \"timed from samples\" unless profile_step_functions names it. Without labels: your \
+     own functions under the handler, from samples.",
+    "Busy = running code, or inside a call it made that earwig does not know as a wait (a sleep, a \
+     blocking read); waiting = in a known wait (select, a lock, a queue). Neither is measured CPU \
+     time.",
+    "Outbound: what the process sent out while the call ran. \"made by this call\": its own thread \
+     wrote the request; \"matched by time\": it started while the call ran and earwig cannot tell \
+     which call made it. What an inner call into the app made is folded under that call.",
+    "Memory, CPU and garbage collection are the whole process's, shared with any other call in \
+     flight. Call path: who called whom; total = the function with what it called, self = its own \
+     code; framework frames are folded (f shows them).",
 ];
 /// What busy and waiting mean, per runtime.
 pub const PYTHON_BUSY: &str = "Busy = running Python, or inside a call Python made that earwig \
@@ -124,18 +139,37 @@ pub const PYTHON_BUSY: &str = "Busy = running Python, or inside a call Python ma
      known wait: select, a lock, a queue, accept. Neither is measured CPU time.";
 pub const NODE_BUSY: &str = "Busy = JavaScript or V8 running on the main thread (a synchronous \
      file or crypto call counts as busy). Waiting = (idle): the event loop had nothing to run.";
-/// Above the outbound list: how it is matched to the call.
-pub const OUTBOUND_HOW: &str = "Made by this process while the call ran, matched by time: \
-     earwig cannot tell which incoming call caused an outbound one, so another call handled at \
-     the same time can mix in.";
-/// Above the steps.
+/// The Outbound heading's tooltip: how a call is tied to this one.
+pub const OUTBOUND_HOW: &str = "What this process sent out while the call ran. \"made by this \
+     call\": the call's own thread wrote the request (earwig's interposer says which thread \
+     writes each one). \"matched by time\": it started while the call ran, and earwig cannot tell \
+     which call made it (no thread known, or another thread's), so another call handled at the \
+     same time can mix in. Calls an inner call into the app made are folded under that call: its \
+     own row lists them.";
+/// The Steps heading's tooltip, sampled steps.
 pub const STEPS_HOW: &str = "Your own functions under the handler, in the order they ran. \
      A step's time is the stretch of the call it covered (from the samples: one shorter than the \
      interval can be missed); the call path below counts samples, so its times can read a little \
      lower.";
-/// Above the named calls.
+/// The Steps heading's tooltip, steps timed exactly.
+pub const STEPS_EXACT_HOW: &str = "Each call that carries a step label (profile_step_labels; \
+     with profile_step_functions, each call of those functions), timed exactly at its start and end by earwig's Python agent (sys.monitoring, Python 3.12+), \
+     in order, nested ones under their parent. Busy and waiting are from the samples inside it; \
+     outbound calls are those its thread made while it ran; memory is the process's change when \
+     two readings (once a second) fall between it and its neighbours, else \"—\"; GC is the \
+     collections that began inside it. Rows between steps are the time outside them, named by \
+     what the samples saw then.";
+/// The Call path heading's tooltip.
+pub const PATH_HOW: &str = "Who called whom during the call, busiest first. Total: the \
+     function with what it called; share: of the call's time; self: its own code only. Other \
+     threads are other work in the process while the call ran.";
+/// Above the named calls (steps from samples only).
 pub const LABELLED_HOW: &str = "calls named by the locals in profile_step_labels, read when each \
      began; from its first to its last sample";
+/// A step row seen only by samples while others were timed exactly.
+pub const FIRST_SEEN: &str = "timed from samples (first time this function was seen)";
+/// The Steps caption when steps are timed exactly.
+pub const TIMED_EXACTLY: &str = "timed exactly";
 
 fn samples_said(n: u32) -> String {
     format!("{n} sample{}", if n == 1 { "" } else { "s" })
@@ -300,8 +334,23 @@ pub struct CallView {
     pub guide_hidden: bool,
     /// The reader hid or showed it since the window last asked.
     pub guide_clicked: bool,
+    /// The sections below the tables that are open ([`SECTION_PATH`],
+    /// [`SECTION_FUNCTIONS`], [`SECTION_FLAME`]; remembered in
+    /// `window.json`, closed by default).
+    pub sections: u8,
+    /// The reader opened or closed one since the window last asked.
+    pub sections_clicked: bool,
+    /// Other threads' call paths opened for this row (by process).
+    others_open: HashSet<u32>,
     row: u64,
 }
+
+/// The call path section is open.
+pub const SECTION_PATH: u8 = 1;
+/// The busiest functions section is open.
+pub const SECTION_FUNCTIONS: u8 = 2;
+/// The flame graph section is open.
+pub const SECTION_FLAME: u8 = 4;
 
 /// The most lines one row's view remembers turned.
 const MAX_FLIPPED: usize = 10_000;
@@ -312,8 +361,19 @@ impl CallView {
         if self.row != id {
             self.row = id;
             self.flipped = HashSet::new();
+            self.others_open = HashSet::new();
             self.all_open = false;
         }
+    }
+
+    /// Open or close a section (remembered).
+    pub fn toggle_section(&mut self, bit: u8) {
+        self.sections ^= bit;
+        self.sections_clicked = true;
+    }
+
+    pub fn section_open(&self, bit: u8) -> bool {
+        self.sections & bit != 0
     }
 
     fn flip(&mut self, pid: u32, key: u64) {
@@ -417,8 +477,58 @@ pub struct Block {
     /// Per thread of the call path, framework frames folded.
     folded: Vec<Vec<PathNode>>,
     flame: FlameGraph,
-    show_flame: bool,
+    /// The Steps when steps were timed exactly ([`step_rows`]); empty:
+    /// the steps from samples.
+    pub step_rows: Vec<StepRow>,
+    /// The Steps' caption: `timed exactly`, or `from samples every 5ms`
+    /// and why not exactly.
+    pub steps_caption: String,
+    /// A hint, when a step function ran more than once and no step label
+    /// names its calls.
+    pub hint: Option<String>,
 }
+
+/// One row of the Steps when steps were timed exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepRow {
+    pub depth: u8,
+    /// `agentExecutor_react0001`, or `before the first step`.
+    pub name: String,
+    /// The function it ran, dim beside the name.
+    pub function: Option<String>,
+    pub source: Option<String>,
+    /// Time outside the steps (no step of its own).
+    pub gap: bool,
+    /// Seen by samples only ([`FIRST_SEEN`]).
+    pub sampled: bool,
+    pub from_us: u64,
+    pub to_us: u64,
+    /// Began before the call's first byte.
+    pub early: bool,
+    /// `busy 150ms · waiting 10ms`, or `no samples`.
+    pub busy: String,
+    /// Outbound calls inside it made by this call: their ids, and how
+    /// they read (`S3 GetObject 2ms`).
+    pub outbound: Vec<(u64, String)>,
+    pub outbound_us: u64,
+    /// `+1.2 MB`, or a dash when no two readings bracket it.
+    pub memory: String,
+    /// `2 · 1.3ms`, or empty.
+    pub gc: String,
+    /// `ok`, `raised ValueError`; empty for a gap.
+    pub status: String,
+    /// For a gap: what ran then (`fetch_definition 17ms`).
+    pub ran: String,
+}
+
+impl StepRow {
+    pub fn us(&self) -> u64 {
+        self.to_us.saturating_sub(self.from_us)
+    }
+}
+
+/// No figure (memory with no two readings around a step).
+pub const NO_FIGURE: &str = "\u{2014}";
 
 /// The pane for one row.
 pub struct CallBuilt {
@@ -496,7 +606,7 @@ fn heap_line(heap: &[HeapSnapshot], pid: u32, start: Millis, end: Millis) -> Opt
     let (a, what) = figure(before)?;
     let (b, _) = figure(after)?;
     Some(format!(
-        "Heap: {} at {} (before the call) → {} at {} (after); {what}",
+        "Heap: {} at {} (before the call), then {} at {} (after); {what}",
         human_bytes(a),
         clock(before.ts_ms),
         human_bytes(b),
@@ -526,15 +636,7 @@ impl CallBuilt {
                 format!("{} so far", human_duration(end - start))
             }
         );
-        let state = if !cx.live {
-            NOT_RUNNING.to_string()
-        } else if cx.sampling {
-            SAMPLING_ON.to_string()
-        } else if cx.timed {
-            SAMPLING_OFF.to_string()
-        } else {
-            cannot_profile(&cx.processes, cx.launched)
-        };
+        let state = state_line(cx);
         let read: Vec<u64> = cx
             .profiles
             .iter()
@@ -678,17 +780,16 @@ impl CallBuilt {
             out.push_str(&format!("{c}\n"));
         }
         out.push_str(&format!("{}\n", self.state));
-        for g in self.guide() {
-            out.push_str(&format!("{g}\n"));
-        }
-        out.push_str(&format!("{WHAT}\n"));
         for b in &self.blocks {
             out.push_str(&format!(
                 "\n{}{}\n",
                 b.title,
                 if b.served { "  [served this call]" } else { "" }
             ));
-            out.push_str(&format!("  {}\n", b.can));
+            if b.slice.is_none() {
+                // Why there are no samples: the block's whole story.
+                out.push_str(&format!("  {}\n", b.can));
+            }
             if let Some(s) = &b.slice {
                 out.push_str(&format!("  lane: {}\n", lane_text(&s.lane)));
             }
@@ -696,12 +797,12 @@ impl CallBuilt {
                 out.push_str(&format!("  {l}\n"));
             }
             if let Some(s) = &b.slice {
-                steps_text(&mut out, s, &b.outbound, self.span_us);
+                steps_text(&mut out, b, s, self.span_us);
             }
             outbound_text(&mut out, &b.outbound);
             if let Some(s) = &b.slice {
                 path_text(&mut out, s, &b.folded, self.span_us);
-                out.push_str("  busiest functions (own time):\n");
+                out.push_str("  Busiest functions (own time; collapsed in the pane):\n");
                 for f in top_functions(s) {
                     out.push_str(&format!(
                         "    {}  ({})  self {}  total {}{}\n",
@@ -787,12 +888,295 @@ pub fn largest_line(p: &CallPath, span_us: u64) -> Option<String> {
     ))
 }
 
-fn steps_text(out: &mut String, s: &ProcessSlice, outbound: &[Outbound], span_us: u64) {
+/// The line beside the profiling button: what the session is doing now
+/// (drawn from the same state as the button, so they agree).
+pub fn state_line(cx: &CallContext) -> String {
+    if !cx.live {
+        NOT_RUNNING.to_string()
+    } else if cx.sampling {
+        SAMPLING_ON.to_string()
+    } else if cx.timed {
+        SAMPLING_OFF.to_string()
+    } else {
+        cannot_profile(&cx.processes, cx.launched)
+    }
+}
+
+/// How long an outbound call took: flows are timed to the millisecond,
+/// so one that ended in the millisecond it began took under one.
+pub fn took_text(us: Option<u64>) -> String {
+    match us {
+        None => "open".into(),
+        Some(0) => "<1ms".into(),
+        Some(u) => human_us(u),
+    }
+}
+
+/// How an outbound call is tied to the call, in words.
+pub fn link_words(o: &Outbound) -> &'static str {
+    match o.link {
+        Link::Made => "made by this call",
+        Link::Inner(_) => "made by the inner call",
+        Link::OtherThread => "matched by time (another thread)",
+        Link::Time => "matched by time",
+    }
+}
+
+/// An outbound call counts toward a step: written by the call's thread,
+/// or with no thread known (matched by time).
+fn counts_in_step(o: &Outbound) -> bool {
+    matches!(o.link, Link::Made | Link::Time)
+}
+
+/// An outbound call made inside the step `from_us..to_us`. Flows are
+/// timed to the millisecond and a step to the microsecond, so a call that
+/// began in the step's last millisecond is the step's only when it also
+/// ended within it (a step waits for what it calls; the next step's call,
+/// begun just after, runs past it).
+fn in_step(o: &Outbound, from_us: u64, to_us: u64) -> bool {
+    const MS: u64 = 1000;
+    // The flow's start is the millisecond it began in.
+    if o.from_us < from_us - from_us % MS {
+        return false;
+    }
+    match o.us {
+        Some(us) => o.from_us <= to_us && o.from_us + us <= to_us + MS,
+        None => o.from_us + MS <= to_us,
+    }
+}
+
+/// "Took most: agentExecutor_react0001 180ms (60%) · …" over steps timed
+/// exactly.
+pub fn largest_exact_line(rows: &[StepRow], span_us: u64) -> Option<String> {
+    let mut big: Vec<&StepRow> = rows.iter().filter(|r| !r.gap && r.depth == 0).collect();
+    big.sort_by_key(|r| std::cmp::Reverse(r.us()));
+    big.truncate(3);
+    (!big.is_empty()).then(|| {
+        format!(
+            "Took most: {}",
+            big.iter()
+                .map(|r| format!(
+                    "{} {} ({:.0}%)",
+                    r.name,
+                    human_us(r.us()),
+                    pct(r.us(), span_us)
+                ))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        )
+    })
+}
+
+/// The Steps rows of a call whose steps were timed exactly: per step its
+/// times, busy and waiting from the samples inside it, the outbound calls
+/// its thread made then, the process's memory change when two readings
+/// bracket it (and no other step), its garbage collections and how it
+/// ended; the time outside the steps with what ran then.
+pub fn step_rows(
+    p: &CallPath,
+    interval_us: u64,
+    outbound: &[Outbound],
+    memory: Option<&ProcessDuring>,
+    start_ms: Millis,
+) -> Vec<StepRow> {
+    // Every reading near the call, in time order.
+    let mut readings: Vec<(Millis, u64)> = Vec::new();
+    if let Some(m) = memory {
+        readings.extend(m.before);
+        readings.extend(m.during.iter().copied());
+        readings.extend(m.after);
+    }
+    readings.sort_unstable();
+    // The top-level steps' bounds (absolute ms), for the readings that
+    // fall between a step and its neighbours.
+    let steps: Vec<(u64, u64)> = p
+        .exact
+        .iter()
+        .filter(|r| r.is_step() && r.depth == 0)
+        .map(|r| (r.from_us, r.to_us))
+        .collect();
+    let at_ms = |us: u64| start_ms + us / 1000;
+    let memory_of = |from_us: u64, to_us: u64| -> String {
+        let i = steps.iter().position(|s| *s == (from_us, to_us));
+        let Some(i) = i else {
+            return NO_FIGURE.into();
+        };
+        let lo = if i == 0 {
+            start_ms.saturating_sub(3_000)
+        } else {
+            at_ms(steps[i - 1].1)
+        };
+        let hi = steps.get(i + 1).map_or(
+            at_ms(p.exact.last().map_or(to_us, |r| r.to_us)) + 3_000,
+            |n| at_ms(n.0),
+        );
+        let before = readings
+            .iter()
+            .rev()
+            .find(|r| r.0 <= at_ms(from_us) && r.0 >= lo);
+        let after = readings.iter().find(|r| r.0 >= at_ms(to_us) && r.0 <= hi);
+        match (before, after) {
+            (Some(b), Some(a)) => callpath::signed_bytes(a.1 as i64 - b.1 as i64),
+            _ => NO_FIGURE.into(),
+        }
+    };
+    // Samples × the interval, scaled down to the step's own time when a
+    // step shorter than a few intervals caught more than it lasted.
+    let busy = |samples: u32, waiting: u32, us: u64| {
+        if samples == 0 {
+            return "no samples".to_string();
+        }
+        let (b, w) = (
+            u64::from(samples - waiting) * interval_us,
+            u64::from(waiting) * interval_us,
+        );
+        let (b, w) = if b + w > us {
+            (b * us / (b + w), w * us / (b + w))
+        } else {
+            (b, w)
+        };
+        format!("busy {} · waiting {}", human_us(b), dash_us(w))
+    };
+    p.exact
+        .iter()
+        .map(|r| {
+            let gap = !r.is_step();
+            let inside: Vec<&Outbound> = if gap {
+                Vec::new()
+            } else {
+                outbound
+                    .iter()
+                    .filter(|o| counts_in_step(o) && in_step(o, r.from_us, r.to_us))
+                    .collect()
+            };
+            let (status, sampled, source) = match &r.what {
+                ExactWhat::Call(c) => (
+                    c.raised
+                        .as_ref()
+                        .map_or_else(|| "ok".to_string(), |e| format!("raised {e}")),
+                    false,
+                    Some(c.source.clone()).filter(|x| !x.is_empty()),
+                ),
+                ExactWhat::Sampled(l) => (String::new(), true, l.frame.source.clone()),
+                ExactWhat::Gap(..) => (String::new(), false, None),
+            };
+            let ran = match &r.what {
+                // Shorter than the time between samples: what a sample
+                // near it saw is not what ran in it.
+                ExactWhat::Gap(..) if r.us() < interval_us => String::new(),
+                ExactWhat::Gap(_, ran) => ran
+                    .iter()
+                    .map(|(n, us)| format!("{n} {}", human_us(*us)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                _ => String::new(),
+            };
+            StepRow {
+                depth: r.depth,
+                name: r.name(),
+                function: r.function().map(str::to_string),
+                source,
+                gap,
+                sampled,
+                from_us: r.from_us,
+                to_us: r.to_us,
+                early: r.early,
+                busy: busy(r.samples, r.waiting, r.us()),
+                outbound_us: inside.iter().filter_map(|o| o.us).sum(),
+                outbound: inside
+                    .iter()
+                    .map(|o| {
+                        let what = if o.service.is_empty() {
+                            o.request.clone()
+                        } else {
+                            o.service.clone()
+                        };
+                        (o.id, format!("{what} {}", took_text(o.us)))
+                    })
+                    .collect(),
+                memory: if gap || r.depth > 0 {
+                    String::new()
+                } else {
+                    memory_of(r.from_us, r.to_us)
+                },
+                gc: if r.gc_collections == 0 {
+                    String::new()
+                } else {
+                    format!("{} · {}", r.gc_collections, human_us(r.gc_pause_us))
+                },
+                status,
+                ran,
+            }
+        })
+        .collect()
+}
+
+/// The Steps' caption and, when a step function ran more than once with
+/// nothing naming its calls, a hint.
+fn steps_caption(p: &CallPath, interval_us: u64, python: bool) -> (String, Option<String>) {
+    let every = format!("from samples every {}", human_us(interval_us));
+    match &p.exact_state {
+        Some(e) if e.on && !p.exact.is_empty() => {
+            let mut c = format!("{TIMED_EXACTLY} · busy and waiting {every}");
+            if e.lost > 0 {
+                c.push_str(&format!(
+                    " · {} step call{} not kept (a bound)",
+                    e.lost,
+                    if e.lost == 1 { "" } else { "s" }
+                ));
+            }
+            (c, None)
+        }
+        Some(e) if !e.on => (
+            format!(
+                "{every}: not timed exactly ({})",
+                e.why.as_deref().unwrap_or("earwig's agent could not")
+            ),
+            None,
+        ),
+        Some(_) => (every, None),
+        None => {
+            let again = p.steps.iter().find_map(|s| match &s.what {
+                StepWhat::Step(f, n) if *n >= 2 => Some((f.function.clone(), *n)),
+                _ => None,
+            });
+            let most = again.map(|(f, _)| {
+                let n = p
+                    .steps
+                    .iter()
+                    .filter(|s| matches!(&s.what, StepWhat::Step(g, _) if g.function == f))
+                    .count();
+                (f, n)
+            });
+            let hint = most.filter(|_| python).map(|(f, n)| {
+                format!(
+                    "{f} ran {n} times in this call: a local that names each call (a node's id) in \
+                     profile_step_labels (Settings) times each one exactly"
+                )
+            });
+            (every, hint)
+        }
+    }
+}
+
+fn steps_text(out: &mut String, b: &Block, s: &ProcessSlice, span_us: u64) {
     let p = &s.path;
-    out.push_str(&format!(
-        "  steps (samples every {}): {STEPS_HOW}\n",
-        human_us(s.interval_us)
-    ));
+    out.push_str(&format!("  Steps ({}):\n", b.steps_caption));
+    if !b.step_rows.is_empty() {
+        if let Some(l) = largest_exact_line(&b.step_rows, span_us) {
+            out.push_str(&format!("    {l}\n"));
+        }
+        for r in b.step_rows.iter().take(LIST * 4) {
+            out.push_str(&step_row_text(r, span_us));
+        }
+        if b.step_rows.len() > LIST * 4 {
+            out.push_str(&format!("    … {} more\n", b.step_rows.len() - LIST * 4));
+        }
+        return;
+    }
+    if let Some(h) = &b.hint {
+        out.push_str(&format!("    hint: {h}\n"));
+    }
     if let Some(l) = largest_line(p, span_us) {
         out.push_str(&format!("    {l}\n"));
     }
@@ -820,7 +1204,7 @@ fn steps_text(out: &mut String, s: &ProcessSlice, outbound: &[Outbound], span_us
         }
     }
     for st in p.steps.iter().take(LIST) {
-        let inside = callpath::outbound_in(&p.flow, &st.what, outbound);
+        let inside = callpath::outbound_in(&p.flow, &st.what, &b.outbound);
         out.push_str(&format!(
             "    {}  {}  {:.0}%  busy {}  waiting {}{}{}\n",
             st.what.label(),
@@ -839,7 +1223,7 @@ fn steps_text(out: &mut String, s: &ProcessSlice, outbound: &[Outbound], span_us
                     "  outbound: {}",
                     inside
                         .iter()
-                        .map(|o| format!("{} {}", o.request, o.us.map_or("open".into(), human_us)))
+                        .map(|o| format!("{} {}", o.request, took_text(o.us)))
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
@@ -848,18 +1232,129 @@ fn steps_text(out: &mut String, s: &ProcessSlice, outbound: &[Outbound], span_us
     }
 }
 
+/// One Steps row as text: `agentExecutor_react0001  call_node.<locals>.run
+/// 17-180ms  163ms  54%  busy 150ms · waiting 10ms  outbound 2 · 41ms
+/// memory -  ok`.
+pub fn step_row_text(r: &StepRow, span_us: u64) -> String {
+    let indent = "  ".repeat(usize::from(r.depth));
+    if r.gap {
+        return format!(
+            "    {indent}({})  {}  {}  {:.0}%{}\n",
+            r.name,
+            range(r.from_us, r.to_us),
+            human_us(r.us()),
+            pct(r.us(), span_us),
+            if r.ran.is_empty() {
+                String::new()
+            } else {
+                format!("  ran: {}", r.ran)
+            }
+        );
+    }
+    let mut cells = vec![
+        format!(
+            "{}{}",
+            r.name,
+            r.function
+                .as_ref()
+                .filter(|f| **f != r.name)
+                .map(|f| format!("  {f}"))
+                .unwrap_or_default()
+        ),
+        format!(
+            "{}{}",
+            if r.early { "before " } else { "" },
+            range(r.from_us, r.to_us)
+        ),
+        human_us(r.us()),
+        format!("{:.0}%", pct(r.us(), span_us)),
+        r.busy.clone(),
+    ];
+    if r.sampled {
+        cells.push(FIRST_SEEN.into());
+    }
+    if !r.outbound.is_empty() {
+        cells.push(format!(
+            "outbound {} · {}: {}",
+            r.outbound.len(),
+            human_us(r.outbound_us),
+            r.outbound
+                .iter()
+                .map(|(_, w)| w.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    if !r.memory.is_empty() {
+        cells.push(format!("memory {}", r.memory));
+    }
+    if !r.gc.is_empty() {
+        cells.push(format!("GC {}", r.gc));
+    }
+    if !r.status.is_empty() {
+        cells.push(r.status.clone());
+    }
+    format!("    {indent}{}\n", cells.join("  "))
+}
+
+/// The Outbound section's caption: how many are this call's and how many
+/// are only matched by time.
+pub fn outbound_caption(outbound: &[Outbound]) -> String {
+    let made = outbound.iter().filter(|o| o.link == Link::Made).count();
+    let time = outbound
+        .iter()
+        .filter(|o| matches!(o.link, Link::Time | Link::OtherThread))
+        .count();
+    match (made, time) {
+        (0, t) => format!("{t} matched by time"),
+        (m, 0) => format!("{m} made by this call"),
+        (m, t) => format!("{m} made by this call · {t} matched by time"),
+    }
+}
+
+/// The calls an inner call into the app made (folded under its row).
+fn folded_under(outbound: &[Outbound], id: u64) -> Vec<&Outbound> {
+    outbound
+        .iter()
+        .filter(|o| o.link == Link::Inner(id))
+        .collect()
+}
+
+/// `… and 2 calls the inner call made: S3 GetObject, DynamoDB PutItem`.
+fn folded_words(inner: &[&Outbound]) -> String {
+    format!(
+        "… and {} call{} the inner call made: {}",
+        inner.len(),
+        if inner.len() == 1 { "" } else { "s" },
+        inner
+            .iter()
+            .map(|o| if o.service.is_empty() {
+                o.request.clone()
+            } else {
+                o.service.clone()
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
 fn outbound_text(out: &mut String, outbound: &[Outbound]) {
     if outbound.is_empty() {
         return;
     }
     out.push_str(&format!(
-        "  outbound while the call ran ({OUTBOUND_HOW}):\n"
+        "  Outbound while the call ran ({}):\n",
+        outbound_caption(outbound)
     ));
-    for o in outbound.iter().take(LIST) {
+    let shown: Vec<&Outbound> = outbound
+        .iter()
+        .filter(|o| !matches!(o.link, Link::Inner(_)))
+        .collect();
+    for o in shown.iter().take(LIST) {
         out.push_str(&format!(
-            "    +{}  {}  {}  {}{}  {}  {}{}\n",
+            "    +{}  {}  {}  {}{}  {}  {}{}  {}\n",
             human_us(o.from_us),
-            o.us.map_or("open".into(), human_us),
+            took_text(o.us),
             o.request,
             o.target,
             if o.service.is_empty() {
@@ -869,15 +1364,16 @@ fn outbound_text(out: &mut String, outbound: &[Outbound]) {
             },
             if o.status.is_empty() { "-" } else { &o.status },
             human_bytes(o.bytes),
-            if o.to_app {
-                "  [into the app: its own row]"
-            } else {
-                ""
-            }
+            if o.to_app { "  [into the app]" } else { "" },
+            link_words(o)
         ));
+        let inner = folded_under(outbound, o.id);
+        if !inner.is_empty() {
+            out.push_str(&format!("      {}\n", folded_words(&inner)));
+        }
     }
-    if outbound.len() > LIST {
-        out.push_str(&format!("    … {} more\n", outbound.len() - LIST));
+    if shown.len() > LIST {
+        out.push_str(&format!("    … {} more\n", shown.len() - LIST));
     }
 }
 
@@ -886,14 +1382,35 @@ fn outbound_text(out: &mut String, outbound: &[Outbound]) {
 fn thread_note(p: &callpath::CallPath, thread: &str) -> &'static str {
     match &p.home {
         Some(h) if p.threads.len() > 1 && h == thread => " (this call's thread)",
+        Some(_) if p.threads.len() > 1 => " (other work in the process)",
         _ => "",
     }
 }
 
+/// The call path's threads to show: the call's own first, then the rest
+/// busiest first. Without a known own thread, the busiest is the call's.
+fn thread_order(p: &CallPath) -> Vec<usize> {
+    let mut v: Vec<usize> = (0..p.threads.len()).collect();
+    v.sort_by_key(|i| p.home.as_deref() != Some(p.threads[*i].thread.as_str()));
+    v
+}
+
+/// A thread of the call path that is other work in the process (folded
+/// by default).
+fn other_thread(p: &CallPath, i: usize) -> bool {
+    match &p.home {
+        Some(h) => p.threads.get(i).is_some_and(|t| &t.thread != h),
+        None => i != 0,
+    }
+}
+
 fn path_text(out: &mut String, s: &ProcessSlice, folded: &[Vec<PathNode>], span_us: u64) {
-    for (t, top) in s.path.threads.iter().zip(folded) {
+    for i in thread_order(&s.path) {
+        let (Some(t), Some(top)) = (s.path.threads.get(i), folded.get(i)) else {
+            continue;
+        };
         out.push_str(&format!(
-            "  call path, {}{} ({} samples: busy {}, waiting {}):\n",
+            "  call path (collapsed in the pane), {}{} ({} samples: busy {}, waiting {}):\n",
             t.thread,
             thread_note(&s.path, &t.thread),
             t.samples,
@@ -1024,13 +1541,6 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                 human_us(s.clock_error_us)
             ));
         }
-        lines.push(
-            match runtime {
-                RuntimeKind::Node => NODE_BUSY,
-                _ => PYTHON_BUSY,
-            }
-            .into(),
-        );
         if let Some(h) = heap_line(cx.heap, s.pid, start, end) {
             lines.push(h);
         }
@@ -1051,21 +1561,24 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                     .into(),
             );
         }
+        let outbound = linked_outbound(cx, s, start, end);
+        let step_rows = if s.path.exact.is_empty() {
+            Vec::new()
+        } else {
+            step_rows(&s.path, s.interval_us, &outbound, memory.as_ref(), start)
+        };
+        let (steps_caption, hint) =
+            steps_caption(&s.path, s.interval_us, runtime == RuntimeKind::Python);
         out.push(Block {
             pid: s.pid,
             title: format!("{} · {}", s.process, runtime_label(runtime)),
             can: match runtime {
-                RuntimeKind::Python => PYTHON_CAN.into(),
-                _ => NODE_CAN.into(),
+                RuntimeKind::Python => format!("{PYTHON_CAN} {PYTHON_BUSY}"),
+                _ => format!("{NODE_CAN} {NODE_BUSY}"),
             },
             lines,
             served: served(s.pid),
-            outbound: cx
-                .outbound
-                .iter()
-                .filter(|o| o.pid == s.pid)
-                .cloned()
-                .collect(),
+            outbound,
             memory,
             folded: s
                 .path
@@ -1075,9 +1588,12 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                 .collect(),
             slice: Some(s.clone()),
             flame: FlameGraph::default(),
-            show_flame: false,
+            step_rows,
+            steps_caption,
+            hint,
         });
     }
+
     // Then the process that served the call, then the app's other
     // runtimes, then native code; launchers are named in a note.
     let mut rest: Vec<AppProcess> = cx
@@ -1190,9 +1706,52 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
             folded: Vec::new(),
             slice: None,
             flame: FlameGraph::default(),
-            show_flame: false,
+            step_rows: Vec::new(),
+            steps_caption: String::new(),
+            hint: None,
         });
     }
+    out
+}
+
+/// The most inner calls into the app sliced to find their thread.
+const MAX_INNER: usize = 8;
+
+/// The outbound calls process `s` made while the call ran, each tied to
+/// it by the thread that wrote it ([`callpath::link_outbound`]): the
+/// call's own thread, or an inner call's (a call it made into the app,
+/// whose own thread is found by slicing that call).
+fn linked_outbound(
+    cx: &CallContext,
+    s: &ProcessSlice,
+    start: Millis,
+    end: Millis,
+) -> Vec<Outbound> {
+    let mut out: Vec<Outbound> = cx
+        .outbound
+        .iter()
+        .filter(|o| o.pid == s.pid)
+        .cloned()
+        .collect();
+    let inner: Vec<(u64, u64)> = out
+        .iter()
+        .filter(|o| o.to_app)
+        .take(MAX_INNER)
+        .filter_map(|o| {
+            let pid = o.to_pid?;
+            let from = start + o.from_us / 1000;
+            let to = o.us.map_or(end, |u| from + u.div_ceil(1000)).max(from + 1);
+            let inner = slice_call_owning(cx.profiles, from, to, cx.own_packages);
+            let home = inner
+                .processes
+                .iter()
+                .find(|p| p.pid == pid)?
+                .path
+                .home_native?;
+            Some((o.id, home))
+        })
+        .collect();
+    callpath::link_outbound(&mut out, s.path.home_native, &inner);
     out
 }
 
@@ -1305,7 +1864,8 @@ pub fn show(
         });
     }
     ui.horizontal_wrapped(|ui| {
-        ui.add(egui::Label::new(RichText::new(&b.state)).wrap());
+        // From the session's state now, as the button beside it.
+        ui.add(egui::Label::new(RichText::new(state_line(cx))).wrap());
         if cx.live && cx.timed {
             if cx.sampling {
                 if ui
@@ -1338,9 +1898,7 @@ pub fn show(
             }
         }
     });
-    ui.add(egui::Label::new(RichText::new(WHAT).weak()).wrap());
     ui.add_space(4.0);
-    axis(ui, b.span_us);
     let id = ui.id();
     let span_us = b.span_us;
     let start_ms = b.start_ms;
@@ -1459,25 +2017,26 @@ fn block(
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(&b.title).strong());
+            let title = ui.label(RichText::new(&b.title).strong());
+            if b.slice.is_some() {
+                // What earwig sees of this runtime: the title's tooltip.
+                title.on_hover_text(&b.can);
+            }
             if b.served {
                 ui.label(RichText::new("served this call").color(Tone::Info.of(ui)));
             }
         });
-        ui.add(egui::Label::new(RichText::new(&b.can).weak()).wrap());
+        if b.slice.is_none() {
+            // Why there are no samples: this block's story.
+            ui.add(egui::Label::new(RichText::new(&b.can).weak()).wrap());
+        }
         for l in &b.lines {
             let warn = l.starts_with("Only ")
                 || l.starts_with("A window stopped")
+                || l.starts_with("Sampling covered")
                 || l.contains("are not placed on calls");
-            let weak = l.starts_with("Busy = ");
-            let t = RichText::new(l);
-            let t = if warn {
-                t.color(Tone::Warn.of(ui))
-            } else if weak {
-                t.weak()
-            } else {
-                t
-            };
+            let t = RichText::new(l).small();
+            let t = if warn { t.color(Tone::Warn.of(ui)) } else { t };
             ui.add(egui::Label::new(t).wrap());
         }
         steps_view(ui, b, span_us, start_ms, &mut ask, first);
@@ -1487,46 +2046,26 @@ fn block(
         let Some(s) = &b.slice else {
             return;
         };
-        path_view(ui, s, &b.folded, span_us, view, &mut ask);
         ui.add_space(4.0);
-        ui.label(RichText::new("Busiest functions (own time)").strong());
-        let top = top_functions(s);
-        if !top.is_empty() {
-            egui::Grid::new("call-functions")
-                .num_columns(4)
-                .striped(true)
-                .spacing([14.0, 2.0])
-                .show(ui, |ui| {
-                    for h in ["Function", "Self", "Total", "Where"] {
-                        ui.label(RichText::new(h).weak());
-                    }
-                    ui.end_row();
-                    for f in top {
-                        let mut name = RichText::new(&f.function).monospace();
-                        if f.origin == Some(CodeOrigin::App) {
-                            name = name.color(Tone::Teal.of(ui));
-                        }
-                        ui.label(name)
-                            .on_hover_text(format!("{} ({})", f.function, f.module));
-                        ui.label(format!(
-                            "{} ({:.0}%)",
-                            human_us(f.self_us),
-                            pct(f.self_samples, s.samples)
-                        ));
-                        ui.label(human_us(f.total_us));
-                        ui.label(RichText::new(f.source.as_deref().unwrap_or(&f.module)).weak());
-                        ui.end_row();
-                    }
-                });
+        if section(ui, view, SECTION_PATH, "Call path", PATH_HOW) {
+            path_view(ui, s, &b.folded, span_us, view, &mut ask);
         }
-        if ui
-            .selectable_label(b.show_flame, "Flame graph")
-            .on_hover_text("this process's samples during the call; click a box to zoom")
-            .clicked()
-        {
-            b.show_flame = !b.show_flame;
+        if section(
+            ui,
+            view,
+            SECTION_FUNCTIONS,
+            "Busiest functions",
+            "the functions with the most own time in this process during the call",
+        ) {
+            functions_view(ui, s);
         }
-        if b.show_flame {
+        if section(
+            ui,
+            view,
+            SECTION_FLAME,
+            "Flame graph",
+            "this process's samples during the call; click a box to zoom",
+        ) {
             let key = u64::from(s.pid) ^ (s.samples << 20);
             let flame = &mut b.flame;
             ui.allocate_ui(Vec2::new(ui.available_width(), 220.0), |ui| {
@@ -1536,6 +2075,57 @@ fn block(
     });
     ui.add_space(4.0);
     ask
+}
+
+/// A section heading that opens and closes it (remembered for every
+/// call); whether it is open.
+fn section(ui: &mut Ui, view: &mut CallView, bit: u8, title: &str, how: &str) -> bool {
+    let open = view.section_open(bit);
+    let arrow = if open { "\u{23F7}" } else { "\u{23F5}" };
+    if ui
+        .add(egui::Button::new(RichText::new(format!("{arrow} {title}")).strong()).frame(false))
+        .on_hover_text(format!(
+            "{how} (click to {})",
+            if open { "close" } else { "open" }
+        ))
+        .clicked()
+    {
+        view.toggle_section(bit);
+    }
+    view.section_open(bit)
+}
+
+fn functions_view(ui: &mut Ui, s: &ProcessSlice) {
+    let top = top_functions(s);
+    if top.is_empty() {
+        return;
+    }
+    egui::Grid::new("call-functions")
+        .num_columns(4)
+        .striped(true)
+        .spacing([14.0, 2.0])
+        .show(ui, |ui| {
+            for h in ["Function", "Self", "Total", "Where"] {
+                ui.label(RichText::new(h).weak());
+            }
+            ui.end_row();
+            for f in top {
+                let mut name = RichText::new(&f.function).monospace();
+                if f.origin == Some(CodeOrigin::App) {
+                    name = name.color(Tone::Teal.of(ui));
+                }
+                ui.label(name)
+                    .on_hover_text(format!("{} ({})", f.function, f.module));
+                ui.label(format!(
+                    "{} ({:.0}%)",
+                    human_us(f.self_us),
+                    pct(f.self_samples, s.samples)
+                ));
+                ui.label(human_us(f.total_us));
+                ui.label(RichText::new(f.source.as_deref().unwrap_or(&f.module)).weak());
+                ui.end_row();
+            }
+        });
 }
 
 /// Folded packages a reader may count as theirs: installed packages,
@@ -1576,22 +2166,25 @@ fn steps_view(
     let outbound = &b.outbound[..];
     let memory = b.memory.as_ref();
     let p = &s.path;
+    let exact = !b.step_rows.is_empty();
     ui.add_space(4.0);
-    ui.label(RichText::new("Steps").strong());
-    ui.add(
-        egui::Label::new(
-            RichText::new(format!(
-                "{STEPS_HOW} One sample every {}.",
-                human_us(s.interval_us)
-            ))
-            .weak(),
-        )
-        .wrap(),
-    );
-    if let Some(l) = largest_line(p, span_us) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Steps").strong())
+            .on_hover_text(if exact { STEPS_EXACT_HOW } else { STEPS_HOW });
+        ui.label(RichText::new(&b.steps_caption).weak().small());
+    });
+    if let Some(h) = &b.hint {
+        ui.add(egui::Label::new(RichText::new(h).weak().small().italics()).wrap());
+    }
+    let largest = if exact {
+        largest_exact_line(&b.step_rows, span_us)
+    } else {
+        largest_line(p, span_us)
+    };
+    if let Some(l) = largest {
         ui.label(RichText::new(l).color(Tone::Teal.of(ui)));
     }
-    if !p.spine.is_empty() {
+    if !exact && !p.spine.is_empty() {
         ui.label(
             RichText::new(format!(
                 "under {}",
@@ -1605,8 +2198,9 @@ fn steps_view(
             .monospace(),
         );
     }
+    // The axis: the steps, the samples' lane, outbound calls and garbage
+    // collections, the process's memory.
     axis(ui, span_us);
-    // The app's steps by colour, in the order they first ran.
     let app: Vec<&StepWhat> = p
         .steps
         .iter()
@@ -1614,11 +2208,19 @@ fn steps_view(
         .map(|x| &x.what)
         .collect();
     let index = |w: &StepWhat| app.iter().position(|x| *x == w).unwrap_or(0);
-    flow_strip(ui, p, span_us, &index);
+    if exact {
+        exact_strip(ui, &b.step_rows, span_us);
+    } else {
+        flow_strip(ui, p, span_us, &index);
+    }
     lane(ui, s, span_us);
     marks(ui, p, outbound, span_us, ask, first);
     if let Some(m) = memory {
         spark(ui, m, start_ms, span_us);
+    }
+    if exact {
+        exact_table(ui, &b.step_rows, span_us, outbound, ask, first);
+        return;
     }
     ui.add(
         egui::Label::new(RichText::new(flow_line(p)).monospace().small())
@@ -1698,6 +2300,157 @@ fn steps_view(
         });
     if p.steps.len() > LIST {
         ui.label(RichText::new(format!("… {} more", p.steps.len() - LIST)).weak());
+    }
+}
+
+/// The steps timed exactly as a table: name (the function dim beside it),
+/// when, time, share, busy and waiting, outbound, memory, GC, status.
+fn exact_table(
+    ui: &mut Ui,
+    rows: &[StepRow],
+    span_us: u64,
+    outbound: &[Outbound],
+    ask: &mut Option<CallAsk>,
+    first: usize,
+) {
+    const SHOWN: usize = LIST * 4;
+    egui::Grid::new("call-exact-steps")
+        .num_columns(9)
+        .striped(true)
+        .spacing([12.0, 2.0])
+        .show(ui, |ui| {
+            for h in [
+                "Step", "When", "Time", "Share", "Samples", "Outbound", "Memory", "GC", "Status",
+            ] {
+                ui.label(RichText::new(h).weak());
+            }
+            ui.end_row();
+            let mut hue = 0usize;
+            for r in rows.iter().take(SHOWN) {
+                ui.horizontal(|ui| {
+                    ui.add_space(f32::from(r.depth) * 14.0);
+                    if r.gap {
+                        let l = ui.label(RichText::new(&r.name).weak().italics());
+                        if !r.ran.is_empty() {
+                            l.on_hover_text(format!("the samples saw: {}", r.ran));
+                        }
+                        if !r.ran.is_empty() {
+                            ui.label(RichText::new(&r.ran).weak().small());
+                        }
+                    } else {
+                        let tone =
+                            [Tone::Teal, Tone::Info, Tone::Purple, Tone::Pink, Tone::Good][hue % 5];
+                        hue += 1;
+                        let l = ui.label(RichText::new(&r.name).monospace().color(tone.of(ui)));
+                        if let Some(src) = &r.source {
+                            l.on_hover_text(src);
+                        }
+                        if let Some(f) = r.function.as_ref().filter(|f| **f != r.name) {
+                            ui.label(RichText::new(f).weak().small().monospace());
+                        }
+                        if r.sampled {
+                            ui.label(RichText::new(FIRST_SEEN).weak().small().italics());
+                        }
+                    }
+                });
+                ui.label(format!(
+                    "{}{}",
+                    if r.early { "before " } else { "" },
+                    range(r.from_us, r.to_us)
+                ));
+                ui.label(human_us(r.us()));
+                ui.label(format!("{:.0}%", pct(r.us(), span_us)));
+                ui.label(RichText::new(&r.busy).small());
+                if r.outbound.is_empty() {
+                    ui.label("");
+                } else {
+                    let l = ui.link(format!(
+                        "{} · {}",
+                        r.outbound.len(),
+                        human_us(r.outbound_us)
+                    ));
+                    let l = l.on_hover_text(format!(
+                        "{} (click: open the first)",
+                        r.outbound
+                            .iter()
+                            .map(|(_, w)| w.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                    if l.clicked()
+                        && let Some((id, _)) = r.outbound.first()
+                        && let Some(i) = outbound.iter().position(|o| o.id == *id)
+                    {
+                        *ask = Some(CallAsk::Open {
+                            id: *id,
+                            index: first + i,
+                        });
+                    }
+                }
+                ui.label(&r.memory);
+                ui.label(&r.gc);
+                let st = RichText::new(&r.status);
+                ui.label(if r.status.starts_with("raised") {
+                    st.color(Tone::Warn.of(ui))
+                } else {
+                    st.weak()
+                });
+                ui.end_row();
+            }
+        });
+    if rows.len() > SHOWN {
+        ui.label(RichText::new(format!("… {} more", rows.len() - SHOWN)).weak());
+    }
+}
+
+/// The steps timed exactly on the call's axis: a box per top-level step,
+/// named when it fits; the time between them left empty.
+fn exact_strip(ui: &mut Ui, rows: &[StepRow], span_us: u64) {
+    const HUES: [Tone; 5] = [Tone::Teal, Tone::Info, Tone::Purple, Tone::Pink, Tone::Good];
+    let w = ui.available_width().max(100.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, STRIP_H), Sense::hover());
+    let painter = ui.painter_at(rect);
+    let line = ui.visuals().widgets.noninteractive.bg_stroke.color;
+    painter.rect_stroke(rect, 1.0, Stroke::new(1.0, line), StrokeKind::Inside);
+    let x = |us: u64| rect.left() + rect.width() * (us.min(span_us) as f32 / span_us.max(1) as f32);
+    let text = ui.visuals().strong_text_color();
+    let mut hue = 0usize;
+    let mut boxes: Vec<(Rect, &StepRow)> = Vec::new();
+    for r in rows {
+        if r.gap {
+            continue;
+        }
+        let tone = HUES[hue % HUES.len()];
+        hue += 1;
+        if r.depth > 0 {
+            continue;
+        }
+        let b = Rect::from_min_max(
+            Pos2::new(x(r.from_us), rect.top() + 1.0),
+            Pos2::new(x(r.to_us).max(x(r.from_us) + 1.0), rect.bottom() - 1.0),
+        );
+        painter.rect_filled(b, 0.0, tone.of(ui).gamma_multiply(0.75));
+        let galley =
+            ui.painter()
+                .layout_no_wrap(r.name.clone(), egui::FontId::proportional(11.0), text);
+        if galley.size().x + 6.0 < b.width() {
+            ui.painter_at(b).galley(
+                Pos2::new(b.left() + 3.0, b.center().y - galley.size().y / 2.0),
+                galley,
+                text,
+            );
+        }
+        boxes.push((b, r));
+    }
+    if let Some(pos) = resp.hover_pos()
+        && let Some((_, r)) = boxes.iter().find(|(b, _)| b.contains(pos))
+    {
+        resp.on_hover_text_at_pointer(format!(
+            "{}: {} ({}, {TIMED_EXACTLY})",
+            range(r.from_us, r.to_us),
+            r.name,
+            human_us(r.us())
+        ));
     }
 }
 
@@ -1877,20 +2630,30 @@ fn spark(ui: &mut Ui, m: &ProcessDuring, start_ms: Millis, span_us: u64) {
 
 fn outbound_view(ui: &mut Ui, outbound: &[Outbound], ask: &mut Option<CallAsk>, first: usize) {
     ui.add_space(4.0);
-    ui.label(RichText::new("Outbound while the call ran").strong());
-    ui.add(egui::Label::new(RichText::new(OUTBOUND_HOW).weak()).wrap());
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Outbound while the call ran").strong())
+            .on_hover_text(OUTBOUND_HOW);
+        ui.label(RichText::new(outbound_caption(outbound)).weak().small());
+    });
+    let shown: Vec<(usize, &Outbound)> = outbound
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| !matches!(o.link, Link::Inner(_)))
+        .collect();
     egui::Grid::new("call-outbound")
-        .num_columns(6)
+        .num_columns(7)
         .striped(true)
         .spacing([12.0, 2.0])
         .show(ui, |ui| {
-            for h in ["At", "Took", "Request", "Target", "Status", "Bytes"] {
+            for h in [
+                "At", "Took", "Request", "Target", "Status", "Bytes", "Tied by",
+            ] {
                 ui.label(RichText::new(h).weak());
             }
             ui.end_row();
-            for (i, o) in outbound.iter().enumerate().take(LIST) {
+            for (i, o) in shown.iter().take(LIST) {
                 ui.label(format!("+{}", human_us(o.from_us)));
-                ui.label(o.us.map_or("open".into(), human_us));
+                ui.label(took_text(o.us));
                 if ui
                     .link(RichText::new(&o.request).monospace())
                     .on_hover_text("open this call's own details (gb comes back)")
@@ -1911,11 +2674,28 @@ fn outbound_view(ui: &mut Ui, outbound: &[Outbound], ask: &mut Option<CallAsk>, 
                 ui.label(RichText::new(target).monospace());
                 ui.label(&o.status);
                 ui.label(human_bytes(o.bytes));
+                let tied = RichText::new(link_words(o)).small();
+                ui.label(if o.link == Link::Made {
+                    tied.color(Tone::Good.of(ui))
+                } else {
+                    tied.weak()
+                });
                 ui.end_row();
+                let inner = folded_under(outbound, o.id);
+                if !inner.is_empty() {
+                    ui.label("");
+                    ui.label("");
+                    ui.label(RichText::new(folded_words(&inner)).weak().small())
+                        .on_hover_text(
+                            "made by the inner call's own thread while it ran: its row (open the \
+                             request) lists them",
+                        );
+                    ui.end_row();
+                }
             }
         });
-    if outbound.len() > LIST {
-        ui.label(RichText::new(format!("… {} more", outbound.len() - LIST)).weak());
+    if shown.len() > LIST {
+        ui.label(RichText::new(format!("… {} more", shown.len() - LIST)).weak());
     }
 }
 
@@ -1927,9 +2707,7 @@ fn path_view(
     view: &mut CallView,
     ask: &mut Option<CallAsk>,
 ) {
-    ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("Call path").strong());
         if ui
             .selectable_label(view.all_open, "Expand all (e)")
             .on_hover_text(
@@ -1949,18 +2727,43 @@ fn path_view(
             view.frameworks = !view.frameworks;
         }
     });
-    ui.add(
-        egui::Label::new(
-            RichText::new(
-                "Who called whom during the call, busiest first. Total: the function with what \
-                 it called; share: of the call's time; self: its own code only.",
-            )
-            .weak(),
-        )
-        .wrap(),
-    );
     let mut clicked: Option<u64> = None;
-    for (i, t) in s.path.threads.iter().enumerate() {
+    let others = (0..s.path.threads.len())
+        .filter(|i| other_thread(&s.path, *i))
+        .count();
+    let mut others_said = false;
+    for i in thread_order(&s.path) {
+        let Some(t) = s.path.threads.get(i) else {
+            continue;
+        };
+        if other_thread(&s.path, i) {
+            if !others_said {
+                others_said = true;
+                let open = view.others_open.contains(&s.pid);
+                let arrow = if open { "\u{23F7}" } else { "\u{23F5}" };
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new(format!(
+                                "{arrow} {others} other thread{}: other work in the process \
+                                 while the call ran",
+                                if others == 1 { "" } else { "s" }
+                            ))
+                            .small(),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                    && !view.others_open.remove(&s.pid)
+                    && view.others_open.len() < MAX_FLIPPED
+                {
+                    view.others_open.insert(s.pid);
+                }
+            }
+            if !view.others_open.contains(&s.pid) {
+                continue;
+            }
+        }
         let top: &[PathNode] = if view.frameworks {
             &t.top
         } else {
@@ -2070,5 +2873,251 @@ impl std::fmt::Debug for CallBuilt {
             .field("id", &self.id)
             .field("blocks", &self.blocks.len())
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use earwig_core::model::{ExactCall, ExactState};
+    use earwig_core::profile::callpath::{ExactStep, GapPlace};
+
+    fn out(id: u64, from_ms: u64, took_us: Option<u64>, service: &str, link: Link) -> Outbound {
+        Outbound {
+            id,
+            pid: 7,
+            from_us: from_ms * 1000,
+            us: took_us,
+            request: format!("POST /{id}"),
+            target: "127.0.0.1:4566".into(),
+            service: service.into(),
+            status: "200".into(),
+            bytes: 10,
+            to_app: false,
+            to_pid: None,
+            thread: Some(77),
+            link,
+        }
+    }
+
+    fn call(label: &str, raised: Option<&str>) -> ExactCall {
+        let mut c = ExactCall::default();
+        c.label = format!("node_id={label}");
+        c.function = "call_node.<locals>.run".into();
+        c.raised = raised.map(str::to_string);
+        c
+    }
+
+    fn step(what: ExactWhat, from_ms: u64, to_ms: u64, depth: u8) -> ExactStep {
+        ExactStep {
+            what,
+            from_us: from_ms * 1000,
+            to_us: to_ms * 1000,
+            early: false,
+            depth,
+            samples: 0,
+            waiting: 0,
+            gc_collections: 0,
+            gc_pause_us: 0,
+        }
+    }
+
+    /// Two nodes and a nested one: names, function, status, the outbound
+    /// calls inside each (not the inner call's), memory only where two
+    /// readings bracket a step, "no samples", GC.
+    #[test]
+    fn exact_step_rows_read_as_the_owner_asked() {
+        let mut exact = vec![
+            step(
+                ExactWhat::Gap(GapPlace::Before, vec![("fetch".into(), 9_000)]),
+                0,
+                10,
+                0,
+            ),
+            step(
+                ExactWhat::Call(call("agentExecutor_react0001", None)),
+                10,
+                200,
+                0,
+            ),
+            step(ExactWhat::Call(call("tool_react0002", None)), 50, 80, 1),
+            step(
+                ExactWhat::Call(call("flowResponse_react0001", Some("ValueError"))),
+                200,
+                230,
+                0,
+            ),
+        ];
+        exact[1].samples = 30;
+        exact[1].waiting = 10;
+        exact[1].gc_collections = 2;
+        exact[1].gc_pause_us = 1_300;
+        let p = CallPath {
+            exact,
+            ..CallPath::default()
+        };
+        let outbound = vec![
+            out(1, 5, Some(2_000), "S3 GetObject", Link::Made),
+            out(2, 60, Some(0), "Bedrock Runtime Converse", Link::Made),
+            out(3, 90, Some(4_000), "S3 GetObject", Link::Inner(9)),
+            // Begun in the millisecond the first node ended: the next
+            // node's (it runs past the first's end).
+            out(4, 200, Some(25_000), "DynamoDB PutItem", Link::Made),
+        ];
+        // Readings once a second: one before the call, one after the
+        // first node; none between the second node and its end.
+        let start_ms = 10_000;
+        let memory = ProcessDuring {
+            pid: 7,
+            before: Some((start_ms - 500, 100 << 20)),
+            during: vec![(start_ms + 200, 103 << 20)],
+            after: None,
+            ..ProcessDuring::default()
+        };
+        let rows = step_rows(&p, 5_000, &outbound, Some(&memory), start_ms);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "before the first step",
+                "agentExecutor_react0001",
+                "tool_react0002",
+                "flowResponse_react0001"
+            ]
+        );
+        let (gap, agent, tool, resp) = (&rows[0], &rows[1], &rows[2], &rows[3]);
+        assert!(gap.gap && gap.ran == "fetch 9.0ms", "{gap:?}");
+        // A gap shorter than the time between samples is not named.
+        let short = step_rows(&p, 20_000, &outbound, None, start_ms);
+        assert_eq!(short[0].ran, "", "{:?}", short[0]);
+        // Two samples 7.2 ms apart in a 9 ms step (the owner's
+        // agentExecutor_react0001 read "busy 14.4ms" in 8.9 ms): never
+        // more than the step's own time.
+        let mut nine = step(ExactWhat::Call(call("n", None)), 0, 9, 0);
+        nine.samples = 2;
+        let p9 = CallPath {
+            exact: vec![nine],
+            ..CallPath::default()
+        };
+        let r9 = step_rows(&p9, 7_200, &[], None, start_ms);
+        assert_eq!(r9[0].busy, "busy 9.0ms · waiting -", "{:?}", r9[0]);
+        assert_eq!(agent.function.as_deref(), Some("call_node.<locals>.run"));
+        assert_eq!(agent.status, "ok");
+        assert_eq!(resp.status, "raised ValueError");
+        assert_eq!(agent.busy, "busy 100ms · waiting 50.0ms");
+        assert_eq!(resp.busy, "no samples");
+        assert_eq!(agent.gc, "2 · 1.3ms");
+        // Bedrock, under a millisecond on the wire: "<1ms", not 0µs; the
+        // inner call's S3 read is not the node's.
+        assert_eq!(
+            agent.outbound.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [2]
+        );
+        assert_eq!(agent.outbound[0].1, "Bedrock Runtime Converse <1ms");
+        assert_eq!(
+            resp.outbound.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            [4]
+        );
+        assert_eq!(tool.depth, 1);
+        assert_eq!(agent.memory, "+3.0 MB", "{agent:?}");
+        assert_eq!(resp.memory, NO_FIGURE);
+        assert_eq!(tool.memory, "", "a nested step has no figure of its own");
+        let text = step_row_text(agent, 230_000);
+        assert!(
+            text.contains("agentExecutor_react0001  call_node.<locals>.run"),
+            "{text}"
+        );
+        let nested = step_row_text(tool, 230_000);
+        assert!(nested.starts_with("      tool_react0002"), "{nested:?}");
+        assert_eq!(
+            largest_exact_line(&rows, 230_000).unwrap(),
+            "Took most: agentExecutor_react0001 190ms (83%) · flowResponse_react0001 30.0ms (13%)"
+        );
+    }
+
+    /// The inner call's own outbound calls are not listed with the
+    /// outer's: one line under the call into the app names them.
+    #[test]
+    fn an_inner_calls_outbound_calls_fold_under_it() {
+        let mut into = out(9, 20, Some(150_000), "", Link::Made);
+        into.to_app = true;
+        into.request = "POST /flow/react-agent".into();
+        let outbound = vec![
+            out(1, 5, Some(2_000), "S3 GetObject", Link::Made),
+            into,
+            out(3, 30, Some(4_000), "S3 GetObject", Link::Inner(9)),
+            out(4, 150, Some(1_000), "DynamoDB PutItem", Link::Inner(9)),
+        ];
+        let mut text = String::new();
+        outbound_text(&mut text, &outbound);
+        assert!(
+            text.contains("… and 2 calls the inner call made: S3 GetObject, DynamoDB PutItem"),
+            "{text}"
+        );
+        assert_eq!(text.matches("S3 GetObject").count(), 2, "{text}");
+        assert!(text.contains("made by this call"), "{text}");
+        assert!(!text.contains("made by the inner call"), "{text}");
+    }
+
+    #[test]
+    fn a_call_under_a_millisecond_does_not_read_as_none() {
+        assert_eq!(took_text(Some(0)), "<1ms");
+        assert_eq!(took_text(None), "open");
+        assert_eq!(took_text(Some(2_000)), "2.0ms");
+    }
+
+    /// The line beside the button comes from the session's state, as the
+    /// button does: never "Profiling is off" beside "Stop profiling".
+    #[test]
+    fn the_state_line_agrees_with_the_button() {
+        let cx = |sampling: bool| CallContext {
+            profiles: &[],
+            heap: &[],
+            processes: Vec::new(),
+            sampling,
+            live: true,
+            timed: true,
+            launched: true,
+            now_ms: 0,
+            resources: None,
+            outbound: Vec::new(),
+            own_packages: &[],
+            called_from: None,
+        };
+        assert_eq!(state_line(&cx(true)), SAMPLING_ON);
+        assert_eq!(state_line(&cx(false)), SAMPLING_OFF);
+    }
+
+    /// The call path, functions and flame start collapsed; what the owner
+    /// opens is kept across rows (the window saves it).
+    #[test]
+    fn sections_start_collapsed_and_are_remembered() {
+        let mut v = CallView::default();
+        assert!(!v.section_open(SECTION_PATH));
+        assert!(!v.section_open(SECTION_FUNCTIONS));
+        assert!(!v.section_open(SECTION_FLAME));
+        v.toggle_section(SECTION_PATH);
+        assert!(v.section_open(SECTION_PATH));
+        v.for_row(42);
+        assert!(v.section_open(SECTION_PATH), "kept across rows");
+    }
+
+    /// Steps from samples say why they are not timed exactly.
+    #[test]
+    fn steps_from_samples_say_why_not_exactly() {
+        let (caption, hint) = steps_caption(&CallPath::default(), 5_000, true);
+        assert_eq!(caption, "from samples every 5.0ms");
+        assert!(hint.is_none());
+        let mut s = ExactState::default();
+        s.why = Some("Python 3.11 has no sys.monitoring (3.12 and later have it)".into());
+        let p = CallPath {
+            exact_state: Some(s),
+            ..CallPath::default()
+        };
+        let (caption, _) = steps_caption(&p, 5_000, true);
+        assert!(
+            caption.contains("not timed exactly (Python 3.11"),
+            "{caption}"
+        );
     }
 }

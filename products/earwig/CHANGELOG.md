@@ -10,6 +10,24 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-21
+
+### Added
+
+- **A workflow's nodes are the steps, timed exactly.** With `profile_step_labels` set (`node_id`, say) on Python 3.12 or newer, each call that carries a label is timed at its start and its end, not from samples, and the Steps table is those calls in order, named by the label: when, time, share of the call, busy and waiting, the outbound calls it made, memory change, garbage collection, and whether it raised. The time before, between and after the steps has rows of its own, saying what ran there. The sentence at the top names the nodes. A timed call costs about 3 µs; functions that are not steps cost nothing. Python 3.11 and Node keep steps from samples, and the pane says so.
+- **`profile_step_functions`** (`call_node.<locals>.run`): the functions whose calls are the steps, timed from the very first call. Without it earwig finds a labelled function from samples first, and its calls before that read "timed from samples".
+- **Outbound calls are tied to the call that made them by thread.** A call the request's own thread wrote reads "made by this call"; one earwig cannot tell (asyncio, several requests on one thread) reads "matched by time". What an inner call into the app made is folded under it, not listed as the outer call's own. Flows gained `thread` and `peer_thread` (added fields).
+
+### Changed
+
+- The Profile pane is shorter: the explanations that repeated on every pane are in the guide, the help topic and tooltips. Order: the sentence, the axis, Steps, Outbound, then Call path, Busiest functions and Flame graph, closed under their headings until clicked (remembered). Other threads' call paths start folded.
+
+### Fixed
+
+- A call under a millisecond reads "<1ms", not "0µs".
+- The Traffic table's Service column names the AWS service for calls to a local emulator too.
+- The "back to" link's arrow no longer draws as a box.
+
 ## [0.10.0] - 2026-12-21
 
 ### Added

@@ -908,6 +908,36 @@ impl SessionView {
         std::mem::take(&mut v.guide_clicked).then_some(v.guide_hidden)
     }
 
+    /// The Profile pane's sections that are open (call path, busiest
+    /// functions, flame graph: [`crate::detail::profile::SECTION_PATH`]
+    /// and its siblings), remembered in `window.json` for every session.
+    pub fn profile_sections(&self) -> u8 {
+        self.detail.call_view.sections
+    }
+
+    pub fn set_profile_sections(&mut self, open: u8) {
+        self.detail.call_view.sections = open;
+    }
+
+    /// Open or close a section as a click on its heading does (the
+    /// window remembers it).
+    pub fn toggle_profile_section(&mut self, bit: u8) {
+        self.detail.call_view.toggle_section(bit);
+    }
+
+    /// The reader opened or closed a section here since the last call:
+    /// which are open now.
+    pub fn take_profile_sections_change(&mut self) -> Option<u8> {
+        let v = &mut self.detail.call_view;
+        std::mem::take(&mut v.sections_clicked).then_some(v.sections)
+    }
+
+    /// The Python step functions timed exactly from their first call
+    /// (`profile_step_functions`), for the session's next profile windows.
+    pub fn set_step_functions(&mut self, patterns: &[String]) {
+        self.session.set_step_functions(patterns);
+    }
+
     /// The Profile pane's view state (tests: expand all, framework frames).
     #[doc(hidden)]
     pub fn call_view(&self) -> &crate::detail::profile::CallView {

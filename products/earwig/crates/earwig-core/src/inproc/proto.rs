@@ -21,6 +21,11 @@
 //! - `close`: `u64 bytes read, u64 bytes written` over the connection.
 //! - `drops`: `u64 messages, u64 bytes` the program dropped so far
 //!   because earwig's buffer was full.
+//! - `thread` (since earwig 0.11): `u64` the OS's id of the thread that
+//!   writes on the connection from now on (`pthread_threadid_np`); sent
+//!   before a write whenever that thread changes. An older earwig skips
+//!   it; from an older interposer there is none, and calls are matched to
+//!   incoming calls by time.
 //!
 //! A connection is `(pid, conn)`; `conn` counts from 1 per process.
 
@@ -95,6 +100,13 @@ pub enum Message {
         pid: u32,
         messages: u64,
         bytes: u64,
+    },
+    /// The thread that writes on a connection from now on.
+    Thread {
+        pid: u32,
+        conn: u32,
+        thread: u64,
+        ts_us: u64,
     },
 }
 
@@ -210,6 +222,12 @@ pub fn parse(d: &[u8]) -> Option<Message> {
             messages: u64_at(payload, 0)?,
             bytes: u64_at(payload, 8)?,
         }),
+        6 => Some(Message::Thread {
+            pid,
+            conn,
+            thread: u64_at(payload, 0).filter(|t| *t != 0)?,
+            ts_us,
+        }),
         _ => None,
     }
 }
@@ -319,6 +337,18 @@ mod tests {
             parse(&encode(1, 5, 0, 0, 0, 0, hello.len() as u32, &hello)),
             Some(Message::Hello { pid: 5, ppid: 9, ref exe, .. }) if exe == "/usr/local/bin/x"
         ));
+        // The writing thread; a zero or short one is garbage.
+        assert_eq!(
+            parse(&encode(6, 42, 7, 1, 0, 0, 8, &77u64.to_le_bytes())),
+            Some(Message::Thread {
+                pid: 42,
+                conn: 7,
+                thread: 77,
+                ts_us: 0
+            })
+        );
+        assert!(parse(&encode(6, 42, 7, 1, 0, 0, 8, &0u64.to_le_bytes())).is_none());
+        assert!(parse(&encode(6, 42, 7, 1, 0, 0, 4, &[1, 2, 3, 4])).is_none());
         // Random bytes never panic.
         let mut x: u32 = 12345;
         for n in 0..2000 {

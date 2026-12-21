@@ -688,6 +688,17 @@ pub struct Flow {
     /// the headers, sizes and summary remain.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub detail_dropped: bool,
+    /// The OS's id of the thread that wrote this outbound call's request
+    /// (earwig's interposer, macOS: `pthread_threadid_np`, the same as
+    /// Python's `threading.get_native_id()`). `None` where it is not
+    /// known (capture, the proxy, Linux, an inbound call).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<u64>,
+    /// For a call between two watched processes (one row, the server's):
+    /// the caller's thread that wrote the request ([`Flow::thread`] of the
+    /// client's end, whose own row is not shown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_thread: Option<u64>,
 }
 
 impl Default for Flow {
@@ -728,6 +739,8 @@ impl Default for Flow {
             aws: None,
             body_summary: None,
             detail_dropped: false,
+            thread: None,
+            peer_thread: None,
         }
     }
 }
@@ -1290,6 +1303,96 @@ pub struct SampleTimeline {
     /// [`crate::profile::timeline::MAX_STEP_LABELS`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<StepLabel>,
+    /// The OS's id of each thread the window saw (its name as in
+    /// `stacks`): what the interposer reports with an outbound call
+    /// ([`Flow::thread`]). earwig's Python agent since 0.11.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<(String, u64)>,
+    /// Calls of the user's step functions timed exactly, at their start
+    /// and end (earwig's Python agent on Python 3.12+, with
+    /// `profile_step_labels` or `profile_step_functions` set): those that
+    /// ended since the window before, so one can start before this
+    /// window. At most [`crate::profile::timeline::MAX_EXACT_CALLS`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub calls: Vec<ExactCall>,
+    /// Whether step calls were timed exactly in this window, and if not
+    /// why (`None`: not asked, no step labels).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<ExactState>,
+}
+
+/// One call of a step function, timed at its start and end
+/// ([`SampleTimeline::calls`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ExactCall {
+    /// Per process, in the order the calls began.
+    pub seq: u64,
+    /// The timed call it ran inside (its `seq`), 0 for none.
+    pub parent: u64,
+    /// Start and end, microseconds since the epoch.
+    pub start_us: u64,
+    pub end_us: u64,
+    /// The thread, named as in the timeline's stacks, and the OS's id of
+    /// it (0: unknown).
+    pub thread: String,
+    pub native: u64,
+    /// `node_id=agentExecutor_react0001`; empty for a step function named
+    /// up front whose call had no label.
+    pub label: String,
+    /// `call_node.<locals>.run`, its module and `file:line`.
+    pub function: String,
+    pub module: String,
+    pub source: String,
+    pub origin: Option<CodeOrigin>,
+    /// The exception it raised (`ValueError`), `None` when it returned.
+    pub raised: Option<String>,
+}
+
+impl ExactCall {
+    /// Roughly the bytes held.
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<ExactCall>()
+            + self.thread.len()
+            + self.label.len()
+            + self.function.len()
+            + self.module.len()
+            + self.source.len()
+            + crate::table::opt_len(&self.raised)
+    }
+
+    pub fn us(&self) -> u64 {
+        self.end_us.saturating_sub(self.start_us)
+    }
+
+    /// What names it: the label's value (`agentExecutor_react0001`), else
+    /// the function.
+    pub fn name(&self) -> &str {
+        match self.label.split_once('=') {
+            Some((_, v)) if !self.label.contains(", ") => v,
+            _ if !self.label.is_empty() => &self.label,
+            _ => &self.function,
+        }
+    }
+}
+
+/// Exact timing in a window ([`SampleTimeline::exact`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct ExactState {
+    /// Step calls were timed exactly.
+    pub on: bool,
+    /// Functions timed.
+    pub functions: u32,
+    /// Calls not kept (a bound).
+    pub lost: u64,
+    /// Functions are found from samples (only step labels set): a
+    /// function's calls before it was first seen are not timed exactly.
+    pub first_seen: bool,
+    /// Why not (`Python 3.11 has no sys.monitoring ...`).
+    pub why: Option<String>,
 }
 
 /// A named local of a newly called frame ([`SampleTimeline::labels`]).
@@ -1349,6 +1452,12 @@ impl SampleTimeline {
                 .iter()
                 .map(|l| l.text.len() + std::mem::size_of::<StepLabel>())
                 .sum::<usize>()
+            + self
+                .threads
+                .iter()
+                .map(|(n, _)| n.len() + 32)
+                .sum::<usize>()
+            + self.calls.iter().map(ExactCall::heap_bytes).sum::<usize>()
     }
 
     /// Samples kept with their time.

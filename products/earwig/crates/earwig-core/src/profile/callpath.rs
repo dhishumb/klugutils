@@ -27,7 +27,7 @@
 
 use std::collections::HashMap;
 
-use crate::model::{CodeOrigin, Direction, Flow, Millis, TimedFrame};
+use crate::model::{CodeOrigin, Direction, ExactCall, ExactState, Flow, Millis, TimedFrame};
 use crate::overview::ResourceSample;
 use crate::table::{FlowColumn, Tabular, human_bytes, human_us};
 
@@ -339,6 +339,110 @@ pub struct CallPath {
     pub home: Option<String>,
     /// A bound stopped the path or the flow part way.
     pub truncated: bool,
+    /// The call's steps timed exactly (earwig's Python agent on 3.12+,
+    /// [`crate::model::SampleTimeline::calls`]), in order, nested ones
+    /// under their parent, with the time outside them as their own rows.
+    /// Empty when no step call was timed exactly during the call.
+    pub exact: Vec<ExactStep>,
+    /// Whether step calls were timed exactly while the call ran, and if
+    /// not why (`None`: no step labels or functions were set).
+    pub exact_state: Option<ExactState>,
+    /// The OS's id of the call's own thread ([`CallPath::home`]), when the
+    /// agent named it: an outbound call written by this thread was made by
+    /// this call ([`Flow::thread`]).
+    pub home_native: Option<u64>,
+}
+
+/// The most exact step rows one call lists (past it the rest are not
+/// shown, and the path says `truncated`).
+pub const MAX_EXACT_SHOWN: usize = 500;
+/// The most exact calls one call reads (those overlapping it).
+pub const MAX_EXACT_READ: usize = 20_000;
+/// Time outside the steps shorter than this gets no row of its own.
+const GAP_MIN_US: u64 = 500;
+
+/// A row of the Steps when steps were timed exactly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExactStep {
+    pub what: ExactWhat,
+    /// From the call's first byte (a call that began before it: 0, and
+    /// `early`).
+    pub from_us: u64,
+    pub to_us: u64,
+    pub early: bool,
+    /// How deep it runs inside other steps (0: directly in the call).
+    pub depth: u8,
+    /// Samples of its thread inside it, and those waiting.
+    pub samples: u32,
+    pub waiting: u32,
+    /// Garbage collections that began inside it, and their pauses.
+    pub gc_collections: u32,
+    pub gc_pause_us: u64,
+}
+
+impl ExactStep {
+    pub fn us(&self) -> u64 {
+        self.to_us.saturating_sub(self.from_us)
+    }
+
+    /// A step (exact or seen by samples), not the time between steps.
+    pub fn is_step(&self) -> bool {
+        !matches!(self.what, ExactWhat::Gap(..))
+    }
+
+    /// The step's name (`agentExecutor_react0001`), or the gap's words.
+    pub fn name(&self) -> String {
+        match &self.what {
+            ExactWhat::Call(c) => c.name().to_string(),
+            ExactWhat::Sampled(l) => l
+                .label
+                .split_once('=')
+                .filter(|_| !l.label.contains(", "))
+                .map_or_else(|| l.label.clone(), |(_, v)| v.to_string()),
+            ExactWhat::Gap(p, _) => p.words().to_string(),
+        }
+    }
+
+    /// The function it ran (`call_node.<locals>.run`).
+    pub fn function(&self) -> Option<&str> {
+        match &self.what {
+            ExactWhat::Call(c) => Some(&c.function),
+            ExactWhat::Sampled(l) => Some(&l.frame.function),
+            ExactWhat::Gap(..) => None,
+        }
+    }
+}
+
+/// What an [`ExactStep`] is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExactWhat {
+    /// A call timed at its start and end.
+    Call(ExactCall),
+    /// A labelled call seen only by samples: the first call of a function
+    /// before earwig timed it (only `profile_step_labels` set), so its
+    /// times are a sample's.
+    Sampled(LabelledCall),
+    /// Time outside any step, and what the samples say ran then, most
+    /// first (`fetch_definition`, 17 ms).
+    Gap(GapPlace, Vec<(String, u64)>),
+}
+
+/// Where time outside the steps lies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapPlace {
+    Before,
+    Between,
+    After,
+}
+
+impl GapPlace {
+    pub fn words(self) -> &'static str {
+        match self {
+            GapPlace::Before => "before the first step",
+            GapPlace::Between => "between steps",
+            GapPlace::After => "after the last step",
+        }
+    }
 }
 
 /// One call of a function, named by the locals the user asked for.
@@ -433,6 +537,12 @@ pub struct PathAcc {
     labels: Vec<(u16, u32)>,
     label_texts: Vec<String>,
     label_ix: HashMap<String, u32>,
+    /// Step calls timed exactly that overlap the call (each once).
+    exact: Vec<ExactCall>,
+    exact_seen: std::collections::HashSet<u64>,
+    exact_state: Option<ExactState>,
+    /// Threads' OS ids by name.
+    natives: HashMap<String, u64>,
 }
 
 const NO_FRAME: u32 = u32::MAX;
@@ -631,6 +741,37 @@ impl PathAcc {
         }
         self.labels.push((app, text_ix));
         r.label_n += 1;
+    }
+
+    /// A step call timed exactly that overlaps the call (once per process
+    /// and `seq`; at most [`MAX_EXACT_READ`]).
+    pub fn exact(&mut self, c: &ExactCall) {
+        if self.exact.len() >= MAX_EXACT_READ {
+            self.truncated = true;
+            return;
+        }
+        if self.exact_seen.insert(c.seq) {
+            self.exact.push(c.clone());
+        }
+    }
+
+    /// Whether a window overlapping the call timed step calls exactly
+    /// (the last one read wins, except that "on" beats "off").
+    pub fn exact_state(&mut self, s: &ExactState) {
+        let keep = self.exact_state.as_ref().is_some_and(|k| k.on && !s.on);
+        if !keep {
+            let lost = self.exact_state.as_ref().map_or(0, |k| k.lost);
+            let mut s = s.clone();
+            s.lost += lost;
+            self.exact_state = Some(s);
+        }
+    }
+
+    /// A thread's OS id ([`crate::model::SampleTimeline::threads`]).
+    pub fn thread_native(&mut self, name: &str, id: u64) {
+        if self.natives.len() < crate::profile::timeline::MAX_THREADS * 4 {
+            self.natives.insert(name.to_string(), id);
+        }
     }
 
     fn bump(&mut self, n: u32, waiting: bool) {
@@ -883,6 +1024,13 @@ impl PathAcc {
             }
         }
         let labelled = self.labelled_calls(start_us, home, &spine);
+        let home_name = home.and_then(|h| self.threads.get(h as usize).cloned());
+        let (exact, exact_thread) =
+            self.exact_steps(start_us, end_us, home_name.as_deref(), &flow, &labelled);
+        let home_native = home_name
+            .as_ref()
+            .or(exact_thread.as_ref())
+            .and_then(|h| self.natives.get(h).copied());
         CallPath {
             threads,
             flow,
@@ -890,9 +1038,186 @@ impl PathAcc {
             spine: spine_frames,
             gc,
             labelled,
-            home: home.and_then(|h| self.threads.get(h as usize).cloned()),
-            truncated: self.truncated,
+            home: home_name,
+            truncated: self.truncated || exact.len() >= MAX_EXACT_SHOWN,
+            exact,
+            exact_state: self.exact_state.take(),
+            home_native,
         }
+    }
+
+    /// The call's steps timed exactly, with the time outside them, on the
+    /// call's own thread (`home`; without it, the thread whose step began
+    /// first inside the call). Labelled calls the samples saw but that
+    /// were not timed (a function's first call before earwig timed it)
+    /// are rows too, marked as such. Returns the rows and the thread.
+    fn exact_steps(
+        &self,
+        start_us: u64,
+        end_us: u64,
+        home: Option<&str>,
+        flow: &[Segment],
+        labelled: &[LabelledCall],
+    ) -> (Vec<ExactStep>, Option<String>) {
+        if self.exact.is_empty() || !self.exact_state.as_ref().is_some_and(|s| s.on) {
+            return (Vec::new(), None);
+        }
+        let native_of = |name: &str| self.natives.get(name).copied();
+        let on = |c: &ExactCall, t: &str| {
+            c.thread == t || (c.native != 0 && native_of(t) == Some(c.native))
+        };
+        let thread: Option<String> = match home {
+            Some(h) if self.exact.iter().any(|c| on(c, h)) => Some(h.to_string()),
+            _ => {
+                // No step on the handler's thread (or no handler seen):
+                // the thread whose step began first inside the call, when
+                // every other thread's steps inside it ran within one of
+                // that thread's (the inner call a step made to the app);
+                // another call in flight on its own makes it unsure.
+                let inside: Vec<&ExactCall> = self
+                    .exact
+                    .iter()
+                    .filter(|c| c.start_us >= start_us && c.end_us <= end_us)
+                    .collect();
+                let first = inside.iter().min_by_key(|c| (c.start_us, c.seq));
+                match first {
+                    Some(f)
+                        if inside.iter().all(|c| {
+                            c.thread == f.thread
+                                || inside.iter().any(|o| {
+                                    o.thread == f.thread
+                                        && o.start_us <= c.start_us
+                                        && c.end_us <= o.end_us
+                                })
+                        }) =>
+                    {
+                        Some(f.thread.clone())
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let Some(thread) = thread else {
+            return (Vec::new(), None);
+        };
+        let mut calls: Vec<&ExactCall> = self.exact.iter().filter(|c| on(c, &thread)).collect();
+        calls.sort_by_key(|c| (c.start_us, c.seq));
+        // This thread's samples, in time order, for busy and waiting.
+        let t_ix = self.thread_ix.get(&thread).copied();
+        let mut at: Vec<(u64, bool)> = self
+            .records
+            .iter()
+            .filter(|r| Some(r.thread) == t_ix)
+            .map(|r| (r.at_us, r.busy))
+            .collect();
+        at.sort_unstable();
+        let count = |from: u64, to: u64| -> (u32, u32) {
+            let a = at.partition_point(|x| x.0 < from);
+            let b = at.partition_point(|x| x.0 < to);
+            let n = (b - a) as u32;
+            let busy = at[a..b].iter().filter(|x| x.1).count() as u32;
+            (n, n - busy)
+        };
+        let gc_in = |from: u64, to: u64| -> (u32, u64) {
+            self.gc
+                .iter()
+                .filter(|g| g.0 >= from && g.0 < to)
+                .fold((0, 0), |(n, p), g| (n + 1, p + g.1.saturating_sub(g.0)))
+        };
+        let rel = |x: u64| x.clamp(start_us, end_us) - start_us;
+        // Depth from the parent chain (a parent not kept: top level).
+        let mut depth_of: HashMap<u64, u8> = HashMap::new();
+        let mut rows: Vec<ExactStep> = Vec::new();
+        for c in &calls {
+            let depth = depth_of
+                .get(&c.parent)
+                .map_or(0, |d| d.saturating_add(1).min(8));
+            depth_of.insert(c.seq, depth);
+            let (samples, waiting) = count(c.start_us, c.end_us);
+            let (gc_collections, gc_pause_us) = gc_in(c.start_us, c.end_us);
+            rows.push(ExactStep {
+                what: ExactWhat::Call((*c).clone()),
+                from_us: rel(c.start_us),
+                to_us: rel(c.end_us),
+                early: c.start_us < start_us,
+                depth,
+                samples,
+                waiting,
+                gc_collections,
+                gc_pause_us,
+            });
+        }
+        // Labelled calls the samples saw that no exact call covers: a
+        // function's calls before earwig found it, when it finds functions
+        // from samples (step labels only). With step functions named,
+        // their every call is timed, and what else the samples saw
+        // carrying a label is not a step.
+        let first_seen = self.exact_state.as_ref().is_some_and(|s| s.first_seen);
+        for l in labelled.iter().filter(|_| first_seen) {
+            let from = start_us + l.first_us;
+            let covered = calls
+                .iter()
+                .any(|c| c.label == l.label && c.start_us <= from && from <= c.end_us);
+            if covered {
+                continue;
+            }
+            rows.push(ExactStep {
+                what: ExactWhat::Sampled(l.clone()),
+                from_us: l.first_us,
+                to_us: l.last_us.max(l.first_us),
+                early: false,
+                depth: 0,
+                samples: l.samples,
+                waiting: l.waiting,
+                gc_collections: 0,
+                gc_pause_us: 0,
+            });
+        }
+        // In time order, a nested step right after its parent (steps on
+        // one thread nest, so their starts already give that order).
+        rows.sort_by_key(|r| (r.from_us, r.depth));
+        // The time outside the top-level steps, with what ran then.
+        let span = end_us - start_us;
+        let mut out: Vec<ExactStep> = Vec::new();
+        let mut cursor = 0u64;
+        let mut first = true;
+        let gap = |from: u64, to: u64, place: GapPlace| -> ExactStep {
+            let (samples, waiting) = count(start_us + from, start_us + to);
+            let (gc_collections, gc_pause_us) = gc_in(start_us + from, start_us + to);
+            ExactStep {
+                what: ExactWhat::Gap(place, ran_in(flow, from, to)),
+                from_us: from,
+                to_us: to,
+                early: false,
+                depth: 0,
+                samples,
+                waiting,
+                gc_collections,
+                gc_pause_us,
+            }
+        };
+        for r in rows {
+            if r.depth == 0 {
+                if r.from_us >= cursor + GAP_MIN_US {
+                    let place = if first {
+                        GapPlace::Before
+                    } else {
+                        GapPlace::Between
+                    };
+                    out.push(gap(cursor, r.from_us, place));
+                }
+                cursor = cursor.max(r.to_us);
+                first = false;
+            }
+            if out.len() >= MAX_EXACT_SHOWN {
+                break;
+            }
+            out.push(r);
+        }
+        if span >= cursor + GAP_MIN_US && out.len() < MAX_EXACT_SHOWN {
+            out.push(gap(cursor, span, GapPlace::After));
+        }
+        (out, Some(thread))
     }
 
     /// The calls step labels name: a call begins at the sample whose label
@@ -957,6 +1282,31 @@ impl PathAcc {
         }
         out
     }
+}
+
+/// What the flow says ran between `from` and `to` (µs from the call's
+/// start): each kind of stretch's time inside it, most first, at most
+/// three (`fetch_definition`, 17 ms).
+fn ran_in(flow: &[Segment], from: u64, to: u64) -> Vec<(String, u64)> {
+    let mut by: Vec<(String, u64)> = Vec::new();
+    for s in flow {
+        let a = s.from_us.max(from);
+        let b = s.to_us.min(to);
+        if b <= a {
+            continue;
+        }
+        let name = match &s.what {
+            StepWhat::Step(f, _) | StepWhat::Own(f) => f.function.clone(),
+            w => w.label(),
+        };
+        match by.iter_mut().find(|x| x.0 == name) {
+            Some(x) => x.1 += b - a,
+            None => by.push((name, b - a)),
+        }
+    }
+    by.sort_by_key(|x| std::cmp::Reverse(x.1));
+    by.truncate(3);
+    by
 }
 
 /// Number each step function's calls 1, 2, … in the order they first ran
@@ -1506,6 +1856,59 @@ pub struct Outbound {
     /// included): its row is that process's incoming call, with its own
     /// Profile pane.
     pub to_app: bool,
+    /// For a call into the app: the process that served it.
+    pub to_pid: Option<u32>,
+    /// The OS's id of the thread that wrote the request, when the
+    /// interposer reported it ([`Flow::thread`], or the caller's
+    /// [`Flow::peer_thread`] for a call into the app).
+    pub thread: Option<u64>,
+    /// How it is tied to the call ([`link_outbound`]).
+    pub link: Link,
+}
+
+/// How an outbound call is tied to the call whose pane lists it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Link {
+    /// Started while the call ran, in the same process: nothing more is
+    /// known (no thread id), so another call in flight may have made it.
+    #[default]
+    Time,
+    /// Written by the call's own thread: made by this call.
+    Made,
+    /// Written by the thread of an inner call this call made to the app
+    /// (the row with this id): that inner call made it.
+    Inner(u64),
+    /// Written by another thread of the process (another call in flight,
+    /// or a pool thread): matched by time only.
+    OtherThread,
+}
+
+/// Tie each of `out` to the call: written by its own thread `home`
+/// (made by this call), by the thread of one of the `inner` calls it made
+/// into the app (`(row id, that call's thread)`: folded under it), by
+/// another thread, or unknown (by time). A call into the app counts by
+/// the caller's thread.
+pub fn link_outbound(out: &mut [Outbound], home: Option<u64>, inner: &[(u64, u64)]) {
+    // The inner calls' spans, to fold only what lies inside them.
+    let spans: Vec<(u64, u64, u64, u64)> = inner
+        .iter()
+        .filter_map(|(id, t)| {
+            let o = out.iter().find(|o| o.id == *id)?;
+            Some((*id, *t, o.from_us, o.from_us + o.us.unwrap_or(u64::MAX / 4)))
+        })
+        .collect();
+    for o in out.iter_mut() {
+        o.link = match o.thread {
+            None => Link::Time,
+            Some(t) if Some(t) == home => Link::Made,
+            Some(t) => spans
+                .iter()
+                .find(|(id, it, a, b)| {
+                    *id != o.id && *it == t && o.from_us >= *a && o.from_us <= *b
+                })
+                .map_or(Link::OtherThread, |s| Link::Inner(s.0)),
+        };
+    }
 }
 
 /// The outbound flows of `pid` that started while the call
@@ -1544,6 +1947,14 @@ pub fn outbound_during(
                 .unwrap_or_else(|| f.cell(FlowColumn::Service, now_ms)),
             status: f.cell(FlowColumn::Status, now_ms),
             bytes: f.bytes_in + f.bytes_out,
+            to_pid: (f.direction == Direction::Inbound)
+                .then_some(f.pid)
+                .flatten(),
+            thread: match f.direction {
+                Direction::Outbound => f.thread,
+                Direction::Inbound => f.peer_thread,
+            },
+            link: Link::Time,
         })
         .collect()
 }
@@ -1766,7 +2177,47 @@ pub struct SummaryOf<'a> {
 /// +3.0 MB, 1 garbage collection paused 2.0ms.`
 pub fn summary(s: &SummaryOf) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(p) = s.path {
+    let exact: Vec<&ExactStep> = s
+        .path
+        .map(|p| {
+            p.exact
+                .iter()
+                .filter(|x| x.is_step() && x.depth == 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    if !exact.is_empty() {
+        // The steps (a workflow's nodes): how many, and the largest.
+        let n = exact.len();
+        let mut big = exact.clone();
+        big.sort_by_key(|x| std::cmp::Reverse(x.us()));
+        let share = |us: u64| us * 100 / s.span_us.max(1);
+        let mut words = format!("{n} step{}", if n == 1 { "" } else { "s" });
+        for (i, x) in big.iter().take(2).enumerate() {
+            words.push_str(&format!(
+                "{} {} {} ({}%)",
+                if i == 0 { ": most in" } else { ", then" },
+                x.name(),
+                human_us(x.us()),
+                share(x.us())
+            ));
+        }
+        let between: u64 = s
+            .path
+            .map(|p| {
+                p.exact
+                    .iter()
+                    .filter(|x| !x.is_step())
+                    .map(ExactStep::us)
+                    .sum()
+            })
+            .unwrap_or(0);
+        if between > 0 {
+            words.push_str(&format!(", {} outside the steps", human_us(between)));
+        }
+        parts.push(words);
+    }
+    if let Some(p) = s.path.filter(|_| exact.is_empty()) {
         let mut steps: Vec<&Step> = p.largest_steps(2);
         steps.retain(|x| x.us > 0);
         for st in steps {
@@ -1803,9 +2254,15 @@ pub fn summary(s: &SummaryOf) -> String {
             }
         }
     }
-    if !s.outbound.is_empty() {
-        let n = s.outbound.len();
-        let took: u64 = s.outbound.iter().filter_map(|o| o.us).sum();
+    // Calls an inner call made are that call's (its own pane counts them).
+    let own: Vec<&Outbound> = s
+        .outbound
+        .iter()
+        .filter(|o| !matches!(o.link, Link::Inner(_)))
+        .collect();
+    if !own.is_empty() {
+        let n = own.len();
+        let took: u64 = own.iter().filter_map(|o| o.us).sum();
         parts.push(format!(
             "{n} outbound call{} took {}",
             if n == 1 { "" } else { "s" },
@@ -2635,6 +3092,302 @@ mod tests {
         assert_eq!(inb.iter().map(|x| x.id).collect::<Vec<_>>(), [2]);
     }
 
+    fn exact_call(
+        seq: u64,
+        parent: u64,
+        from_ms: u64,
+        to_ms: u64,
+        thread: &str,
+        label: &str,
+    ) -> ExactCall {
+        ExactCall {
+            seq,
+            parent,
+            start_us: 1_000_000 + from_ms * 1000,
+            end_us: 1_000_000 + to_ms * 1000,
+            thread: thread.into(),
+            native: if thread == "worker" { 77 } else { 88 },
+            label: label.into(),
+            function: "call_node.<locals>.run".into(),
+            module: "app.flow".into(),
+            source: "flow.py:41".into(),
+            origin: Some(CodeOrigin::App),
+            raised: None,
+        }
+    }
+
+    /// A 300 ms call on thread "worker" (sampled every 5 ms: framework,
+    /// then `a`, then `b`), its steps timed exactly.
+    fn exact_acc(calls: &[ExactCall], on: bool) -> CallPath {
+        let mut acc = PathAcc::default();
+        acc.next_timeline();
+        let loop_ = acc.frame(&f("run", CodeOrigin::Library));
+        let h = acc.frame(&f("handler", CodeOrigin::App));
+        let a = acc.frame(&f("fetch_definition", CodeOrigin::App));
+        let b = acc.frame(&f("run_graph", CodeOrigin::App));
+        let sel = acc.frame(&wait("select"));
+        for i in 0..60u64 {
+            let ms = i * 5;
+            let at = 1_000_000 + ms * 1000 + 2500;
+            let stack = if ms < 20 {
+                vec![loop_, h, a]
+            } else if ms < 280 {
+                vec![loop_, h, b]
+            } else {
+                vec![loop_, h, b, sel]
+            };
+            acc.sample(at, "worker", &stack, None);
+            acc.sample(at, "MainThread", &[loop_, sel], None);
+        }
+        acc.thread_native("worker", 77);
+        acc.exact_state(&ExactState {
+            on,
+            first_seen: true,
+            ..ExactState::default()
+        });
+        for c in calls {
+            acc.exact(c);
+            acc.exact(c); // twice (two lists): once
+        }
+        acc.finish(1_000_000, 1_300_000, 5000)
+    }
+
+    #[test]
+    fn exact_steps_are_the_steps_with_the_time_between() {
+        let calls = [
+            exact_call(1, 0, 20, 200, "worker", "node_id=agentExecutor_react0001"),
+            // Nested inside the first.
+            exact_call(2, 1, 50, 80, "worker", "node_id=tool_call"),
+            exact_call(3, 0, 210, 260, "worker", "node_id=flowResponse_react0001"),
+            // Another call's step on another thread: not this call's.
+            exact_call(4, 0, 30, 90, "other", "node_id=elsewhere"),
+        ];
+        let p = exact_acc(&calls, true);
+        assert_eq!(p.home.as_deref(), Some("worker"));
+        assert_eq!(p.home_native, Some(77));
+        let rows: Vec<(String, u64, u64, u8)> = p
+            .exact
+            .iter()
+            .map(|r| (r.name(), r.from_us / 1000, r.to_us / 1000, r.depth))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("before the first step".to_string(), 0, 20, 0),
+                ("agentExecutor_react0001".to_string(), 20, 200, 0),
+                ("tool_call".to_string(), 50, 80, 1),
+                ("between steps".to_string(), 200, 210, 0),
+                ("flowResponse_react0001".to_string(), 210, 260, 0),
+                ("after the last step".to_string(), 260, 300, 0),
+            ]
+        );
+        // What ran before the first step: the samples' fetch_definition.
+        match &p.exact[0].what {
+            ExactWhat::Gap(GapPlace::Before, ran) => {
+                assert_eq!(ran[0].0, "fetch_definition", "{ran:?}");
+                assert!(ran[0].1 >= 15_000, "{ran:?}");
+            }
+            w => panic!("{w:?}"),
+        }
+        // Busy and waiting from the thread's samples inside each step.
+        let first = &p.exact[1];
+        assert_eq!(first.samples, 36);
+        assert_eq!(first.waiting, 0);
+        let after = &p.exact[5];
+        assert!(after.waiting > 0, "{after:?}");
+        // The sentence talks about the steps.
+        let s = summary(&SummaryOf {
+            span_us: 300_000,
+            path: Some(&p),
+            interval_us: 5000,
+            outbound: &[],
+            memory: None,
+        });
+        assert!(
+            s.starts_with(
+                "300ms: 2 steps: most in agentExecutor_react0001 180ms (60%), then \
+                 flowResponse_react0001 50.0ms (16%), 70.0ms outside the steps"
+            ),
+            "{s}"
+        );
+        // Off (Python 3.11, say): no exact steps, the sampled ones stay.
+        let off = exact_acc(&calls, false);
+        assert!(off.exact.is_empty());
+        assert!(!off.steps.is_empty());
+    }
+
+    /// No handler seen in the samples (the outer call's first window, a
+    /// thread pool's frames): the steps are the thread's whose step began
+    /// first, when every other thread's steps inside the call ran within
+    /// one of its steps (the inner call it made to the app); not when
+    /// another thread's ran on their own (another call in flight).
+    #[test]
+    fn without_a_handler_the_first_steps_thread_is_the_calls_when_the_rest_nest() {
+        let story = |calls: &[ExactCall]| -> Vec<String> {
+            let mut acc = PathAcc::default();
+            acc.next_timeline();
+            let sel = acc.frame(&wait("select"));
+            for i in 0..60u64 {
+                acc.sample(1_000_000 + i * 5000 + 2500, "MainThread", &[sel], None);
+            }
+            acc.exact_state(&ExactState {
+                on: true,
+                ..ExactState::default()
+            });
+            for c in calls {
+                acc.exact(c);
+            }
+            let p = acc.finish(1_000_000, 1_300_000, 5000);
+            p.exact
+                .iter()
+                .filter(|r| r.is_step())
+                .map(|r| r.name())
+                .collect()
+        };
+        let outer = exact_call(1, 0, 20, 200, "worker", "node_id=callFlow_outer0001");
+        let nested = [
+            outer.clone(),
+            exact_call(2, 0, 50, 100, "other", "node_id=agentExecutor_react0001"),
+            exact_call(3, 0, 100, 150, "other", "node_id=flowResponse_react0001"),
+        ];
+        assert_eq!(story(&nested), ["callFlow_outer0001"]);
+        let apart = [
+            outer,
+            exact_call(4, 0, 210, 250, "other", "node_id=elsewhere"),
+        ];
+        assert!(story(&apart).is_empty(), "{:?}", story(&apart));
+    }
+
+    #[test]
+    fn a_labelled_call_seen_before_it_was_timed_is_a_sampled_row() {
+        // `run` first seen by samples (labels only): its first call has a
+        // sampled label, the second is timed exactly.
+        let mut acc = PathAcc::default();
+        acc.next_timeline();
+        let h = acc.frame(&f("handler", CodeOrigin::App));
+        let run = acc.frame(&f("run", CodeOrigin::App));
+        for i in 0..20u64 {
+            let at = 1_000_000 + i * 5000 + 2500;
+            acc.sample(
+                at,
+                "worker",
+                &[h, run],
+                Some(if i == 0 { 1 } else { u16::MAX }),
+            );
+            if i == 0 {
+                acc.label(&[h, run], 1, "node_id=first");
+            }
+        }
+        acc.thread_native("worker", 77);
+        acc.exact_state(&ExactState {
+            on: true,
+            first_seen: true,
+            ..ExactState::default()
+        });
+        acc.exact(&exact_call(9, 0, 60, 100, "worker", "node_id=second"));
+        let p = acc.finish(1_000_000, 1_100_000, 5000);
+        let steps: Vec<(String, bool)> = p
+            .exact
+            .iter()
+            .filter(|r| r.is_step())
+            .map(|r| (r.name(), matches!(r.what, ExactWhat::Sampled(_))))
+            .collect();
+        assert_eq!(
+            steps,
+            [("first".to_string(), true), ("second".to_string(), false)]
+        );
+
+        // With step functions named, every call of them is timed from its
+        // first: a labelled call the samples saw and no timed call covers
+        // (the factory that makes the node's `run`, which carries the
+        // label too) is not a step.
+        let mut acc = PathAcc::default();
+        acc.next_timeline();
+        let h = acc.frame(&f("handler", CodeOrigin::App));
+        let factory = acc.frame(&f("call_node", CodeOrigin::App));
+        for i in 0..20u64 {
+            let at = 1_000_000 + i * 5000 + 2500;
+            acc.sample(
+                at,
+                "worker",
+                &[h, factory],
+                Some(if i == 0 { 1 } else { u16::MAX }),
+            );
+            if i == 0 {
+                acc.label(&[h, factory], 1, "node_id=first");
+            }
+        }
+        acc.thread_native("worker", 77);
+        acc.exact_state(&ExactState {
+            on: true,
+            first_seen: false,
+            ..ExactState::default()
+        });
+        acc.exact(&exact_call(9, 0, 60, 100, "worker", "node_id=second"));
+        let p = acc.finish(1_000_000, 1_100_000, 5000);
+        let steps: Vec<String> = p
+            .exact
+            .iter()
+            .filter(|r| r.is_step())
+            .map(|r| r.name())
+            .collect();
+        assert_eq!(steps, ["second"]);
+    }
+
+    #[test]
+    fn outbound_calls_are_tied_by_their_thread() {
+        let o = |id: u64, from_ms: u64, us_ms: Option<u64>, thread: Option<u64>, to_app: bool| {
+            Outbound {
+                id,
+                pid: 7,
+                from_us: from_ms * 1000,
+                us: us_ms.map(|u| u * 1000),
+                request: String::new(),
+                target: String::new(),
+                service: String::new(),
+                status: String::new(),
+                bytes: 0,
+                to_app,
+                to_pid: None,
+                thread,
+                link: Link::Time,
+            }
+        };
+        let mut out = vec![
+            // The call's own S3 read.
+            o(1, 5, Some(3), Some(77), false),
+            // Its call into the app, written by its thread (the caller's
+            // thread on the server's row).
+            o(2, 10, Some(100), Some(77), true),
+            // Made by the inner call's thread, inside it: folded under it.
+            o(3, 20, Some(5), Some(99), false),
+            // The same thread outside the inner call: another thread.
+            o(4, 200, Some(5), Some(99), false),
+            // No thread known: by time.
+            o(5, 30, Some(5), None, false),
+        ];
+        link_outbound(&mut out, Some(77), &[(2, 99)]);
+        assert_eq!(
+            out.iter().map(|o| o.link).collect::<Vec<_>>(),
+            [
+                Link::Made,
+                Link::Made,
+                Link::Inner(2),
+                Link::OtherThread,
+                Link::Time
+            ]
+        );
+        // The sentence counts the call's own, not the inner call's.
+        let s = summary(&SummaryOf {
+            span_us: 300_000,
+            path: None,
+            interval_us: 5000,
+            outbound: &out,
+            memory: None,
+        });
+        assert!(s.contains("4 outbound calls"), "{s}");
+    }
+
     #[test]
     fn the_summary_sentence() {
         let p = handler_call();
@@ -2649,6 +3402,9 @@ mod tests {
             status: "200".into(),
             bytes: 900,
             to_app: false,
+            to_pid: None,
+            thread: None,
+            link: Link::Time,
         }];
         let mem = ProcessDuring {
             pid: 7,

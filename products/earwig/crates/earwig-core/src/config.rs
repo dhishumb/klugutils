@@ -84,6 +84,10 @@ pub struct Config {
     /// the step (`node_id`): read by earwig's Python agent when the
     /// function is newly called during a profile window.
     pub profile_step_labels: Vec<String>,
+    /// Step functions timed exactly from their first call while
+    /// profiling (Python 3.12+): qualified names, `*` for any run of
+    /// characters, optionally `module:qualname`.
+    pub profile_step_functions: Vec<String>,
     pub shell_proxy_at_start: ShellProxyAtStart,
 }
 
@@ -99,6 +103,7 @@ impl Default for Config {
             profile_seconds: 3,
             profile_own_packages: Vec::new(),
             profile_step_labels: Vec::new(),
+            profile_step_functions: Vec::new(),
             shell_proxy_at_start: ShellProxyAtStart::Last,
         }
     }
@@ -180,7 +185,18 @@ pub const OPTIONS: &[Opt] = &[
         default: "\"\"",
         about: "Python locals that name a step, comma-separated (\"node_id\"): read when the \
                 step function is newly called while profiling (strings and integers, 80 \
-                characters, never a name that looks like a secret); empty reads none",
+                characters, never a name that looks like a secret); empty reads none. On \
+                Python 3.12+ the calls they name are timed exactly once samples have seen \
+                the function",
+        section: "Sessions",
+    },
+    Opt {
+        name: "profile_step_functions",
+        default: "\"\"",
+        about: "Python step functions timed exactly from their first call while profiling \
+                (3.12+), comma-separated qualified names, * for any characters, optionally \
+                module:qualname (\"call_node.<locals>.run\"): the steps are their calls, named \
+                by the step labels; empty: functions found by their step labels",
         section: "Sessions",
     },
     Opt {
@@ -460,6 +476,51 @@ fn want_names(v: &Value) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// The most patterns `profile_step_functions` holds.
+pub const MAX_STEP_FUNCTIONS: usize = 16;
+
+/// A step function pattern earwig accepts: a qualified name (`run`,
+/// `call_node.<locals>.run`), `*` for any characters, optionally after a
+/// module and a colon (`app.services.flow_graph:call_node.*`).
+pub fn step_function_ok(p: &str) -> bool {
+    let ok_part = |s: &str| {
+        !s.is_empty()
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || "_.<>*".contains(c))
+    };
+    p.len() <= 200
+        && match p.split_once(':') {
+            Some((m, q)) => ok_part(m) && ok_part(q) && !q.contains(':'),
+            None => ok_part(p),
+        }
+}
+
+/// A comma-separated list of step function patterns.
+fn want_functions(v: &Value) -> Result<Vec<String>, String> {
+    let Value::Str(s) = v else {
+        return Err(format!(
+            "{} is not a quoted list of function names",
+            shown(v)
+        ));
+    };
+    let mut out: Vec<String> = Vec::new();
+    for p in s.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if !step_function_ok(p) {
+            return Err(format!(
+                "\"{p}\" is not a function name (a qualified name such as \
+                 call_node.<locals>.run, * for any characters, optionally module:name)"
+            ));
+        }
+        if !out.iter().any(|o| o == p) {
+            out.push(p.to_string());
+        }
+    }
+    if out.len() > MAX_STEP_FUNCTIONS {
+        return Err(format!("more than {MAX_STEP_FUNCTIONS} functions"));
+    }
+    Ok(out)
+}
+
 impl Config {
     /// Set option `name` from `v`; the reason when the name is unknown or
     /// the value does not fit.
@@ -494,6 +555,7 @@ impl Config {
             }
             "profile_own_packages" => self.profile_own_packages = want_packages(v)?,
             "profile_step_labels" => self.profile_step_labels = want_names(v)?,
+            "profile_step_functions" => self.profile_step_functions = want_functions(v)?,
             "shell_proxy_at_start" => {
                 self.shell_proxy_at_start = match want_word(v, &["last", "off"])? {
                     "off" => ShellProxyAtStart::Off,
@@ -526,6 +588,7 @@ impl Config {
             "profile_seconds" => self.profile_seconds.to_string(),
             "profile_own_packages" => word(&self.profile_own_packages.join(", ")),
             "profile_step_labels" => word(&self.profile_step_labels.join(", ")),
+            "profile_step_functions" => word(&self.profile_step_functions.join(", ")),
             "shell_proxy_at_start" => word(match self.shell_proxy_at_start {
                 ShellProxyAtStart::Last => "last",
                 ShellProxyAtStart::Off => "off",
@@ -885,6 +948,35 @@ mod tests {
             assert_eq!(l.problems.len(), 1, "{bad}");
             assert!(l.config.profile_step_labels.is_empty());
         }
+    }
+
+    #[test]
+    fn step_functions_are_qualified_names() {
+        let l = parse(
+            "profile_step_functions = \"call_node.<locals>.run, app.flow:run_*,, call_node.<locals>.run\"\n",
+        );
+        assert!(l.problems.is_empty(), "{:?}", l.problems);
+        assert_eq!(
+            l.config.profile_step_functions,
+            ["call_node.<locals>.run", "app.flow:run_*"]
+        );
+        // Written back, it reads the same.
+        let s = set_value(
+            &template(),
+            "profile_step_functions",
+            &l.config.value_text("profile_step_functions").unwrap(),
+        );
+        assert_eq!(
+            parse(&s).config.profile_step_functions,
+            l.config.profile_step_functions
+        );
+        for bad in ["run()", "a:b:c", "x y", ":run", "os.system;rm"] {
+            let l = parse(&format!("profile_step_functions = \"{bad}\"\n"));
+            assert_eq!(l.problems.len(), 1, "{bad}");
+            assert!(l.config.profile_step_functions.is_empty());
+        }
+        // The template has it, commented, at its default.
+        assert!(template().contains("# profile_step_functions = \"\""));
     }
 
     #[test]

@@ -76,13 +76,13 @@ mod tests {
         let none = out(&p, false, false);
         assert!(none.contains("not written yet"), "{none}");
         assert!(
-            none.contains("  theme                = \"system\"\n"),
+            none.contains("  theme                  = \"system\"\n"),
             "{none}"
         );
         std::fs::write(&p, "theme = \"dark\"\npoll_interval_ms = fast\n").unwrap();
         let text = out(&p, false, false);
         assert!(
-            text.contains("theme                = \"dark\"  (changed)"),
+            text.contains("theme                  = \"dark\"  (changed)"),
             "{text}"
         );
         assert!(text.contains("config.toml line 2 ignored"), "{text}");
