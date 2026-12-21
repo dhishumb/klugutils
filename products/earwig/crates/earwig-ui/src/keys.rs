@@ -69,6 +69,15 @@ pub enum Action {
     ProfileCalls,
     /// Close the details or Settings when open, else quit earwig.
     Quit,
+    /// The Profile pane's call path: every line open, or back to the
+    /// default.
+    ExpandPath,
+    /// The Profile pane's call path: framework frames shown or folded.
+    FrameworkFrames,
+    /// Open the call's first outbound call (from one: the next).
+    OutboundNext,
+    /// Back from an outbound call to the call that made it.
+    OutboundBack,
 }
 
 /// What a key did, for the window to say or do.
@@ -169,6 +178,8 @@ const SELECT_CLICK: &str = if cfg!(target_os = "macos") {
 pub const TOPIC_TABLE: &str = "read a table";
 /// A Traffic row's details panes, as developer tools show a request.
 pub const TOPIC_REQUEST: &str = "read a request";
+/// A call's Profile pane: steps, outbound calls, memory, call path.
+pub const TOPIC_READ_PROFILE: &str = "read a profile";
 pub const TOPIC_VIEWS: &str = "switch views";
 pub const TOPIC_APPS: &str = "find an app";
 pub const TOPIC_RESTART: &str = "restart and capture";
@@ -305,6 +316,78 @@ pub const TOPICS: &[Topic] = &[
                 &[("yr", A::CopyResponse, "response body")],
                 "copy the response body as earwig kept it (redacted values stay redacted)",
                 "",
+            ),
+        ],
+    },
+    Topic {
+        name: TOPIC_READ_PROFILE,
+        rows: &[
+            said(
+                "the sentence",
+                "what the call did, at the top of its Profile pane: its time, the steps that took \
+                 most, its outbound calls, the process's memory change and garbage collection",
+            ),
+            said(
+                "samples",
+                "earwig looks at each process every few milliseconds (the pane says how often): \
+                 a time is samples × that interval, and anything shorter can be missed",
+            ),
+            said(
+                "Steps",
+                "your own functions under the handler in the order they ran, on the call's time \
+                 axis, the largest named first; busy = running or in a call that is not a known \
+                 wait, waiting = in a known wait (neither is measured CPU)",
+            ),
+            said(
+                "Outbound",
+                "what the process sent out while the call ran (purple on the axis), matched by \
+                 time: another call handled at the same time can mix in",
+            ),
+            row(
+                &[
+                    ("go", A::OutboundNext, "outbound"),
+                    ("gb", A::OutboundBack, "back"),
+                ],
+                "open the call's first outbound call, then the next / back to the call that made \
+                 it (a click on one opens it too)",
+                "",
+            ),
+            said(
+                "into the app",
+                "an outbound call to one of the app's own processes is that process's incoming \
+                 row; its pane says which call made it (by time) and opens that call on a click",
+            ),
+            said(
+                "named calls",
+                "with profile_step_labels set (node_id, say), each call of your code whose locals \
+                 hold one, from its first to its last sample: a workflow's nodes",
+            ),
+            said(
+                "memory, CPU, GC",
+                "the whole process's, read about once a second, before / during / after the call \
+                 (orange on the axis: garbage collections); other calls in flight share them",
+            ),
+            said(
+                "Call path",
+                "who called whom, busiest first: total = the function with what it called, \
+                 share = of the call's time, self = its own code only; lines under a tenth of \
+                 the thread start folded",
+            ),
+            row(
+                &[("e", A::ExpandPath, "expand all")],
+                "open every line of the call path / back to the default (a click on an arrow \
+                 opens one)",
+                "",
+            ),
+            row(
+                &[("f", A::FrameworkFrames, "framework frames")],
+                "show the framework's and libraries' frames / fold them into one dim line (mine \
+                 on a folded line makes a package yours: profile_own_packages)",
+                "",
+            ),
+            said(
+                "how to read this",
+                "the pane's three-line guide; hide closes it (remembered), the link shows it again",
             ),
         ],
     },
@@ -810,7 +893,7 @@ mod tests {
         for w in [80, 120] {
             assert_eq!(
                 rows(Some('g'), w),
-                ["g first row  t next view  T previous view  Esc cancel"]
+                ["g first row  o outbound  b back  t next view  T previous view  Esc cancel"]
             );
             assert_eq!(
                 rows(Some('y'), w),

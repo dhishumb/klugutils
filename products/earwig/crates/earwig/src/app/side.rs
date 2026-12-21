@@ -77,6 +77,8 @@ pub(crate) struct Remembered {
     /// "HTTPS proxy for my shells" was on (started again at launch unless
     /// `shell_proxy_at_start` is off).
     pub shell_proxy: bool,
+    /// The Profile pane's "how to read this" was hidden.
+    pub profile_guide_hidden: bool,
 }
 
 /// The remembered state as JSON: `{"collapsed_groups": ["tool", ...],
@@ -88,6 +90,7 @@ fn prefs_json(r: &Remembered) -> String {
         "collapsed_groups": r.collapsed.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
         "tool_open": r.tool.map(SideTool::as_str),
         "shell_proxy": r.shell_proxy,
+        "profile_guide_hidden": r.profile_guide_hidden,
     })
     .to_string()
 }
@@ -110,10 +113,15 @@ fn parse_prefs(text: &str) -> Option<Remembered> {
         .get("shell_proxy")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
+    let profile_guide_hidden = v
+        .get("profile_guide_hidden")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(false);
     Some(Remembered {
         collapsed,
         tool,
         shell_proxy,
+        profile_guide_hidden,
     })
 }
 
@@ -123,6 +131,7 @@ impl EarwigApp {
             collapsed: self.picker.collapsed_groups(),
             tool: self.tool_open,
             shell_proxy: self.shells.want_on,
+            profile_guide_hidden: self.guide_hidden,
         }
     }
 
@@ -144,13 +153,14 @@ impl EarwigApp {
             self.picker.set_collapsed_groups(r.collapsed);
             self.tool_open = r.tool;
             self.shells.want_on = r.shell_proxy;
+            self.guide_hidden = r.profile_guide_hidden;
         }
         self.prefs.saved = self.prefs_json();
     }
 
     /// Write the state when it changed (a small file, rarely). The Names
     /// toggle is a setting: it changes `project_names` in `config.toml`.
-    fn save_prefs(&mut self) {
+    pub(crate) fn save_prefs(&mut self) {
         let naming = self.picker.naming();
         if naming != self.conf.cfg.project_names {
             let mut c = self.conf.cfg.clone();
@@ -278,6 +288,7 @@ mod tests {
             collapsed: vec![AppCategory::App, AppCategory::System],
             tool: Some(SideTool::Shells),
             shell_proxy: true,
+            profile_guide_hidden: true,
         };
         assert_eq!(parse_prefs(&prefs_json(&r)), Some(r.clone()));
         // The naming moved to config.toml: no longer written here.
@@ -291,7 +302,8 @@ mod tests {
                 ..Default::default()
             })
         );
-        // An older file (no naming, no shell proxy) keeps the defaults.
+        // An older file (no naming, no shell proxy, no guide) keeps the
+        // defaults: the guide shows.
         assert_eq!(
             parse_prefs(r#"{"collapsed_groups": [], "tool_open": "run"}"#),
             Some(Remembered {

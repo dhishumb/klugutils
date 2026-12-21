@@ -29,6 +29,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use crate::model::{CallNode, FunctionTime, Millis, ProfileSample, ProfileSource, TimedFrame};
+use crate::profile::callpath::{CallPath, PathAcc};
 use crate::profile::tree::{prune, rollup};
 
 /// The most bytes of timelines one list of profiles holds (about 2
@@ -42,6 +43,11 @@ pub const MAX_TIMELINE_SAMPLES: usize = 400_000;
 pub const LANE_BUCKETS: usize = 120;
 /// Fewer busy samples than this in a call say too little to read.
 pub const FEW_SAMPLES: u64 = 10;
+/// The most garbage collections one process's timeline keeps for one
+/// window.
+pub const MAX_GC_EVENTS: usize = 10_000;
+/// The most step labels one timeline keeps.
+pub const MAX_STEP_LABELS: usize = 10_000;
 
 /// Keep `profiles` (oldest first) under [`TIMELINE_BYTES`] of timelines:
 /// the oldest windows let theirs go first. Returns true when one was
@@ -98,7 +104,10 @@ pub struct ProcessSlice {
     /// `python3.13 (pid 4242)`.
     pub process: String,
     pub source: ProfileSource,
-    /// Time between samples of one thread (the windows' average).
+    /// The time one sample of a thread stands for in this call: the
+    /// windows' average time between samples, or less when the call's
+    /// samples are denser than that (the covered time over the busiest
+    /// thread's samples).
     pub interval_us: u64,
     /// How much of the call sampling covered (windows have small gaps
     /// between them, and may start after the call did).
@@ -122,6 +131,9 @@ pub struct ProcessSlice {
     /// How far the samples' times may be off earwig's clock, either way
     /// (the most of its windows; 0 for earwig's agent).
     pub clock_error_us: u64,
+    /// The call told in order: its call path by thread, its steps, its
+    /// garbage collections ([`crate::profile::callpath`]).
+    pub path: CallPath,
 }
 
 impl ProcessSlice {
@@ -228,11 +240,24 @@ struct Acc {
     cut: bool,
     windows: usize,
     clock_error_us: u64,
+    path: PathAcc,
 }
 
 /// The samples of `profiles` taken between `start_ms` and `end_ms` (a
 /// call's first and last byte), per process.
 pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) -> CallSlice {
+    slice_call_owning(profiles, start_ms, end_ms, &[])
+}
+
+/// [`slice_call`], with the frames of the `own` packages counted as the
+/// app's in the call path (`profile_own_packages`;
+/// [`super::callpath::own_package`]).
+pub fn slice_call_owning(
+    profiles: &[ProfileSample],
+    start_ms: Millis,
+    end_ms: Millis,
+    own: &[String],
+) -> CallSlice {
     let start_us = start_ms.saturating_mul(1000);
     // A call within one millisecond still has that millisecond.
     let end_us = end_ms.max(start_ms + 1).saturating_mul(1000);
@@ -275,6 +300,7 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
                 let n = (span / (2 * t.interval_us.max(1))).clamp(1, LANE_BUCKETS as u64);
                 Acc {
                     lane: vec![Bucket::default(); n as usize],
+                    path: PathAcc::owning(own),
                     ..Acc::default()
                 }
             });
@@ -285,6 +311,17 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
             acc.windows += 1;
             acc.cut |= t.cut;
             acc.clock_error_us = acc.clock_error_us.max(t.clock_error_us);
+            acc.path.next_timeline();
+            let local: Vec<u32> = t.frames.iter().map(|f| acc.path.frame(f)).collect();
+            for g in &t.gc {
+                acc.path.gc(
+                    t.start_us + u64::from(g.at_us),
+                    t.start_us + u64::from(g.end_us.max(g.at_us)),
+                    u64::from(g.collected),
+                );
+            }
+            let mut path_frames: Vec<u32> = Vec::new();
+            let mut label_at = 0;
             for i in 0..t.len() {
                 let at = t.start_us + u64::from(t.at_us[i]);
                 if at < start_us || at >= end_us {
@@ -300,12 +337,28 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
                     n
                 });
                 let mut waiting = false;
+                path_frames.clear();
                 for &fi in st.frames.iter().take(400) {
                     let Some(f) = t.frames.get(fi as usize) else {
                         continue;
                     };
                     waiting = f.waiting;
+                    path_frames.push(local[fi as usize]);
                     node = node.at((f.module.clone(), f.function.clone()), || frame_node(f));
+                }
+                acc.path
+                    .sample(at, &st.thread, &path_frames, t.fresh.get(i).copied());
+                // Its step labels (sorted by sample, as the agent sends).
+                while t
+                    .labels
+                    .get(label_at)
+                    .is_some_and(|l| (l.sample as usize) < i)
+                {
+                    label_at += 1;
+                }
+                while let Some(l) = t.labels.get(label_at).filter(|l| l.sample as usize == i) {
+                    acc.path.label(&path_frames, l.depth, &l.text);
+                    label_at += 1;
                 }
                 node.self_samples += 1;
                 acc.samples += 1;
@@ -321,7 +374,17 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
         }
     }
     for (pid, acc) in by_pid {
-        let interval_us = (acc.interval_sum / acc.windows.max(1) as u64).max(1);
+        let average_us = (acc.interval_sum / acc.windows.max(1) as u64).max(1);
+        let path = acc.path.finish(start_us, end_us, average_us);
+        // What one sample stands for in this call: the windows' average
+        // time between samples, or less where the call's samples are
+        // denser (V8 samples a busy thread more often than an idle one,
+        // so its average overstates a busy call).
+        let covered = acc.covered_us.min(span);
+        let interval_us = match path.threads.iter().map(|t| t.samples).max() {
+            Some(n) if n > 0 => average_us.min((covered / n).max(1)),
+            _ => average_us,
+        };
         let mut tree = acc.root.finish("all threads");
         let r = rollup(&tree, interval_us);
         prune(&mut tree, r.sample_count / 2000, 4000);
@@ -340,6 +403,7 @@ pub fn slice_call(profiles: &[ProfileSample], start_ms: Millis, end_ms: Millis) 
             cut: acc.cut,
             windows: acc.windows,
             clock_error_us: acc.clock_error_us,
+            path,
         });
     }
     out.processes

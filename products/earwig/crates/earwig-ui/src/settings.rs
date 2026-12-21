@@ -19,8 +19,13 @@ use crate::theme::Tone;
 pub struct SettingsView {
     /// What the controls show (the config as last applied, plus edits).
     edit: Config,
-    /// A number box is being dragged: write the file when it lets go.
+    /// A number box is being dragged (or a text box typed in): write the
+    /// file when it lets go.
     dragging: Option<&'static str>,
+    /// The "your packages" box as typed (read when it loses focus).
+    own_text: String,
+    /// The "step labels" box as typed (read when it loses focus).
+    labels_text: String,
     /// When it was opened ([`crate::keys::tick`]): Esc order.
     pub opened_at: u64,
 }
@@ -30,6 +35,8 @@ impl SettingsView {
         SettingsView {
             edit: cfg.clone(),
             dragging: None,
+            own_text: cfg.profile_own_packages.join(", "),
+            labels_text: cfg.profile_step_labels.join(", "),
             opened_at: crate::keys::tick(),
         }
     }
@@ -48,6 +55,8 @@ impl SettingsView {
     ) -> (Option<(&'static str, Config)>, bool) {
         if self.dragging.is_none() {
             self.edit = cfg.clone();
+            self.own_text = cfg.profile_own_packages.join(", ");
+            self.labels_text = cfg.profile_step_labels.join(", ");
         }
         let mut open = true;
         let mut changed = None;
@@ -76,6 +85,8 @@ impl SettingsView {
         let before = self.edit.clone();
         let mut drag: Option<&'static str> = None;
         let e = &mut self.edit;
+        let own_text = &mut self.own_text;
+        let labels_text = &mut self.labels_text;
         section(ui, "Window");
         egui::Grid::new("settings-window")
             .num_columns(2)
@@ -144,6 +155,38 @@ impl SettingsView {
                     drag = Some("profile_seconds");
                 }
                 ui.end_row();
+                ui.label("Profile: your packages");
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(own_text)
+                            .hint_text("cfaas_engine, node_*")
+                            .desired_width(220.0),
+                    )
+                    .on_hover_text(
+                        "installed packages a call's Profile pane counts as your code: their \
+                         functions become steps instead of folded framework frames; \
+                         comma-separated, * for any characters",
+                    );
+                if r.has_focus() {
+                    drag = Some("profile_own_packages");
+                }
+                ui.end_row();
+                ui.label("Profile: step labels");
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(labels_text)
+                            .hint_text("node_id")
+                            .desired_width(220.0),
+                    )
+                    .on_hover_text(
+                        "Python locals that name a step (node_id): read when the step function \
+                         is newly called while profiling; strings and integers only, never a \
+                         name that looks like a secret",
+                    );
+                if r.has_focus() {
+                    drag = Some("profile_step_labels");
+                }
+                ui.end_row();
             });
         section(ui, "HTTPS proxy for my shells");
         ui.horizontal(|ui| {
@@ -179,6 +222,30 @@ impl SettingsView {
             }
             None => {
                 ui.label(RichText::new("Not saved (no config file).").weak().small());
+            }
+        }
+        // The text as typed, once the box lets go (a name it cannot take
+        // leaves the setting as it was, and says why).
+        if drag.is_none() && self.dragging == Some("profile_own_packages") {
+            match earwig_core::config::parse(&format!(
+                "profile_own_packages = \"{}\"",
+                self.own_text.replace(['"', '\\'], "")
+            )) {
+                l if l.problems.is_empty() => {
+                    self.edit.profile_own_packages = l.config.profile_own_packages;
+                }
+                _ => self.own_text = self.edit.profile_own_packages.join(", "),
+            }
+        }
+        if drag.is_none() && self.dragging == Some("profile_step_labels") {
+            match earwig_core::config::parse(&format!(
+                "profile_step_labels = \"{}\"",
+                self.labels_text.replace(['"', '\\'], "")
+            )) {
+                l if l.problems.is_empty() => {
+                    self.edit.profile_step_labels = l.config.profile_step_labels;
+                }
+                _ => self.labels_text = self.edit.profile_step_labels.join(", "),
             }
         }
         // A drag writes once, when it lets go.

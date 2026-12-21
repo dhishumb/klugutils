@@ -31,12 +31,22 @@ fn python_pending(hub: &Hub) -> bool {
 }
 
 /// One profiling window from the Python agents.
-fn python_window(agents: &AgentServer, req: &ProfileRequest) -> Result<ProfileSample, String> {
+fn python_window(
+    agents: &AgentServer,
+    req: &ProfileRequest,
+    labels: &[String],
+) -> Result<ProfileSample, String> {
     let interval_ms = (req.interval.as_millis() as u64).max(MIN_INTERVAL_MS);
     let seconds = req.duration.as_secs_f64().max(0.1);
     let ts = now_ms();
     let replies = agents.request_all(
-        |id| json!({"t": "profile", "id": id, "interval_ms": interval_ms, "seconds": seconds, "times": true}),
+        |id| {
+            let mut v = json!({"t": "profile", "id": id, "interval_ms": interval_ms, "seconds": seconds, "times": true});
+            if !labels.is_empty() {
+                v["labels"] = json!(labels);
+            }
+            v
+        },
         req.duration + Duration::from_secs(15),
     );
     let mut ok = Vec::new();
@@ -316,7 +326,8 @@ fn timed_windows(
             .collect();
         let mut out = Vec::new();
         if let Some(a) = agents {
-            out.push((h.pid, python_window(a, req)));
+            let labels = h.lock().step_labels.clone();
+            out.push((h.pid, python_window(a, req, &labels)));
         }
         for (pid, handle) in nodes {
             let r = match handle {

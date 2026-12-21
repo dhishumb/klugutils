@@ -275,13 +275,17 @@ fn grpc_text(out: &mut String, c: &GrpcCall) {
 }
 
 /// What a call's Profile pane reads: the session's profiles, heap
-/// snapshots and processes.
+/// snapshots, processes and resource readings, and the outbound flows
+/// the app's processes made while `call` ran (from the Traffic rows that
+/// come with it).
 fn call_context<'a>(
-    session: &Session,
+    session: &'a Session,
     profile: &'a ProfileView,
     in_process: Option<&earwig_core::InProcessStatus>,
     main_name: &str,
     recorded: bool,
+    call: Option<(&Flow, &[Flow])>,
+    own_packages: &'a [String],
 ) -> crate::detail::profile::CallContext<'a> {
     let python = in_process.map(|s| s.python.clone()).unwrap_or_default();
     let overview = session.overview();
@@ -292,6 +296,21 @@ fn call_context<'a>(
         if python.active() { &python.pids } else { &[] },
         status.node_inspect,
     );
+    let now_ms = earwig_core::now_ms();
+    let called_from = call.and_then(|(f, flows)| {
+        earwig_core::profile::callpath::called_from(f, flows).map(|g| {
+            (
+                g.id,
+                earwig_core::Tabular::cell(g, FlowColumn::Request, 0),
+                f.ts_ms.saturating_sub(g.ts_ms),
+            )
+        })
+    });
+    let outbound = call.map_or_else(Vec::new, |(f, flows)| {
+        let pids: Vec<u32> = processes.iter().map(|p| p.pid).collect();
+        let end = f.end_ms.unwrap_or(now_ms);
+        earwig_core::profile::callpath::outbound_during(flows, &pids, f.ts_ms, end, f.id, now_ms)
+    });
     crate::detail::profile::CallContext {
         profiles: profile.profiles(),
         heap: profile.heap(),
@@ -300,7 +319,21 @@ fn call_context<'a>(
         sampling: status.sampling,
         live: session.is_running() && !recorded,
         launched: session.info().launched,
-        now_ms: earwig_core::now_ms(),
+        now_ms,
+        resources: Some(session),
+        outbound,
+        own_packages,
+        called_from,
+    }
+}
+
+impl crate::detail::profile::Readings for Session {
+    fn between(
+        &self,
+        from_ms: earwig_core::model::Millis,
+        to_ms: earwig_core::model::Millis,
+    ) -> Vec<earwig_core::overview::ResourceSample> {
+        self.resources_between(from_ms, to_ms)
     }
 }
 
@@ -667,6 +700,12 @@ pub struct SessionView {
     admin: Arc<dyn earwig_core::admin::AdminRunner + Send + Sync>,
     /// The result of the last action (tap, restart), when it failed.
     action_error: Option<String>,
+    /// Installed packages the Profile pane counts as the app's code
+    /// (`profile_own_packages`).
+    own_packages: Vec<String>,
+    /// "mine" was clicked on a package in the Profile pane: the window
+    /// adds it to `profile_own_packages`.
+    own_package_ask: Option<String>,
     /// Options for a restarted program's session.
     restart_opts: earwig_core::SessionOptions,
     /// An overview event arrived (recordings: the export had one).
@@ -775,6 +814,8 @@ impl SessionView {
             capture: CaptureFlow::default(),
             admin: Arc::new(earwig_core::admin::Osascript),
             action_error: None,
+            own_packages: Vec::new(),
+            own_package_ask: None,
             // "Restart under earwig" promises the helpers inside the
             // program (off by default in the SDK); `set_restart_options`
             // changes that.
@@ -830,6 +871,55 @@ impl SessionView {
         self.detail.tab = t;
     }
 
+    /// The Profile pane's "how to read this" is hidden (the window
+    /// remembers it in `window.json`, for every session).
+    pub fn profile_guide_hidden(&self) -> bool {
+        self.detail.call_view.guide_hidden
+    }
+
+    pub fn set_profile_guide_hidden(&mut self, hidden: bool) {
+        self.detail.call_view.guide_hidden = hidden;
+    }
+
+    /// Installed packages the Profile pane counts as the app's own code
+    /// (`profile_own_packages`).
+    pub fn set_own_packages(&mut self, own: &[String]) {
+        if self.own_packages != own {
+            self.own_packages = own.to_vec();
+        }
+    }
+
+    /// The Python locals that name a step (`profile_step_labels`), for
+    /// the session's next profile windows.
+    pub fn set_step_labels(&mut self, names: &[String]) {
+        self.session.set_step_labels(names);
+    }
+
+    /// A package "mine" was clicked on in the Profile pane since the
+    /// last call (the window adds it to `profile_own_packages`).
+    pub fn take_own_package_ask(&mut self) -> Option<String> {
+        self.own_package_ask.take()
+    }
+
+    /// The reader hid or showed "how to read this" here since the last
+    /// call: whether it is hidden now.
+    pub fn take_profile_guide_change(&mut self) -> Option<bool> {
+        let v = &mut self.detail.call_view;
+        std::mem::take(&mut v.guide_clicked).then_some(v.guide_hidden)
+    }
+
+    /// The Profile pane's view state (tests: expand all, framework frames).
+    #[doc(hidden)]
+    pub fn call_view(&self) -> &crate::detail::profile::CallView {
+        &self.detail.call_view
+    }
+
+    /// The outbound call opened from a call's Profile pane, if one is.
+    #[doc(hidden)]
+    pub fn outbound_jump(&self) -> Option<&crate::detail::Jump> {
+        self.detail.jump.as_ref()
+    }
+
     /// The row whose panes are held, and roughly the bytes they hold
     /// (tests of the bound: nothing for a row that is not open).
     #[doc(hidden)]
@@ -854,6 +944,10 @@ impl SessionView {
                 self.in_process.as_ref(),
                 &main_name,
                 self.recorded.is_some(),
+                self.traffic
+                    .selected_row()
+                    .map(|f| (f, self.traffic.rows())),
+                &self.own_packages,
             ))
         } else {
             None
@@ -868,6 +962,10 @@ impl SessionView {
             timed: false,
             launched: false,
             now_ms: 0,
+            resources: None,
+            outbound: Vec::new(),
+            own_packages: &[],
+            called_from: None,
         };
         self.traffic.show_with(
             ui,
@@ -893,9 +991,117 @@ impl SessionView {
                     SessionAction::Restart
                 });
             }
+            Some(crate::detail::profile::CallAsk::Open { id, index }) => {
+                self.open_outbound(id, index);
+            }
+            Some(crate::detail::profile::CallAsk::Back) => {
+                self.outbound_back();
+            }
+            Some(crate::detail::profile::CallAsk::Caller(id)) => {
+                if self.traffic.row(id).is_some() {
+                    self.detail.jump = None;
+                    self.traffic.select(Some(id));
+                    self.set_detail_tab(crate::detail::DetailTab::Profile);
+                } else {
+                    self.action_error = Some("that call is no longer in the Traffic table".into());
+                }
+            }
+            Some(crate::detail::profile::CallAsk::Mine(package)) => {
+                self.own_package_ask = Some(package);
+            }
             None => {}
         }
         self.release_detail();
+    }
+
+    /// Open the outbound call `id` (the `index`th of the open call's
+    /// Profile pane) in its own details, remembering the call to come
+    /// back to (`gb`).
+    fn open_outbound(&mut self, id: u64, index: usize) {
+        let Some(from) = self.traffic.selected_row() else {
+            return;
+        };
+        if self.traffic.row(id).is_none() {
+            self.action_error = Some("that call is no longer in the Traffic table".into());
+            return;
+        }
+        // From the call's pane: remember it; from an outbound call (go):
+        // keep the call it came from.
+        let jump = match self.detail.jump.take() {
+            Some(mut j) if j.list.get(j.at) == Some(&from.id) => {
+                j.at = index.min(j.list.len().saturating_sub(1));
+                j
+            }
+            _ => {
+                let list = self
+                    .detail
+                    .call_built()
+                    .filter(|b| b.id == from.id)
+                    .map(|b| b.outbound_ids())
+                    .unwrap_or_default();
+                crate::detail::Jump {
+                    from: from.id,
+                    from_label: earwig_core::Tabular::cell(
+                        from,
+                        earwig_core::table::FlowColumn::Request,
+                        0,
+                    ),
+                    at: index.min(list.len().saturating_sub(1)),
+                    list,
+                }
+            }
+        };
+        self.detail.jump = Some(jump);
+        self.traffic.select(Some(id));
+        self.set_detail_tab(crate::detail::DetailTab::Headers);
+    }
+
+    /// `go`: the open call's first outbound call, or from an outbound
+    /// call the next one. False (and nothing changes) when there is none.
+    pub fn outbound_next(&mut self) -> bool {
+        let open = self.traffic.selected();
+        if let Some(j) = &self.detail.jump
+            && j.list.get(j.at).copied() == open
+        {
+            let at = j.at + 1;
+            return match j.list.get(at) {
+                Some(&id) => {
+                    self.open_outbound(id, at);
+                    true
+                }
+                None => false,
+            };
+        }
+        let Some(open) = open else {
+            return false;
+        };
+        let first = self
+            .detail
+            .call_built()
+            .filter(|b| b.id == open)
+            .and_then(|b| b.outbound_ids().first().copied());
+        match first {
+            Some(id) => {
+                self.open_outbound(id, 0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `gb`: back to the call an outbound call was opened from, on its
+    /// Profile pane. False when no outbound call is open from one.
+    pub fn outbound_back(&mut self) -> bool {
+        let Some(j) = self.detail.jump.take() else {
+            return false;
+        };
+        if self.traffic.row(j.from).is_none() {
+            self.action_error = Some("that call is no longer in the Traffic table".into());
+            return false;
+        }
+        self.traffic.select(Some(j.from));
+        self.set_detail_tab(crate::detail::DetailTab::Profile);
+        true
     }
 
     /// The Profile pane of the Traffic row `f`, as text (tests, and the
@@ -913,8 +1119,30 @@ impl SessionView {
             self.in_process.as_ref(),
             &main_name,
             self.recorded.is_some(),
+            Some((f, self.traffic.rows())),
+            &self.own_packages,
         );
         crate::detail::profile::CallBuilt::new(f, &cx).text()
+    }
+
+    /// The Profile pane of the Traffic row `f`, built (structured tests).
+    #[doc(hidden)]
+    pub fn call_pane(&self, f: &Flow) -> crate::detail::profile::CallBuilt {
+        let main_name = self
+            .seen_app
+            .as_ref()
+            .map(|a| a.0.clone())
+            .unwrap_or_else(|| self.title.clone());
+        let cx = call_context(
+            &self.session,
+            &self.profile,
+            self.in_process.as_ref(),
+            &main_name,
+            self.recorded.is_some(),
+            Some((f, self.traffic.rows())),
+            &self.own_packages,
+        );
+        crate::detail::profile::CallBuilt::new(f, &cx)
     }
 
     /// Profile the next calls (`:profile on`, the Profile pane's button):
@@ -968,14 +1196,23 @@ impl SessionView {
     /// Let go of the panes' contents when their row is no longer open
     /// (closed, another row selected, or let go by the table).
     fn release_detail(&mut self) {
-        let Some(held) = self.detail.holds() else {
-            return;
-        };
         let open = self
             .traffic
             .selected_row()
             .filter(|_| self.traffic.details_open())
             .map(|f| f.id);
+        // The way back lasts while the outbound call it opened is open.
+        if self
+            .detail
+            .jump
+            .as_ref()
+            .is_some_and(|j| open.is_none() || j.list.get(j.at).copied() != open)
+        {
+            self.detail.jump = None;
+        }
+        let Some(held) = self.detail.holds() else {
+            return;
+        };
         if open != Some(held) {
             self.detail.release();
         }
@@ -1238,6 +1475,55 @@ impl SessionView {
             }
             Action::CopyResponse => {
                 return Outcome::Say(format!("{where_}: these rows have no response body"));
+            }
+            Action::ExpandPath | Action::FrameworkFrames => {
+                if !traffic
+                    || !self.traffic.details_open()
+                    || self.detail.tab != crate::detail::DetailTab::Profile
+                {
+                    return Outcome::Say(
+                        "the call path is in a Traffic row's Profile pane (l moves to it)".into(),
+                    );
+                }
+                let v = &mut self.detail.call_view;
+                return Outcome::Say(if a == Action::ExpandPath {
+                    v.all_open = !v.all_open;
+                    if v.all_open {
+                        "call path: every line open".into()
+                    } else {
+                        "call path: lines under a tenth folded".into()
+                    }
+                } else {
+                    v.frameworks = !v.frameworks;
+                    if v.frameworks {
+                        "call path: framework frames shown".into()
+                    } else {
+                        "call path: framework frames folded".into()
+                    }
+                });
+            }
+            Action::OutboundNext if traffic => {
+                return if self.outbound_next() {
+                    Outcome::Done
+                } else if self.detail.jump.is_some() {
+                    Outcome::Say("that was the call's last outbound call (gb: back)".into())
+                } else {
+                    Outcome::Say(
+                        "no outbound calls listed: open a call's Profile pane (they are matched \
+                         to it there)"
+                            .into(),
+                    )
+                };
+            }
+            Action::OutboundBack if traffic => {
+                return if self.outbound_back() {
+                    Outcome::Done
+                } else {
+                    Outcome::Say("no outbound call was opened from a call (go opens one)".into())
+                };
+            }
+            Action::OutboundNext | Action::OutboundBack => {
+                return Outcome::Say(format!("{where_}: outbound calls are Traffic rows"));
             }
             _ => {}
         }

@@ -305,6 +305,7 @@ struct Pane {
     /// earwig started the program.
     launched: bool,
     asked: Option<CallAsk>,
+    view: profile::CallView,
 }
 
 impl Pane {
@@ -318,6 +319,10 @@ impl Pane {
             timed: self.timed,
             launched: self.launched,
             now_ms: earwig_core::now_ms(),
+            resources: None,
+            outbound: Vec::new(),
+            own_packages: &[],
+            called_from: None,
         }
     }
 }
@@ -345,8 +350,12 @@ fn pane(p: Pane) -> Harness<'static, Pane> {
                         timed: p.timed,
                         launched: p.launched,
                         now_ms: earwig_core::now_ms(),
+                        resources: None,
+                        outbound: Vec::new(),
+                        own_packages: &[],
+                        called_from: None,
                     };
-                    if let Some(a) = profile::show(ui, &mut p.built, &cx) {
+                    if let Some(a) = profile::show(ui, &mut p.built, &cx, &mut p.view) {
                         p.asked = Some(a);
                     }
                 });
@@ -393,6 +402,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         timed: true,
         launched: false,
         asked: None,
+        view: profile::CallView::default(),
     };
     p.built = CallBuilt::new(&f, &p.cx());
     let text = p.built.text();
@@ -444,6 +454,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         timed: false,
         launched: false,
         asked: None,
+        view: profile::CallView::default(),
     };
     p.built = CallBuilt::new(&g, &p.cx());
     let text = p.built.text();
@@ -478,6 +489,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         timed: false,
         launched: true,
         asked: None,
+        view: profile::CallView::default(),
     };
     p.built = CallBuilt::new(&g, &p.cx());
     let text = p.built.text();
@@ -499,6 +511,10 @@ fn empty_cx() -> CallContext<'static> {
         timed: false,
         launched: false,
         now_ms: 0,
+        resources: None,
+        outbound: Vec::new(),
+        own_packages: &[],
+        called_from: None,
     }
 }
 
@@ -516,6 +532,10 @@ fn the_recorded_panes_as_text() {
         timed: true,
         launched: false,
         now_ms: earwig_core::now_ms(),
+        resources: None,
+        outbound: Vec::new(),
+        own_packages: &[],
+        called_from: None,
     };
     let api = e.info.process.pid;
     let chain = e
@@ -598,6 +618,10 @@ fn recorded_cx<'a>(
         timed: true,
         launched: false,
         now_ms: earwig_core::now_ms(),
+        resources: None,
+        outbound: Vec::new(),
+        own_packages: &[],
+        called_from: None,
     }
 }
 
@@ -708,6 +732,7 @@ fn node_blocks_say_why_they_have_no_samples() {
         timed: true,
         launched: false,
         asked: None,
+        view: profile::CallView::default(),
     });
     assert!(has(&h, "are not placed on calls"));
     shot(&mut h, "call-profile-09-node-window-not-placed");
@@ -733,6 +758,7 @@ fn node_blocks_say_why_they_have_no_samples() {
         timed: true,
         launched: false,
         asked: None,
+        view: profile::CallView::default(),
     };
     p.built = CallBuilt::new(&g, &p.cx());
     let text = p.built.text();
@@ -758,6 +784,7 @@ fn node_blocks_say_why_they_have_no_samples() {
         timed: false,
         launched: false,
         asked: None,
+        view: profile::CallView::default(),
     };
     p.built = CallBuilt::new(&g, &p.cx());
     let text = p.built.text();

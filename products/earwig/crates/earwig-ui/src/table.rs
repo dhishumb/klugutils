@@ -328,6 +328,16 @@ impl<T: Tabular> TableView<T> {
         self.details_open && self.selected.is_some()
     }
 
+    /// Every row held, in arrival order (filtered out or not).
+    pub fn rows(&self) -> &[T] {
+        self.data.rows()
+    }
+
+    /// The row `id`, when it is held.
+    pub fn row(&self, id: u64) -> Option<&T> {
+        self.data.get(id)
+    }
+
     /// The selected row.
     pub fn selected_row(&self) -> Option<&T> {
         self.selected.and_then(|id| self.data.get(id))

@@ -340,6 +340,7 @@ impl Inspector {
         self.last_cpu = Some((now, raw.cpu_ns));
         let s = ResourceSample {
             ts_ms: now_ms(),
+            pid: self.pid,
             cpu_tenths,
             cpu_time_ms: raw.cpu_ns / 1_000_000,
             resident_bytes: raw.resident_bytes,

@@ -10,6 +10,25 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-21
+
+### Added
+
+- **The Profile pane tells one call's story.** A sentence at the top says what the call did: its time, the steps that took most, its outbound calls, the process's memory change and garbage collection. Below it: the steps (your own functions under the handler) in the order they ran on the call's time axis, each with busy and waiting time and the outbound calls made inside it; the outbound calls themselves, on the same axis, each opening its own details (`go`, `gb` back); process memory and CPU around the call and each garbage collection during it; then the call path, who called whom, with frameworks folded (`e` opens every line, `f` shows framework frames); then the busiest functions and the flame graph as before. A three-line "how to read this" guide sits at the top (hide is remembered), and the help has a "read a profile" topic.
+- **`profile_own_packages`**: installed packages to count as your code (`cfaas_engine, node_*`), also set by clicking "mine" on a folded line of the call path.
+- **`profile_step_labels`**: locals that name a call (`node_id`), so a workflow's nodes show by name with their times. Strings and numbers only, cut at 80 characters; names that look like secrets are skipped.
+- AWS calls are named in the outbound list from their signature, also against local emulators: "S3 GetObject", "DynamoDB PutItem", "Bedrock Converse".
+- A call the app makes to itself shows as "into the app" in the caller's outbound list, and that call's pane says which call made it (matched by time and process).
+
+### Fixed
+
+- Python pool threads that share a name (FastAPI's AnyIO workers) are told apart, so two requests in flight are no longer merged into one thread's profile.
+
+### Known limits
+
+- Times come from samples every few milliseconds: a step shorter than that can be missed, and named calls are timed from their first to their last sample.
+- Which incoming call caused an outbound one is matched by time and process; another call in flight can mix in.
+
 ## [0.9.1] - 2026-12-21
 
 ### Fixed

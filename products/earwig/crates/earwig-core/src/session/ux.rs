@@ -14,7 +14,7 @@ use super::{Session, SessionOptions, spawn_named};
 use crate::error::{Error, Result};
 use crate::event::{Event, NoticeLevel, TapStatus};
 use crate::inspect::Inspector;
-use crate::model::{Connection, Flow};
+use crate::model::{Connection, Flow, Millis};
 use crate::overview::{EnvVar, ProcessOverview, ResourceSample, env_vars};
 use crate::platform;
 use crate::restart::{RestartOptions, RestartPlan, plan_from};
@@ -219,6 +219,29 @@ impl Session {
     /// minutes), for charts.
     pub fn resource_history(&self) -> Vec<ResourceSample> {
         self.hub.lock().resources.clone()
+    }
+
+    /// Resource readings taken from `from_ms` to `to_ms`, oldest first:
+    /// about one a second of the process the Overview describes (each
+    /// says its `pid`), kept for an hour, so a call's Profile pane can
+    /// say what the process's memory and CPU were around it.
+    pub fn resources_between(&self, from_ms: Millis, to_ms: Millis) -> Vec<ResourceSample> {
+        self.hub.resources_between(from_ms, to_ms)
+    }
+
+    /// Names of locals (or closure variables) earwig's Python agent reads
+    /// when a function is newly called during a profile window, to name
+    /// a call's steps (`node_id`): strings and integers only, cut at 80
+    /// characters, never a name that looks like a secret. Empty: none is
+    /// read (the default).
+    pub fn set_step_labels(&self, names: &[String]) {
+        let names: Vec<String> = names
+            .iter()
+            .filter(|n| crate::profile::python::label_name_ok(n))
+            .take(crate::config::MAX_STEP_LABELS)
+            .cloned()
+            .collect();
+        self.hub.lock().step_labels = names;
     }
 
     /// The environment the process started with. `values: false` gives

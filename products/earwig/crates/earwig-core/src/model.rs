@@ -1271,6 +1271,52 @@ pub struct SampleTimeline {
     /// The profiler stopped recording times part way through the window
     /// (its bound); later samples are in the totals only.
     pub cut: bool,
+    /// Per sample (parallel to `at_us`), the depth of the outermost frame
+    /// that was not on that thread's stack at its sample before, the
+    /// same frame object (earwig's Python agent since 0.9.2; `u16::MAX`:
+    /// the thread's first sample in the window). Tells a new call of a
+    /// function from the same call still running. Empty when the
+    /// profiler cannot tell (Node's inspector, older agents).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub fresh: Vec<u16>,
+    /// Garbage collections the profiler saw during the window (earwig's
+    /// Python agent, from `gc.callbacks`), oldest first, at most
+    /// [`crate::profile::timeline::MAX_GC_EVENTS`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gc: Vec<GcEvent>,
+    /// Locals the user named (`profile_step_labels`), read by earwig's
+    /// Python agent when a function was newly called: which sample, the
+    /// frame's depth in its stack, and `name=value`. At most
+    /// [`crate::profile::timeline::MAX_STEP_LABELS`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<StepLabel>,
+}
+
+/// A named local of a newly called frame ([`SampleTimeline::labels`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct StepLabel {
+    /// The sample (an index into `at_us`).
+    pub sample: u32,
+    /// The frame's depth in that sample's stack (0: the outermost).
+    pub depth: u16,
+    /// `node_id=agentExecutor_react0001` (a value cut at 80 characters).
+    pub text: String,
+}
+
+/// One garbage collection in a [`SampleTimeline`]'s window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct GcEvent {
+    /// Its start and end, microseconds from the timeline's `start_us`.
+    pub at_us: u32,
+    pub end_us: u32,
+    /// The generation collected (Python: 0, 1 or 2).
+    pub generation: u8,
+    /// Objects it freed.
+    pub collected: u32,
 }
 
 impl SampleTimeline {
@@ -1292,7 +1338,17 @@ impl SampleTimeline {
             .iter()
             .map(|s| s.thread.len() + s.frames.len() * 4 + std::mem::size_of::<TimedStack>())
             .sum();
-        self.process.len() + frames + stacks + (self.at_us.len() + self.stack.len()) * 4
+        self.process.len()
+            + frames
+            + stacks
+            + (self.at_us.len() + self.stack.len()) * 4
+            + self.fresh.len() * 2
+            + self.gc.len() * std::mem::size_of::<GcEvent>()
+            + self
+                .labels
+                .iter()
+                .map(|l| l.text.len() + std::mem::size_of::<StepLabel>())
+                .sum::<usize>()
     }
 
     /// Samples kept with their time.

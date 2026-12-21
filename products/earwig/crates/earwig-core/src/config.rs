@@ -76,6 +76,14 @@ pub struct Config {
     pub poll_interval_ms: u64,
     /// The Profile tab's "Sample for", in seconds.
     pub profile_seconds: u32,
+    /// Library packages the Profile pane treats as the app's own code
+    /// (their functions are steps, not folded framework frames): names,
+    /// `*` matching any run of characters (`node_*`).
+    pub profile_own_packages: Vec<String>,
+    /// Locals (or closure variables) of a step function whose value names
+    /// the step (`node_id`): read by earwig's Python agent when the
+    /// function is newly called during a profile window.
+    pub profile_step_labels: Vec<String>,
     pub shell_proxy_at_start: ShellProxyAtStart,
 }
 
@@ -89,6 +97,8 @@ impl Default for Config {
             redact_secrets: true,
             poll_interval_ms: 500,
             profile_seconds: 3,
+            profile_own_packages: Vec::new(),
+            profile_step_labels: Vec::new(),
             shell_proxy_at_start: ShellProxyAtStart::Last,
         }
     }
@@ -155,6 +165,22 @@ pub const OPTIONS: &[Opt] = &[
         name: "profile_seconds",
         default: "3",
         about: "the Profile tab's \"Sample for\", 1-300",
+        section: "Sessions",
+    },
+    Opt {
+        name: "profile_own_packages",
+        default: "\"\"",
+        about: "installed packages a call's Profile pane counts as your code, comma-separated, \
+                * for any characters (\"cfaas_engine, node_*\"): their functions become steps \
+                instead of folded framework frames",
+        section: "Sessions",
+    },
+    Opt {
+        name: "profile_step_labels",
+        default: "\"\"",
+        about: "Python locals that name a step, comma-separated (\"node_id\"): read when the \
+                step function is newly called while profiling (strings and integers, 80 \
+                characters, never a name that looks like a secret); empty reads none",
         section: "Sessions",
     },
     Opt {
@@ -377,6 +403,63 @@ fn want_word<'a>(v: &'a Value, words: &[&str]) -> Result<&'a str, String> {
     }
 }
 
+/// The most packages `profile_own_packages` holds.
+pub const MAX_OWN_PACKAGES: usize = 64;
+
+/// A comma-separated list of package names (letters, digits, `_ - . @ /`
+/// and `*`), empty entries skipped.
+fn want_packages(v: &Value) -> Result<Vec<String>, String> {
+    let Value::Str(s) = v else {
+        return Err(format!(
+            "{} is not a quoted list of package names",
+            shown(v)
+        ));
+    };
+    let mut out: Vec<String> = Vec::new();
+    for name in s.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        let ok = name.len() <= 100
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-.@/*".contains(c));
+        if !ok {
+            return Err(format!("\"{name}\" is not a package name"));
+        }
+        if !out.iter().any(|o| o == name) {
+            out.push(name.to_string());
+        }
+    }
+    if out.len() > MAX_OWN_PACKAGES {
+        return Err(format!("more than {MAX_OWN_PACKAGES} packages"));
+    }
+    Ok(out)
+}
+
+/// The most names `profile_step_labels` holds.
+pub const MAX_STEP_LABELS: usize = 8;
+
+/// A comma-separated list of identifiers that do not look like secrets.
+fn want_names(v: &Value) -> Result<Vec<String>, String> {
+    let Value::Str(s) = v else {
+        return Err(format!("{} is not a quoted list of names", shown(v)));
+    };
+    let mut out: Vec<String> = Vec::new();
+    for name in s.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+        if !crate::profile::python::label_name_ok(name) {
+            return Err(format!(
+                "\"{name}\" is not a name earwig reads (an identifier that does not look like \
+                 a secret)"
+            ));
+        }
+        if !out.iter().any(|o| o == name) {
+            out.push(name.to_string());
+        }
+    }
+    if out.len() > MAX_STEP_LABELS {
+        return Err(format!("more than {MAX_STEP_LABELS} names"));
+    }
+    Ok(out)
+}
+
 impl Config {
     /// Set option `name` from `v`; the reason when the name is unknown or
     /// the value does not fit.
@@ -409,6 +492,8 @@ impl Config {
                 let (lo, hi) = PROFILE_SECONDS;
                 self.profile_seconds = want_int(v, lo.into(), hi.into())? as u32;
             }
+            "profile_own_packages" => self.profile_own_packages = want_packages(v)?,
+            "profile_step_labels" => self.profile_step_labels = want_names(v)?,
             "shell_proxy_at_start" => {
                 self.shell_proxy_at_start = match want_word(v, &["last", "off"])? {
                     "off" => ShellProxyAtStart::Off,
@@ -439,6 +524,8 @@ impl Config {
             "redact_secrets" => self.redact_secrets.to_string(),
             "poll_interval_ms" => self.poll_interval_ms.to_string(),
             "profile_seconds" => self.profile_seconds.to_string(),
+            "profile_own_packages" => word(&self.profile_own_packages.join(", ")),
+            "profile_step_labels" => word(&self.profile_step_labels.join(", ")),
             "shell_proxy_at_start" => word(match self.shell_proxy_at_start {
                 ShellProxyAtStart::Last => "last",
                 ShellProxyAtStart::Off => "off",
@@ -786,5 +873,49 @@ mod tests {
             l.problems
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn step_labels_are_names_that_are_not_secrets() {
+        let l = parse("profile_step_labels = \"node_id, step\"\n");
+        assert!(l.problems.is_empty(), "{:?}", l.problems);
+        assert_eq!(l.config.profile_step_labels, ["node_id", "step"]);
+        for bad in ["api_token", "password", "node id", "9lives"] {
+            let l = parse(&format!("profile_step_labels = \"{bad}\"\n"));
+            assert_eq!(l.problems.len(), 1, "{bad}");
+            assert!(l.config.profile_step_labels.is_empty());
+        }
+    }
+
+    #[test]
+    fn own_packages_are_a_quoted_list() {
+        let l =
+            parse("profile_own_packages = \"cfaas_engine, node_*,, @acme/steps , cfaas_engine\"\n");
+        assert!(l.problems.is_empty(), "{:?}", l.problems);
+        assert_eq!(
+            l.config.profile_own_packages,
+            ["cfaas_engine", "node_*", "@acme/steps"]
+        );
+        assert_eq!(
+            l.config.value_text("profile_own_packages").unwrap(),
+            "\"cfaas_engine, node_*, @acme/steps\""
+        );
+        // Written back, it reads the same.
+        let s = set_value(
+            &template(),
+            "profile_own_packages",
+            &l.config.value_text("profile_own_packages").unwrap(),
+        );
+        assert_eq!(parse(&s).config, l.config);
+        let bad = parse("profile_own_packages = \"a b\"\nprofile_own_packages = true\n");
+        assert_eq!(bad.problems.len(), 2, "{:?}", bad.problems);
+        assert!(bad.config.profile_own_packages.is_empty());
+        let many: Vec<String> = (0..=MAX_OWN_PACKAGES).map(|i| format!("p{i}")).collect();
+        let l = parse(&format!("profile_own_packages = \"{}\"\n", many.join(",")));
+        assert!(
+            l.problems[0].why.contains("more than 64"),
+            "{:?}",
+            l.problems
+        );
     }
 }

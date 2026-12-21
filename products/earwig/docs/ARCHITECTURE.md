@@ -780,6 +780,11 @@ by days.
 | profiles | 50 | user data: bound only |
 | profiles' per-sample times (`SampleTimeline`, hub and window) | 16 MB per list (`TIMELINE_BYTES`), 400 000 samples per process per window, the agent's 100 000 rounds per window: the oldest windows let theirs go first, said once | yes: a window's times nobody read for a day (its totals stay) |
 | a call's Profile pane (`detail::profile::CallBuilt`) | 12 blocks, 10 functions each, a call tree pruned as a window's | with its row, as the other panes |
+| a call's story (`profile::callpath::CallPath`, built on demand for the open row) | 5 000 path nodes (`MAX_PATH_NODES`), 400 frames deep, 500 000 sample records while building, 40 flow stretches, 200 outbound calls, 200 GC spans, 200 named calls, 100 000 step labels while building | with its row |
+| the pane's open/closed lines (`CallView::flipped`) | 10 000 | with its row |
+| GC events / step labels per timeline (`SampleTimeline::gc`, `labels`) | 10 000 each (`MAX_GC_EVENTS`, `MAX_STEP_LABELS`), counted in `TIMELINE_BYTES` | with the timeline's times |
+| resource readings (`Hub::resource_log`, memory and CPU around a call) | 3 600 (an hour at one a second, `RESOURCE_LOG`) | yes |
+| Python agent: distinct names of same-named threads (`_tid_names`, in the app's process) | 1 000 (ended threads go first) | the app's process, not earwig's |
 | rows waiting while a table is paused | the table's cap, one per row id | with the table |
 | ids hidden by Clear | the rows the table still has | with the table |
 | reverse DNS (`dns.rs`) | 8 192 names | yes |

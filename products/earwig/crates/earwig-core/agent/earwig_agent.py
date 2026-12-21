@@ -10,6 +10,7 @@ does nothing at all.
 Protocol: newline-delimited JSON both ways (see earwig_core::inproc::agent).
 """
 
+import gc
 import json
 import os
 import socket
@@ -142,13 +143,28 @@ def _profile(req):
     modname = {}
     # With "times": when each round was taken and which stacks it saw, so
     # earwig can cut one call's stretch out of the window. Code locations
-    # only: no argument or variable is ever read.
-    timed = {"on": bool(req.get("times")), "order": {}, "at": [], "ids": [], "cut": False}
+    # only: no argument or variable is read, except the locals the user
+    # named ("labels", profile_step_labels in earwig's config), read once
+    # when a function is newly called, strings and integers only.
+    timed = {
+        "on": bool(req.get("times")),
+        "order": {},
+        "at": [],
+        "ids": [],
+        "fresh": [],
+        "cut": False,
+        "gc": [],
+        "names": _label_names(req.get("labels")) if req.get("times") else (),
+        "labels": [],
+    }
     started = time.time()
     t0 = time.perf_counter()
     end = t0 + seconds
     rounds = 0
     current_frames = sys._current_frames
+    # With times: each garbage collection's start and end (gc.callbacks),
+    # for this window only: nothing runs when no window does.
+    on_gc = _gc_watcher(timed, t0) if timed["on"] else None
     # This thread needs the GIL to look. With the default 5 ms switch
     # interval, a request handler shorter than that finishes before the
     # GIL is handed over, so it would never be seen: hand it over sooner
@@ -166,6 +182,11 @@ def _profile(req):
                 sys.setswitchinterval(old_switch)
             except Exception:
                 pass
+        if on_gc is not None:
+            try:
+                gc.callbacks.remove(on_gc)
+            except Exception:
+                pass
     elapsed = time.perf_counter() - t0
     return _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stacks, timed)
 
@@ -173,24 +194,116 @@ def _profile(req):
 # The most sampling rounds one window keeps the times of: past it the
 # window's totals stay whole, but its later rounds have no time ("cut").
 MAX_TIMED_ROUNDS = 100000
+# The most garbage collections one window keeps.
+MAX_GC_EVENTS = 10000
+# Step labels: the most names asked for, labels one window keeps, and
+# characters of a value.
+MAX_LABEL_NAMES = 8
+MAX_LABELS = 10000
+MAX_LABEL_CHARS = 80
+_SECRET_WORDS = ("pass", "secret", "token", "key", "auth", "cred", "cookie", "session", "sign", "private")
+
+
+def _label_names(names):
+    """The names earwig asked for that may be read: identifiers that do
+    not look like a secret."""
+    out = []
+    for n in names or ():
+        if not isinstance(n, str) or not n.isidentifier() or len(out) >= MAX_LABEL_NAMES:
+            continue
+        low = n.lower()
+        if any(w in low for w in _SECRET_WORDS) or low == "sid":
+            continue
+        out.append(n)
+    return tuple(out)
+
+
+def _labels_of(frame, names, cache):
+    """`name=value` for the asked-for names this frame's code has (a
+    local, an argument or a closure variable) whose value is a string or
+    an integer; the value cut at MAX_LABEL_CHARS."""
+    co = frame.f_code
+    has = cache.get(co)
+    if has is None:
+        known = set(co.co_varnames) | set(co.co_freevars) | set(co.co_cellvars)
+        has = tuple(n for n in names if n in known)
+        cache[co] = has
+    if not has:
+        return None
+    try:
+        local = frame.f_locals
+    except Exception:
+        return None
+    out = []
+    for n in has:
+        try:
+            v = local[n]
+        except Exception:
+            continue
+        if type(v) is int or type(v) is str:
+            v = str(v)[:MAX_LABEL_CHARS]
+            v = "".join(c if c.isprintable() else " " for c in v)
+            out.append("%s=%s" % (n, v))
+    return ", ".join(out) or None
+
+
+def _gc_watcher(timed, t0):
+    """Record each collection's start, end, generation and objects freed
+    (offsets from t0, as the rounds' times) while the window runs."""
+    events = timed["gc"]
+    started = [None]
+    clock = time.perf_counter
+
+    def on_gc(phase, info):
+        if phase == "start":
+            started[0] = clock()
+            return
+        s = started[0]
+        started[0] = None
+        if s is None or len(events) >= MAX_GC_EVENTS:
+            return
+        events.append(
+            [
+                int((s - t0) * 1e6),
+                int((clock() - t0) * 1e6),
+                int(info.get("generation", 0)),
+                int(info.get("collected", 0)),
+            ]
+        )
+
+    try:
+        gc.callbacks.append(on_gc)
+    except Exception:
+        return None
+    return on_gc
 
 
 def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, end, interval, timed):
     rounds = 0
     record = timed["on"]
     order = timed["order"]
+    # With times: each thread's frames at the round before, to tell a new
+    # call of a function from the same call still running (a workflow's
+    # steps are often one function called again and again). Held only
+    # for one round, and let go when the window ends.
+    before = {}
+    names = timed.get("names") or ()
+    label_cache = {}
     while True:
         now = time.perf_counter()
         if now >= end:
             break
         ids = [] if record else None
+        fresh = [] if record else None
+        seen = {} if record else None
         for tid, f in current_frames().items():
             if tid == me:
                 continue
             # Named as it runs now: a request's thread has often ended by
             # the time the window replies, and its id is reused.
-            name = _thread_name(tid)
+            thread = _distinct_name(tid, _thread_name(tid))
             path = []
+            objs = [] if record else None
             depth = 0
             while f is not None and depth < 512:
                 co = f.f_code
@@ -202,18 +315,20 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
                     if mod is None:
                         mod = f.f_globals.get("__name__") or "?"
                         modname[id(f.f_globals)] = mod
-                    name = getattr(co, "co_qualname", None) or co.co_name
+                    qual = getattr(co, "co_qualname", None) or co.co_name
                     origin = _origin(co.co_filename)
-                    frames.append([name, mod, co.co_filename, co.co_firstlineno, origin, 0])
+                    frames.append([qual, mod, co.co_filename, co.co_firstlineno, origin, 0])
                     lines.append({})
                 ln = f.f_lineno
                 lc = lines[i]
                 lc[ln] = lc.get(ln, 0) + 1
                 path.append(i)
+                if record:
+                    objs.append(f)
                 f = f.f_back
                 depth += 1
             path.reverse()
-            key = (name, tuple(path))
+            key = (thread, tuple(path))
             stacks[key] = stacks.get(key, 0) + 1
             if record:
                 k = order.get(key)
@@ -221,12 +336,37 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
                     k = len(order)
                     order[key] = k
                 ids.append(k)
+                # The outermost frame that was not there (the same frame
+                # object) at this thread's round before: 65535 when the
+                # thread is new to the window.
+                objs.reverse()
+                prev = before.get(tid)
+                if prev is None:
+                    d = 65535
+                else:
+                    d = 0
+                    n = min(len(prev), len(objs))
+                    while d < n and prev[d] is objs[d]:
+                        d += 1
+                fresh.append(d)
+                seen[tid] = objs
+                # The asked-for locals of each newly called frame (only
+                # when the user named some).
+                if names and len(timed["labels"]) < MAX_LABELS:
+                    r = len(timed["at"])
+                    for j in range(0 if d == 65535 else d, len(objs)):
+                        text = _labels_of(objs[j], names, label_cache)
+                        if text is not None and len(timed["labels"]) < MAX_LABELS:
+                            timed["labels"].append([r, len(ids) - 1, j, text])
         if record:
+            before = seen
             if len(timed["at"]) < MAX_TIMED_ROUNDS:
                 timed["at"].append(int((now - t0) * 1e6))
                 timed["ids"].append(ids)
+                timed["fresh"].append(fresh)
             else:
                 record = False
+                before = {}
                 timed["cut"] = True
         rounds += 1
         left = end - time.perf_counter()
@@ -234,6 +374,34 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
             break
         time.sleep(min(interval, left))
     return rounds
+
+
+# Threads that share a name (a pool's workers: "AnyIO worker thread") are
+# told apart: "AnyIO worker thread #2", the same in every window while the
+# thread lives. A call is one thread's story; one name for the pool would
+# mix two calls in flight. Bounded: past MAX_THREAD_NAMES, ended threads go.
+MAX_THREAD_NAMES = 1000
+_tid_names = {}
+_name_uses = {}
+
+
+def _distinct_name(tid, base):
+    known = _tid_names.get(tid)
+    if known is not None and known[0] == base:
+        return known[1]
+    if len(_tid_names) >= MAX_THREAD_NAMES:
+        live = sys._current_frames()
+        for t in [t for t in _tid_names if t not in live]:
+            del _tid_names[t]
+        if len(_tid_names) >= MAX_THREAD_NAMES:
+            return base
+    if len(_name_uses) >= MAX_THREAD_NAMES and base not in _name_uses:
+        return base
+    n = _name_uses.get(base, 0) + 1
+    _name_uses[base] = n
+    name = base if n == 1 else "%s #%d" % (base, n)
+    _tid_names[tid] = (base, name)
+    return name
 
 
 def _thread_name(tid):
@@ -277,8 +445,12 @@ def _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stack
             "span_us": int(elapsed * 1e6),
             "at": timed["at"],
             "ids": timed["ids"],
+            "fresh": timed["fresh"],
             "cut": timed["cut"],
+            "gc": timed["gc"],
         }
+        if timed["labels"]:
+            reply["times"]["labels"] = timed["labels"]
     return reply
 
 

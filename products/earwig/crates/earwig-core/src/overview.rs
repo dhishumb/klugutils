@@ -175,6 +175,8 @@ impl StdStream {
 #[non_exhaustive]
 pub struct ResourceSample {
     pub ts_ms: Millis,
+    /// The process read (0 in readings from before 0.9.2).
+    pub pid: u32,
     /// CPU use since the previous sample, in tenths of a percent of one
     /// core (1000 = one core fully busy; more with several threads).
     pub cpu_tenths: Option<u32>,

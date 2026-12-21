@@ -28,6 +28,9 @@ const MAX_ADDRS: usize = 50_000;
 pub(crate) const MAX_PROFILES: usize = 50;
 /// Heap snapshots kept: hours at the default poll interval.
 pub(crate) const MAX_HEAP: usize = 1000;
+/// Resource readings kept for calls' Profile panes: an hour at one a
+/// second (about 100 bytes each).
+pub const RESOURCE_LOG: usize = 3600;
 
 /// What profiling work is running.
 #[derive(Default)]
@@ -68,6 +71,13 @@ pub(crate) struct Inner {
     /// Resource samples for the charts, oldest first (not emitted one
     /// by one; the overview carries the latest).
     pub(crate) resources: Vec<ResourceSample>,
+    /// The same readings kept longer, for a call's Profile pane (memory
+    /// and CPU around the call): at most [`RESOURCE_LOG`] (an hour at one
+    /// a second), and none older than a day ([`Hub::sweep`]).
+    pub(crate) resource_log: std::collections::VecDeque<ResourceSample>,
+    /// Names of locals the Python agent reads at a new call of a step
+    /// (`profile_step_labels`; at most [`crate::config::MAX_STEP_LABELS`]).
+    pub(crate) step_labels: Vec<String>,
     /// The inbound tap's last status.
     pub(crate) tap: Option<TapStatus>,
     /// What the interposer and the Python agent report (launched
@@ -294,6 +304,8 @@ impl Hub {
                 shared: None,
                 overview: None,
                 resources: Vec::new(),
+                resource_log: std::collections::VecDeque::new(),
+                step_labels: Vec::new(),
                 tap: None,
                 in_process: None,
                 heap_shed: false,
@@ -400,7 +412,27 @@ impl Hub {
         if g.resources.len() >= crate::inspect::HISTORY {
             g.resources.remove(0);
         }
-        g.resources.push(r);
+        g.resources.push(r.clone());
+        if g.resource_log.len() >= RESOURCE_LOG {
+            g.resource_log.pop_front();
+        }
+        g.resource_log.push_back(r);
+    }
+
+    /// Resource readings from `from_ms` to `to_ms`, oldest first (the
+    /// longer log; a reopened export has its own two minutes).
+    pub(crate) fn resources_between(
+        &self,
+        from_ms: crate::model::Millis,
+        to_ms: crate::model::Millis,
+    ) -> Vec<ResourceSample> {
+        let g = self.lock();
+        let pick = |r: &&ResourceSample| r.ts_ms >= from_ms && r.ts_ms <= to_ms;
+        if g.resource_log.is_empty() {
+            g.resources.iter().filter(pick).cloned().collect()
+        } else {
+            g.resource_log.iter().filter(pick).cloned().collect()
+        }
     }
 
     pub(crate) fn is_tap_client(&self, addr: SocketAddr) -> bool {
@@ -789,6 +821,10 @@ impl Hub {
             {
                 g.timelines_shed = true;
             }
+            // Readings a day old (a process that stopped being read).
+            while g.resource_log.front().is_some_and(|r| r.ts_ms < before) {
+                g.resource_log.pop_front();
+            }
             g.bounds_news(bounds_before)
         };
         for n in news {
@@ -917,6 +953,39 @@ pub(crate) mod tests {
             .iter()
             .filter(|n| n.message.contains(about))
             .count()
+    }
+
+    /// The readings a call's Profile pane reads: an hour at most, and
+    /// none a day old.
+    #[test]
+    fn the_resource_log_is_bounded_and_lets_go_after_a_day() {
+        let h = hub(7, 100, 100);
+        let t0 = 10 * UNUSED_MS;
+        for i in 0..(RESOURCE_LOG as u64 + 10) {
+            h.push_resources(ResourceSample {
+                ts_ms: t0 + i * 1000,
+                pid: 7,
+                ..ResourceSample::default()
+            });
+        }
+        assert_eq!(h.lock().resource_log.len(), RESOURCE_LOG);
+        assert_eq!(h.lock().resources.len(), crate::inspect::HISTORY);
+        // The oldest went first.
+        assert_eq!(h.lock().resource_log.front().unwrap().ts_ms, t0 + 10_000);
+        let some = h.resources_between(t0 + 20_000, t0 + 22_500);
+        assert_eq!(
+            some.iter().map(|r| r.ts_ms).collect::<Vec<_>>(),
+            [t0 + 20_000, t0 + 21_000, t0 + 22_000]
+        );
+        // A day after the newest, all of it goes.
+        let last = t0 + (RESOURCE_LOG as u64 + 9) * 1000;
+        h.sweep(last + UNUSED_MS - 5000);
+        assert!(
+            !h.lock().resource_log.is_empty(),
+            "the last few are under a day"
+        );
+        h.sweep(last + UNUSED_MS + 1 + SWEEP_EVERY_MS);
+        assert!(h.lock().resource_log.is_empty());
     }
 
     #[test]

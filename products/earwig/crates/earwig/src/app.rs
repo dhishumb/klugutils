@@ -77,6 +77,8 @@ struct EarwigApp {
     quit_armed: Option<Instant>,
     /// `q` asked the window to close.
     quitting: bool,
+    /// The Profile pane's "how to read this" is hidden (`window.json`).
+    guide_hidden: bool,
 }
 
 impl EarwigApp {
@@ -109,6 +111,7 @@ impl EarwigApp {
             pending_apply: false,
             quit_armed: None,
             quitting: false,
+            guide_hidden: false,
         }
     }
 
@@ -311,6 +314,44 @@ impl EarwigApp {
     }
 }
 
+impl EarwigApp {
+    /// "How to read this" hidden or shown in one session's Profile pane:
+    /// the same in every session, and remembered. A package marked
+    /// "mine" there joins `profile_own_packages`.
+    fn sync_profile_panes(&mut self, ctx: &egui::Context) {
+        let mut changed = None;
+        let mut mine = None;
+        for s in &mut self.sessions {
+            if let Some(h) = s.take_profile_guide_change() {
+                changed = Some(h);
+            }
+            if let Some(p) = s.take_own_package_ask() {
+                mine = Some(p);
+            }
+        }
+        if let Some(p) = mine
+            && !self.conf.cfg.profile_own_packages.contains(&p)
+        {
+            let mut c = self.conf.cfg.clone();
+            c.profile_own_packages.push(p.clone());
+            self.change_setting("profile_own_packages", c, ctx);
+            self.say(
+                Said::Good,
+                format!("{p} counts as your code in Profile panes (profile_own_packages)"),
+            );
+        }
+        if let Some(h) = changed {
+            self.guide_hidden = h;
+        }
+        for s in &mut self.sessions {
+            s.set_profile_guide_hidden(self.guide_hidden);
+        }
+        if changed.is_some() {
+            self.save_prefs();
+        }
+    }
+}
+
 impl eframe::App for EarwigApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.keep_up(ctx);
@@ -353,6 +394,7 @@ impl eframe::App for EarwigApp {
                 .size_range(200.0..=(width * 0.5).max(240.0))
                 .show(root, |ui| self.side_panel(ui));
         }
+        self.sync_profile_panes(&ctx);
         let mut top = None;
         egui::CentralPanel::default().show(root, |ui| {
             if !hide_bars {

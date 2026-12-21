@@ -44,6 +44,26 @@ pub struct FlowDetail {
     source_body: bool,
     /// The Profile pane of the open row, while it is shown.
     call: Option<profile::CallBuilt>,
+    /// What the reader opened or folded in it, and whether "how to read
+    /// this" is hidden (the window remembers that).
+    pub call_view: profile::CallView,
+    /// An outbound call opened from a call's Profile pane: the call to
+    /// come back to (`gb`), and its list (`go` opens the next).
+    pub jump: Option<Jump>,
+}
+
+/// An outbound call opened from a call's Profile pane.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Jump {
+    /// The call it was opened from, and how that row reads (`GET /work`).
+    pub from: u64,
+    pub from_label: String,
+    /// The call's outbound flows, in the pane's order (at most
+    /// [`earwig_core::profile::callpath::MAX_OUTBOUND`] per process,
+    /// twelve processes).
+    pub list: Vec<u64>,
+    /// The one open now.
+    pub at: usize,
 }
 
 /// Values at these depths start unfolded.
@@ -64,6 +84,12 @@ impl FlowDetail {
         self.built = None;
         self.call = None;
         self.toggled = HashSet::new();
+        self.call_view.for_row(0);
+    }
+
+    /// The open row's Profile pane, when it is built (keys act on it).
+    pub fn call_built(&self) -> Option<&profile::CallBuilt> {
+        self.call.as_ref()
     }
 
     /// The Profile pane for `f`, built if it is not, or is stale. Returns
@@ -98,6 +124,11 @@ impl FlowDetail {
         self.built.as_ref().map_or(0, Built::weight)
             + self.call.as_ref().map_or(0, profile::CallBuilt::weight)
             + self.toggled.len() * std::mem::size_of::<(Which, usize)>()
+            + self.call_view.flipped_len() * 16
+            + self
+                .jump
+                .as_ref()
+                .map_or(0, |j| j.list.len() * 8 + j.from_label.len())
     }
 
     /// Draw the panes for `f`: the pane strip, then the chosen pane.
@@ -122,6 +153,27 @@ impl FlowDetail {
         });
         let b = self.built.take()?;
         let mut ask = None;
+        if let Some(j) = &self.jump
+            && j.list.get(j.at) == Some(&f.id)
+        {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .link(format!("← back to {}", j.from_label))
+                    .on_hover_text("gb: the call that made this one, its Profile pane")
+                    .clicked()
+                {
+                    ask = Some(profile::CallAsk::Back);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "outbound call {} of {} it made (go: the next)",
+                        j.at + 1,
+                        j.list.len()
+                    ))
+                    .weak(),
+                );
+            });
+        }
         for n in &b.notes {
             ui.label(RichText::new(n).color(Tone::Warn.of(ui)));
         }
@@ -154,8 +206,15 @@ impl FlowDetail {
             }),
             DetailTab::Timing => scroll(ui, id, |ui| timing_pane(ui, &b)),
             DetailTab::Profile => {
-                let c = self.call(f, cx);
-                scroll(ui, id, |ui| ask = profile::show(ui, c, cx));
+                self.call(f, cx);
+                let view = &mut self.call_view;
+                if let Some(c) = self.call.as_mut() {
+                    scroll(ui, id, |ui| {
+                        if let Some(a) = profile::show(ui, c, cx, view) {
+                            ask = Some(a);
+                        }
+                    });
+                }
             }
         }
         self.built = Some(b);

@@ -28,8 +28,9 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::model::{
-    AllocSite, AllocSites, CallNode, CodeOrigin, Frame, Millis, ProcessInfo, ProfileSample,
-    ProfileSource, PyAllocSite, PyHeap, SampleTimeline, TimedFrame, TimedStack,
+    AllocSite, AllocSites, CallNode, CodeOrigin, Frame, GcEvent, Millis, ProcessInfo,
+    ProfileSample, ProfileSource, PyAllocSite, PyHeap, SampleTimeline, StepLabel, TimedFrame,
+    TimedStack,
 };
 use crate::profile::timeline::MAX_TIMELINE_SAMPLES;
 use crate::profile::tree::{prune, rollup};
@@ -433,11 +434,51 @@ fn timeline_of(r: &AgentProfile) -> Option<SampleTimeline> {
     let empty = Vec::new();
     let at = times.get("at").and_then(Value::as_array).unwrap_or(&empty);
     let ids = times.get("ids").and_then(Value::as_array).unwrap_or(&empty);
-    'rounds: for (a, round) in at.iter().zip(ids) {
+    // Agents since 0.9.2: per sample, the outermost frame new since the
+    // thread's round before (a new call of a function told from the same
+    // call still running).
+    let fresh = times.get("fresh").and_then(Value::as_array);
+    // Agents since 0.9.2, when asked: named locals of newly called frames,
+    // `[round, index in the round, depth, "name=value"]`.
+    let mut labels: std::collections::HashMap<(usize, usize), Vec<(u16, String)>> =
+        std::collections::HashMap::new();
+    for l in times
+        .get("labels")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .take(crate::profile::timeline::MAX_STEP_LABELS)
+    {
+        let n = |i: usize| l.get(i).and_then(Value::as_u64);
+        let (Some(r), Some(k), Some(d), Some(text)) =
+            (n(0), n(1), n(2), l.get(3).and_then(Value::as_str))
+        else {
+            continue;
+        };
+        if let Some(text) = label_text(text) {
+            labels
+                .entry((r as usize, k as usize))
+                .or_default()
+                .push((d.min(u64::from(u16::MAX)) as u16, text));
+        }
+    }
+    'rounds: for (r, (a, round)) in at.iter().zip(ids).enumerate() {
         let Some(a) = a.as_u64().and_then(|a| u32::try_from(a).ok()) else {
             continue;
         };
-        for id in round.as_array().map(Vec::as_slice).unwrap_or_default() {
+        let fresh_round = fresh
+            .and_then(|f| f.get(r))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for (k, id) in round
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
             let Some(id) = id.as_u64().filter(|i| (*i as usize) < t.stacks.len()) else {
                 continue;
             };
@@ -447,9 +488,78 @@ fn timeline_of(r: &AgentProfile) -> Option<SampleTimeline> {
             }
             t.at_us.push(a);
             t.stack.push(id as u32);
+            if let Some(ls) = labels.remove(&(r, k)) {
+                let sample = (t.at_us.len() - 1) as u32;
+                for (depth, text) in ls {
+                    t.labels.push(StepLabel {
+                        sample,
+                        depth,
+                        text,
+                    });
+                }
+            }
+            if fresh.is_some() {
+                t.fresh.push(
+                    fresh_round
+                        .get(k)
+                        .and_then(Value::as_u64)
+                        .map_or(u16::MAX, |d| d.min(u64::from(u16::MAX)) as u16),
+                );
+            }
         }
     }
+    t.gc = times
+        .get("gc")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|g| {
+            let n = |i: usize| g.get(i).and_then(Value::as_u64);
+            let at_us = u32::try_from(n(0)?).ok()?;
+            let end_us = n(1)
+                .and_then(|e| u32::try_from(e).ok())
+                .unwrap_or(at_us)
+                .max(at_us);
+            Some(GcEvent {
+                at_us,
+                end_us,
+                generation: n(2).unwrap_or(0).min(255) as u8,
+                collected: n(3).unwrap_or(0).min(u64::from(u32::MAX)) as u32,
+            })
+        })
+        .take(crate::profile::timeline::MAX_GC_EVENTS)
+        .collect();
     Some(t)
+}
+
+/// A local's name the agent may be asked to read: an identifier that
+/// does not look like a secret (the redaction rules' words).
+pub fn label_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && !crate::redact::is_sensitive_key(name)
+}
+
+/// A label as kept: `name=value` with a name that may be read, the value
+/// at most 80 characters and printable.
+fn label_text(text: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for part in text.split(", ") {
+        let (name, value) = part.split_once('=')?;
+        if !label_name_ok(name) {
+            return None;
+        }
+        let value: String = value
+            .chars()
+            .take(80)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        parts.push(format!("{name}={value}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 fn frame_from(v: &Value) -> Frame {
@@ -669,6 +779,51 @@ mod tests {
         assert_eq!(t.stacks[1].frames.len(), 5);
         assert_eq!(t.frames[2].function, "fib");
         assert_eq!(t.frames[2].origin, Some(CodeOrigin::App));
+        // An older agent: no frame identity, no collections.
+        assert!(t.fresh.is_empty() && t.gc.is_empty());
+        // A newer one: per sample where the new frames start, and the
+        // collections (garbage skipped).
+        let mut v = reply();
+        v["times"] = json!({
+            "start_us": 1_700_000_000_000_000u64, "span_us": 1_000_000, "cut": false,
+            "at": [0, 5000],
+            "ids": [[0, 3], [99, 1]],
+            "fresh": [[65535, 2], [7, 0]],
+            "labels": [[0, 1, 2, "node_id=n2"], [1, 0, 1, "api_token=x"], ["x"]],
+            "gc": [[100, 2100, 0, 42], [3000, 2000, 2, 7], ["x"], [4000]]
+        });
+        let p = profile_from_agents(
+            &[AgentProfile {
+                pid: 4242,
+                process: "python3.13".into(),
+                reply: v,
+            }],
+            7,
+        )
+        .unwrap();
+        let t = &p.timelines[0];
+        assert_eq!(t.stack, [0, 3, 1]);
+        assert_eq!(
+            t.fresh,
+            [65535, 2, 0],
+            "the dropped id's entry goes with it"
+        );
+        assert_eq!(
+            t.labels
+                .iter()
+                .map(|l| (l.sample, l.depth, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, 2, "node_id=n2")],
+            "a secret-looking name and a bad entry are dropped"
+        );
+        assert_eq!(t.gc.len(), 3);
+        assert_eq!(
+            (t.gc[0].at_us, t.gc[0].end_us, t.gc[0].collected),
+            (100, 2100, 42)
+        );
+        assert_eq!(t.gc[1].end_us, 3000, "an end before its start is its start");
+        assert_eq!(t.gc[1].generation, 2);
+        assert_eq!((t.gc[2].at_us, t.gc[2].end_us), (4000, 4000));
         // A reply without times has no timeline (older agents, `sample`).
         let p = profile_from_agents(
             &[AgentProfile {

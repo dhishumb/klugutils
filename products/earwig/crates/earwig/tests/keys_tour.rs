@@ -584,7 +584,7 @@ fn the_hint_row_shows_the_pinned_rows_at_two_widths() {
         typ(&mut h, "g");
         assert!(has_label_containing(
             &h,
-            "g first row  t next view  T previous view"
+            "g first row  o outbound  b back  t next view  T previous view"
         ));
         assert!(has_label_containing(&h, "Esc cancel"));
         press(&mut h, Key::Escape);

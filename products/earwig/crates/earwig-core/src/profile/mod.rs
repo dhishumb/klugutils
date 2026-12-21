@@ -25,6 +25,7 @@
 //! on hardened or system binaries. `sample`, `heap`, `vmmap` and `leaks`
 //! pause the target briefly while they read it.
 
+pub mod callpath;
 pub mod flame;
 pub mod header;
 pub mod heap;
