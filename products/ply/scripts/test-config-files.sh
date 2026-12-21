@@ -8,9 +8,9 @@
 #      a warning with exit 0;
 #   2. write_config_example: config.example.toml written when missing,
 #      rewritten when stale, untouched when equal; config.toml byte for
-#      byte the same throughout; an unwritable folder, a CLI that fails and
-#      a config that is itself config.example.toml are a warning and exit
-#      0, with no file left behind.
+#      byte the same throughout; an unwritable folder and a CLI that fails
+#      are a warning, a config that is itself config.example.toml a plain
+#      line (nothing is wrong); each exits 0 with no file left behind.
 #
 # Then, when a ply is built in target/ (never the installed one), the same
 # with the real `ply config-template`, in a scratch HOME that it must leave

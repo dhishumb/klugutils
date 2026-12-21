@@ -39,7 +39,13 @@ Run from this checkout (`./klug help` lists everything). On any machine:
 - **Every time after:** `./klug update`. On `main` with nothing uncommitted
   under products/ or tools/, it pulls (`git pull --ff-only`; offline it
   carries on with what is here, diverged it stops), and when klug's own
-  source came in the new klug carries on. Then for every selected product:
+  source came in the new klug carries on. Then the precheck, before any
+  password is asked or anything is built: a product whose build needs a
+  newer Rust than the one its installer would use (its `Cargo.toml`'s
+  `rust-version`) or a system package (klug.toml's `needs`, e.g. Earwig's
+  libpcap and libcap on Linux) is left out with the command that fixes it
+  (`rustup update stable`, `sudo pacman -S --needed libpcap libcap`, ...),
+  repeated in the ending; the others go on. Then for every selected product:
   installs one chosen here but missing, upgrades one whose code or pin
   changed; one whose files are still in its old folder is left alone with a
   `needs you:` line saying how to move them, and the others go on; then `status`, and

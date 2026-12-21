@@ -127,6 +127,34 @@ pub struct Tenant {
     pub system: Vec<String>,
     #[serde(default)]
     pub requires: BTreeMap<String, String>,
+    /// What its build or its run needs of the system, per OS: checked at
+    /// the start of setup, update and install before anything is built
+    /// (src/precheck.rs), and by `klug check`. klug never installs one.
+    #[serde(default)]
+    pub needs: Vec<Need>,
+}
+
+/// One system prerequisite of a product ([`Tenant::needs`]): there when
+/// any of its checks passes (`pkg-config --exists`, a command on the
+/// installers' PATH, a file); missing, it names the package for the
+/// machine's package manager.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Need {
+    /// `linux` or `macos`.
+    pub os: String,
+    /// What it is and what for, for the line that says it is missing.
+    pub what: String,
+    pub pkg_config: Option<String>,
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// Absolute (or `~/`) paths, any of which will do.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Its package for pacman (Arch), apt (Debian, Ubuntu), dnf (Fedora).
+    pub pacman: Option<String>,
+    pub apt: Option<String>,
+    pub dnf: Option<String>,
 }
 
 fn yes() -> bool {

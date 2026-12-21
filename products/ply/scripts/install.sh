@@ -686,11 +686,15 @@ linux_wait_for_unswappable_daemon() {
     [[ -n "$why" ]] || return 0
     count="$(daemon_shell_count "$running")"
     echo
-    warn "plyd $(printf '%s\n' "$running" | tr '\n' ' ' | sed 's/ $//') holds $count shell$([[ "$count" == 1 ]] || echo s); they end when it restarts, and it can't switch to the new build in place: $why"
-    warn "nothing was installed and nothing was stopped; every shell is still running"
     if [[ "${KLUG:-}" == "1" ]]; then
+        # klug (src/plyrestart.rs) reads the signal below, says what
+        # restarting means and offers it, or names it in its ending: not a
+        # warning here first.
+        info "plyd $pid can't switch to the new build in place ($why); nothing was installed or stopped yet"
         echo "  klug says what restarting it means and offers to do it."
     else
+        warn "plyd $(printf '%s\n' "$running" | tr '\n' ' ' | sed 's/ $//') holds $count shell$([[ "$count" == 1 ]] || echo s); they end when it restarts, and it can't switch to the new build in place: $why"
+        warn "nothing was installed and nothing was stopped; every shell is still running"
         echo "  When you're ready: type \`restart now\` in plyterm's palette (Super+;), or"
         echo "  run \`kill -TERM $pid\` (sessions, tabs, layout and scrollback come back;"
         echo "  the shells don't). Then run this again."
@@ -1616,7 +1620,7 @@ write_config_example() {
     # PLY_CONFIG_DIR's config.toml a link to a config.example.toml is
     # the user's config: never replaced.
     if [[ "$ex" == "$config" || "$ex" -ef "$config" ]]; then
-        warn "$ex is the config itself; no example written"
+        info "$ex is the config itself; no example written"
         return 0
     fi
     rm -f "$tmp"

@@ -34,6 +34,8 @@ pub enum Outcome {
 
 /// Priorities of a recorded `next:`; the highest wins.
 pub const NEXT_FAILED: u8 = 50;
+/// What the precheck found missing (src/precheck.rs): a product left out.
+pub const NEXT_PRECHECK: u8 = 45;
 pub const NEXT_KEYRING: u8 = 40;
 pub const NEXT_PLY: u8 = 30;
 /// What the closing check could not put right by itself.

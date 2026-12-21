@@ -185,6 +185,9 @@ pub fn show_plan(out: &mut dyn Write, plan: &Plan) -> Result<()> {
     for warning in &plan.warnings {
         writeln!(out, "  warning: {warning}").map_err(w)?;
     }
+    for note in &plan.notes {
+        writeln!(out, "  note: {note}").map_err(w)?;
+    }
     for (n, _) in &plan.unmoved {
         writeln!(out, "  left alone: {}", crate::migrate::ended_line(n)).map_err(w)?;
     }
@@ -429,8 +432,12 @@ pub fn install(
     let m = Manifest::load(&ctx.repo)?;
     if dry_run {
         let reg = Registry::open_read(&ctx.klug_home)?;
-        let plan = plan::make(ctx, &m, &reg, only)?;
+        let mut plan = plan::make(ctx, &m, &reg, only)?;
+        crate::precheck::hold_back(ctx, &m, &mut plan);
         show_plan(out, &plan)?;
+        for b in &plan.blocked {
+            writeln!(out, "  precheck: {}; fix: {}", b.what, b.fix).map_err(w)?;
+        }
         if !plan.steps.is_empty() {
             writeln!(out, "would run:").map_err(w)?;
         }
@@ -489,7 +496,11 @@ pub fn install(
         only = chosen;
     }
     let mut plan = plan::make(ctx, &m, &reg, &only)?;
+    // What a build needs and this machine lacks: left out before anything
+    // is asked or built (src/precheck.rs); the others go on.
+    crate::precheck::hold_back(ctx, &m, &mut plan);
     show_plan(out, &plan)?;
+    crate::precheck::say(ctx, out, &plan.blocked)?;
     crate::migrate::skip_unmoved(ctx, &plan.unmoved);
     ctx.run.borrow_mut().current(
         &plan
@@ -541,7 +552,7 @@ pub fn install(
         grants.as_ref(),
         &mut |out: &mut dyn Write, t: &str| {
             if t == crate::admin::TENANT {
-                crate::admin::admin_early(ctx, out, &m, &reg, &tenants, &mut auto)?;
+                crate::admin::after_earwig_install(ctx, out, &m, &reg, &tenants, &mut auto)?;
             }
             Ok(())
         },
@@ -564,7 +575,8 @@ pub fn install(
 /// `upgrade`), recording a run called `command`. The first failure stops it.
 /// With `grants`, each installer's `klug grant` calls are answered for its
 /// own product only. `after_ok` runs after each product installed well,
-/// with its name (Earwig's administrator step, [`crate::admin::admin_early`]).
+/// with its name (Earwig's administrator step and shell integration,
+/// [`crate::admin::after_earwig_install`]).
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     ctx: &Ctx,

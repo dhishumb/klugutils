@@ -990,10 +990,12 @@ fn update_installs_a_product_chosen_here_but_missing_and_leaves_defaults_alone()
     f.ok(&["install", "a"]);
     // b and c are selected only by default: update leaves them.
     let out = f.ok(&["update", "--no-pull"]);
+    // A plain fact, not a warning: nothing is wrong and nothing is owed.
     assert!(
-        out.contains("b is not installed and was never chosen here; left alone (`./klug setup b` installs it)"),
+        out.contains("  note: b is not installed and was never chosen here; left alone (`./klug setup b` installs it)"),
         "{out}"
     );
+    assert!(!out.contains("warning: b is not installed"), "{out}");
     assert!(!f.ran("b") && !f.ran("c"));
     // setup b chooses it; update then keeps it.
     let out = f.ok(&["setup", "b", "--no-pull"]);

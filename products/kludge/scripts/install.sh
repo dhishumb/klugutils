@@ -388,10 +388,13 @@ RESTART_OWED=0
 NOSTORE_SERVER=0
 say_restart_owed() {
     RESTART_OWED=1
-    warn "the running kludge server keeps running on the previous binary: restart owed ($RESTART_WHY)"
     if [[ "${KLUG:-}" == "1" ]]; then
+        # klug's closing check asks (or names it in its ending's `needs
+        # you`): news here, not a warning.
+        info "the running kludge server keeps running on the previous binary: restart owed ($RESTART_WHY)"
         info "  klug asks at the end of its run; or later: kludge server restart (ends every session)"
     else
+        warn "the running kludge server keeps running on the previous binary: restart owed ($RESTART_WHY)"
         info "  kludge server restart   starts the new one (ends every session); until then a new"
         info "                          \`kludge\` is refused with \"run kludge server restart\""
     fi

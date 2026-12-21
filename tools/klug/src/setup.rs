@@ -269,6 +269,23 @@ fn run(ctx: &Ctx, out: &mut dyn Write, mut o: Opts) -> Result<i32> {
     ph.next(out, "the plan")?;
     let work = Work::find(ctx, &m, &reg, &selected, &explicit)?;
     work.show(out, &ctx.home, &ctx.klug_home)?;
+    // The precheck: a product whose build would fail on what this machine
+    // lacks is left out now, with the fix; the others go on.
+    if !o.dry {
+        crate::precheck::say(ctx, out, &work.plan.blocked)?;
+    } else if !work.plan.blocked.is_empty() {
+        for b in &work.plan.blocked {
+            writeln!(out, "  precheck: {}; fix: {}", b.what, b.fix).map_err(w)?;
+        }
+    }
+    let held: Vec<String> = work.plan.blocked.iter().map(|b| b.tenant.clone()).collect();
+    // Earwig's steps (its password at the start, its shell and capture
+    // steps) only for an Earwig this run does not leave out.
+    let active: Vec<String> = selected
+        .iter()
+        .filter(|n| !held.contains(n))
+        .cloned()
+        .collect();
     // A product with both folders never holds up the others. One whose
     // program and installer use the new folder when both are there is
     // updated as usual (its old folder is the closing check's); any other
@@ -307,23 +324,32 @@ fn run(ctx: &Ctx, out: &mut dyn Write, mut o: Opts) -> Result<i32> {
         .chain(work.adopt.iter().cloned())
         .collect();
     let mut at =
-        crate::admin::AtStart::decide(ctx, out, &m, &reg, &selected, &will_install, &o.auto)?;
+        crate::admin::AtStart::decide(ctx, out, &m, &reg, &active, &will_install, &o.auto)?;
     o.auto.start = at.start();
     if work.is_empty() {
         at.ask(ctx, out, &reg, None, false)?;
         o.auto.start = at.start();
-        crate::admin::admin_early(ctx, out, &m, &reg, &selected, &mut o.auto)?;
-        writeln!(
-            out,
-            "klug {verb}: nothing to do: every selected product is current"
-        )
-        .map_err(w)?;
+        crate::admin::admin_early(ctx, out, &m, &reg, &active, &mut o.auto)?;
+        if held.is_empty() {
+            writeln!(
+                out,
+                "klug {verb}: nothing to do: every selected product is current"
+            )
+            .map_err(w)?;
+        } else {
+            writeln!(
+                out,
+                "klug {verb}: nothing installed: {} left out by the precheck (above), every other selected product is current",
+                held.join(" ")
+            )
+            .map_err(w)?;
+        }
         ctx.run.borrow_mut().current(&selected);
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
         grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
         closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
-        earwig_step(ctx, out, &mut ph, &m, &reg, &selected, &o)?;
+        earwig_step(ctx, out, &mut ph, &m, &reg, &active, &o)?;
         return Ok(0);
     }
 
@@ -388,7 +414,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, mut o: Opts) -> Result<i32> {
     if after.plan.steps.is_empty() {
         at.ask(ctx, out, &reg, None, false)?;
         o.auto.start = at.start();
-        crate::admin::admin_early(ctx, out, &m, &reg, &selected, &mut o.auto)?;
+        crate::admin::admin_early(ctx, out, &m, &reg, &active, &mut o.auto)?;
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
         grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
@@ -406,7 +432,7 @@ fn run(ctx: &Ctx, out: &mut dyn Write, mut o: Opts) -> Result<i32> {
             &reg,
             &mut after.plan,
             verb,
-            &selected,
+            &active,
             &mut at,
             &mut o.auto,
         )?;
@@ -431,6 +457,10 @@ fn run(ctx: &Ctx, out: &mut dyn Write, mut o: Opts) -> Result<i32> {
         // a failure of this run.
         if migrate::unmoved(ctx, n).is_some() {
             unmoved.push(n.clone());
+            continue;
+        }
+        // Left out by the precheck: said there, and in the ending.
+        if held.contains(n) {
             continue;
         }
         let info = Info::gather(ctx, &reg, n, m.get(n)?)?;
@@ -460,12 +490,19 @@ fn run(ctx: &Ctx, out: &mut dyn Write, mut o: Opts) -> Result<i32> {
     }
     // 8. check
     closing_check(ctx, out, &mut ph, &m, &selected, &o)?;
-    earwig_step(ctx, out, &mut ph, &m, &reg, &selected, &o)?;
+    earwig_step(ctx, out, &mut ph, &m, &reg, &active, &o)?;
     if !unmoved.is_empty() {
         writeln!(
             out,
             "klug {verb}: done; left alone: {} (its files are still in its old folder; the ending says how to move them)",
             unmoved.join(" ")
+        )
+        .map_err(w)?;
+    } else if !held.is_empty() {
+        writeln!(
+            out,
+            "klug {verb}: done; left out by the precheck: {} (the ending says what to do)",
+            held.join(" ")
         )
         .map_err(w)?;
     } else if waiting.is_empty() {
@@ -539,11 +576,14 @@ impl Work {
             .map(|s| s.tenant.clone())
             .collect();
         for n in &fresh {
-            plan.warnings.push(format!(
+            plan.notes.push(format!(
                 "{n} is not installed and was never chosen here; left alone (`./klug setup {n}` installs it)"
             ));
         }
         plan.steps.retain(|s| !fresh.contains(&s.tenant));
+        // What a build needs and this machine lacks: left out before
+        // anything is asked or built (src/precheck.rs).
+        crate::precheck::hold_back(ctx, m, &mut plan);
         let adopt = plan
             .current
             .iter()
@@ -608,6 +648,7 @@ fn closing_check(
         p.steps.clear();
         p.current.clear();
         p.warnings.clear();
+        p.notes.clear();
         for n in &f.swap {
             p.steps.push(plan::Step {
                 tenant: n.clone(),
@@ -652,9 +693,10 @@ fn closing_check(
 
 /// The last phase when Earwig is selected and installed (macOS, Linux): its
 /// shell integration and packet capture, each when not set up yet
-/// ([`crate::admin::after_install`]). After verify and check. Packet capture
-/// was usually done right after Earwig's install ([`crate::admin::admin_early`])
-/// and is not repeated; the sudo step never asks a password here.
+/// ([`crate::admin::after_install`]). After verify and check. When this run
+/// installed Earwig, both were done right after its install
+/// ([`crate::admin::after_earwig_install`]) and are not repeated; the sudo
+/// step never asks a password here.
 fn earwig_step(
     ctx: &Ctx,
     out: &mut dyn Write,
@@ -714,7 +756,7 @@ fn apply(
         grants.as_ref(),
         &mut |out: &mut dyn Write, t: &str| {
             if t == crate::admin::TENANT {
-                crate::admin::admin_early(ctx, out, m, reg, selected, auto)?;
+                crate::admin::after_earwig_install(ctx, out, m, reg, selected, auto)?;
             }
             Ok(())
         },

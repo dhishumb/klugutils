@@ -686,10 +686,17 @@ sign_for_tcc() {
     # The daemon's signature is what the Accessibility grant belongs to.
     if [[ -n "${PREV_SIGNER:-}" && "$PREV_SIGNER" != "$cert" ]]; then
         echo
-        warn "tatamid is now signed by '$cert' (it was '$PREV_SIGNER'). macOS ties the"
-        warn "Accessibility grant to the signature, so it has forgotten tatami's. That is"
-        warn "expected, once per Mac: tick tatamid again in System Settings → Privacy &"
-        warn "Security → Accessibility (opened for you once the daemon is up)."
+        if [[ -n "${KLUG:-}" ]]; then
+            # klug checks every grant after its installers and walks this
+            # one through (`klug privacy fix`), as for "NOT granted" below.
+            info "tatamid is now signed by '$cert' (it was '$PREV_SIGNER'); macOS ties the Accessibility"
+            info "grant to the signature, so klug checks it at the end of this run and walks you through it"
+        else
+            warn "tatamid is now signed by '$cert' (it was '$PREV_SIGNER'). macOS ties the"
+            warn "Accessibility grant to the signature, so it has forgotten tatami's. That is"
+            warn "expected, once per Mac: tick tatamid again in System Settings → Privacy &"
+            warn "Security → Accessibility (opened for you once the daemon is up)."
+        fi
         echo
     fi
 }
@@ -799,9 +806,16 @@ sign_app() {
     ok "signed Tatami.app with '$cert'"
     if [[ -n "${PREV_SIGNER:-}" && "$PREV_SIGNER" != "$cert" ]]; then
         echo
-        warn "Tatami is now signed by '$cert' (tatamid was '$PREV_SIGNER'). macOS ties the"
-        warn "Accessibility grant to the signature, so it has forgotten tatami's: switch Tatami"
-        warn "on again in System Settings → Privacy & Security → Accessibility."
+        if [[ -n "${KLUG:-}" ]]; then
+            # klug checks every grant after its installers and walks this
+            # one through (`klug privacy fix`).
+            info "Tatami is now signed by '$cert' (tatamid was '$PREV_SIGNER'); macOS ties the Accessibility"
+            info "grant to the signature, so klug checks it at the end of this run and walks you through it"
+        else
+            warn "Tatami is now signed by '$cert' (tatamid was '$PREV_SIGNER'). macOS ties the"
+            warn "Accessibility grant to the signature, so it has forgotten tatami's: switch Tatami"
+            warn "on again in System Settings → Privacy & Security → Accessibility."
+        fi
         echo
     fi
 }
@@ -1006,7 +1020,15 @@ hot_swap_daemon() {
                         ok "hot-swapped the running daemon to tatamid ${line#ok } (pid $pid → $(pgrep -u "$(id -u)" -x tatamid | tail -1), no window moved)"
                     fi
                     return 0 ;;
-                *)   warn "hot swap failed: ${line#failed }"; return 1 ;;
+                *)
+                    # The caller restarts it through launchd next (or says
+                    # why it cannot): under klug that is the news, not this.
+                    if [[ -n "${KLUG:-}" ]]; then
+                        info "hot swap failed (${line#failed }); restarting it instead"
+                    else
+                        warn "hot swap failed: ${line#failed }"
+                    fi
+                    return 1 ;;
             esac
         fi
         sleep 0.25
@@ -1041,7 +1063,10 @@ restart_daemon() {
     if [[ -n "${TATAMI_NO_RELAUNCH:-}" ]]; then return; fi
     if ! daemon_running; then return; fi
     orphan="$(orphan_pid)"
-    if [[ -n "$orphan" ]]; then
+    if [[ -n "$orphan" && -n "${KLUG:-}" ]]; then
+        # Put right in the next lines: news, not a warning, under klug.
+        info "tatamid (pid $orphan) runs outside launchd, so its own Accessibility grant does not apply; moving it under launchd"
+    elif [[ -n "$orphan" ]]; then
         warn "tatamid (pid $orphan) runs outside launchd (launchctl calls $LABEL \"not running\"):"
         warn "a terminal started it, or a hot swap before 1.6.1 did, so macOS checks its Accessibility"
         warn "against that terminal and tatamid's own grant does not apply. Moving it under launchd."
@@ -1276,7 +1301,7 @@ write_config_example() {
     # TATAMI_CONFIG naming a config.example.toml (or a link to it) is the
     # user's config: never replaced.
     if [[ "$ex" == "$config" || "$ex" -ef "$config" ]]; then
-        warn "$ex is the config itself; no example written"
+        info "$ex is the config itself; no example written"
         return 0
     fi
     if ! { (umask 077 && "$cli" config-template --example >"$tmp"); } 2>/dev/null; then

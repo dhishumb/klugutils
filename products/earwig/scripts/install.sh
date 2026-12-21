@@ -22,8 +22,9 @@
 #        from; it runs the new build once you start it again;
 #     5. say where things stand: the shell integration block, if you
 #        installed one, and whether it and the code file it loads are this
-#        earwig's (`earwig install --shell-only` refreshes them; klug runs
-#        it right after this script; the installer never edits them), and
+#        earwig's (`earwig install --shell-only` refreshes them; the
+#        installer never edits them; under klug, KLUG=1, nothing is said:
+#        klug's step right after this script refreshes them and says so), and
 #        packet capture (the one step that needs an administrator: klug
 #        setup/update run it after this script at a terminal, `./klug
 #        admin earwig` by hand; never run from here).
@@ -277,7 +278,11 @@ ACTIVE=0
 
 # --- 5. where things stand ------------------------------------------------------
 status="$("$BIN" install --status --json </dev/null 2>/dev/null || true)"
-if grep -Eq '"installed": *true' <<<"$status"; then
+# Under klug (KLUG=1) the shell integration is klug's step right after this
+# script: it refreshes a block that is not this earwig's and says what it
+# did, or why not. Nothing is said about it here, so a refresh klug is
+# about to do is never announced as a problem first.
+if [[ "${KLUG:-}" != "1" ]] && grep -Eq '"installed": *true' <<<"$status"; then
     if grep -Eq '"current": *false' <<<"$status"; then
         warn "your shell integration is another earwig's, or an older one's:"
         warn "    earwig install --shell-only   (refreshes it; klug runs it after this; the installer never edits your shell files)"

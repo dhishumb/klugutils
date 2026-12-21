@@ -24,6 +24,13 @@ pub struct Plan {
     /// Tenants looked at and left alone, with why.
     pub current: Vec<(String, String)>,
     pub warnings: Vec<String>,
+    /// Plain facts about the plan, nothing wrong and nothing to do (a
+    /// product klug.toml selects by default that this machine never
+    /// chose): shown as `note:`, never as a warning.
+    pub notes: Vec<String>,
+    /// Left out by the precheck (src/precheck.rs): what its build needs
+    /// and this machine lacks, before anything is built.
+    pub blocked: Vec<crate::precheck::Short>,
     /// Left alone: its files are still in its old folder and
     /// `<root>/data/<t>` is not there (moving them ended with the
     /// `last-migrate` tag; src/migrate.rs). (name, the old folders)

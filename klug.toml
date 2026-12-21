@@ -64,6 +64,15 @@
 #   default_selected  false: selected only where named (`./klug setup <t>`,
 #              `klug select <t>`); true (the default): on its platforms on a
 #              machine that never chose
+#   needs      what its build or its run needs of the system, per OS:
+#              { os, what, pkg_config, commands, files, pacman, apt, dnf };
+#              there when `pkg-config --exists`, a command on the
+#              installers' PATH or a file says so. Looked at by the
+#              precheck (setup, update and install, before anything is asked
+#              or built; tools/klug/src/precheck.rs) with the Rust its
+#              Cargo.toml's `rust-version` asks for: a product that falls
+#              short is left out of the run with the install command, the
+#              others go on. klug never installs a package
 #
 # The installers build in products/<t>/target and read target/release/<bin>
 # from there (ermine's xtask reads <root>/target too), so klug does not set
@@ -303,3 +312,9 @@ system = [
 ]
 platforms = ["macos", "linux"]                   # linux: /proc, packet capture through the helper, logs from files; no sample/heap/leaks, unified log or interposer; products/earwig/README.md
 default_selected = false                         # installed only where named: `./klug setup earwig`
+# Linux: the build links libpcap (its headers); packet capture's helper is
+# made with setcap (libcap), by `earwig install`'s script.
+needs = [
+    { os = "linux", what = "libpcap's headers (the build links it)", pkg_config = "libpcap", files = ["/usr/include/pcap.h", "/usr/include/pcap/pcap.h"], pacman = "libpcap", apt = "libpcap-dev", dnf = "libpcap-devel" },
+    { os = "linux", what = "setcap (libcap; packet capture's helper)", commands = ["setcap"], files = ["/usr/bin/setcap", "/usr/sbin/setcap", "/sbin/setcap"], pacman = "libcap", apt = "libcap2-bin", dnf = "libcap" },
+]

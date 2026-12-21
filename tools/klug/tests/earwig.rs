@@ -585,8 +585,8 @@ fn setup_at_a_terminal_installs_the_shell_block_and_sets_up_capture_without_a_qu
         out.contains("earwig: packet capture is set up; log out and back in for it to apply"),
         "{out}"
     );
-    // Capture right after Earwig's install, before status and verify; the
-    // shell step in the last phase; and the run ends well.
+    // Capture right after Earwig's install, then the shell step, both
+    // before status and verify; and the run ends well.
     let capture = out.find(STATEMENT[0]).unwrap();
     assert!(out.find("ok: earwig 0.2.0").unwrap() < capture, "{out}");
     assert!(capture < out.find(". status").unwrap(), "{out}");
@@ -787,6 +787,15 @@ fn a_failing_shell_step_is_one_line_and_the_run_carries_on() {
     assert!(
         out.contains(&format!(
             "earwig: shell integration not installed (earwig: {}/.zshrc: Permission denied); Earwig itself is installed. `~/bin/earwig install --shell-only` tries again",
+            f.home().display()
+        )),
+        "{out}"
+    );
+    // The ending names it too: the step runs mid-run, right after Earwig's
+    // install, and its line may be far above.
+    assert!(
+        out.contains(&format!(
+            "needs you: earwig shell integration: not installed (earwig: {}/.zshrc: Permission denied); `~/bin/earwig install --shell-only` tries again",
             f.home().display()
         )),
         "{out}"
@@ -1612,11 +1621,18 @@ fn earwig_goes_first_only_when_its_step_will_run() {
     assert_eq!(ran_order(&f), "earwig\nb\n");
     let on = out.find("earwig: packet capture is on").unwrap();
     assert!(on < out.find("==> [2/2] b").unwrap(), "{out}");
-    // The last phase does only the shell integration.
-    let last = out
-        .find("earwig: shell integration and packet capture")
-        .unwrap();
-    assert!(!out[last..].contains("packet capture is on"), "{out}");
+    // The shell integration right after it, also before b is built; so
+    // the last phase has nothing left and is not shown.
+    let shell = out.find("earwig: added the earwig block").unwrap();
+    assert!(
+        on < shell && shell < out.find("==> [2/2] b").unwrap(),
+        "{out}"
+    );
+    assert!(
+        !out.contains("earwig: shell integration and packet capture"),
+        "{out}"
+    );
+    assert_eq!(out.matches("packet capture is on").count(), 1, "{out}");
 
     // No step this run (--no-admin, no terminal): the usual order.
     for (args, terminal) in [
@@ -1632,4 +1648,406 @@ fn earwig_goes_first_only_when_its_step_will_run() {
         assert!(!out.contains("earwig goes first"), "{out}");
         assert_eq!(ran_order(&f), "b\nearwig\n", "{out}");
     }
+}
+
+// ------------------------------------------- Earwig's own installer, under klug
+
+/// Earwig's real installer (products/earwig/scripts/install.sh).
+const EARWIG_INSTALL_SH: &str = include_str!("../../../products/earwig/scripts/install.sh");
+
+/// The two lines Earwig's installer warns with, run by hand, when the shell
+/// integration block is not this earwig's.
+const STALE_WARNING: [&str; 2] = [
+    "⚠ your shell integration is another earwig's, or an older one's:",
+    "⚠     earwig install --shell-only   (refreshes it; klug runs it after this; the installer never edits your shell files)",
+];
+
+/// A fake earwig `version`, for the real installer: `--version`,
+/// `shell-init zsh` (its check of the staged build), and the shell block as
+/// ~/shell-block holding the version that wrote it (current only when it
+/// is this one's). Capture is set up, so no administrator step is due.
+fn versioned_earwig(version: &str) -> String {
+    r##"#!/bin/sh
+echo "$*" >> "$HOME/earwig-calls"
+there=false; cur=false
+if [ -f "$HOME/shell-block" ]; then there=true; fi
+if [ "$(cat "$HOME/shell-block" 2>/dev/null)" = "VER" ]; then cur=true; fi
+case "$*" in
+    "--version") echo "earwig VER" ;;
+    "shell-init zsh") echo "# earwig shell integration (zsh)" ;;
+    "install --status --json")
+        printf '{"schema": 1, "install": {"state": "ready", "summary": "set up", "facts": {}}, "shell": [{"shell": "zsh", "installed": %s, "current": %s}]}\n' "$there" "$cur" ;;
+    "install --shell-only --status --json")
+        printf '{"schema": 1, "installed": %s, "shell": [{"shell": "zsh", "installed": %s, "current": %s}]}\n' "$cur" "$there" "$cur"
+        [ "$cur" = true ] ;;
+    "install --shell-only")
+        echo VER > "$HOME/shell-block"
+        if [ "$there" = true ]; then echo "earwig: updated the earwig block in $HOME/.zshrc"
+        else echo "earwig: added the earwig block to $HOME/.zshrc"; fi ;;
+    *) echo "fake earwig: unexpected $*" >&2; exit 9 ;;
+esac
+"##
+    .replace("VER", version)
+}
+
+/// The installer's knobs for a run in the fixture's HOME: the fake build
+/// `version`, no signing, and a PATH that finds the installed earwig first
+/// (nothing of the real home).
+fn installer_vars(f: &Fixture, version: &str) -> Vec<(String, String)> {
+    let home = f.home().display().to_string();
+    vec![
+        ("EARWIG_BIN".into(), format!("{home}/earwig-{version}")),
+        ("BIN_DIR".into(), format!("{home}/bin")),
+        ("EARWIG_SKIP_CODESIGN".into(), "1".into()),
+        (
+            "PATH".into(),
+            format!("{home}/bin:/usr/bin:/bin:/usr/sbin:/sbin"),
+        ),
+    ]
+}
+
+/// The fixture with Earwig's real installer at 0.1.0, and fake earwig
+/// builds 0.1.0 and 0.2.0 for it to install.
+fn real_installer_fixture() -> Fixture {
+    let mut f = Fixture::with_installer(
+        &MANIFEST.replace("tag = \"v0.2.0\"", "tag = \"v0.1.0\""),
+        &[("b", "2.0.0"), ("earwig", "0.1.0")],
+        INSTALLER,
+    );
+    executable(
+        &f.product("earwig").join("scripts/install.sh"),
+        EARWIG_INSTALL_SH,
+    );
+    write(
+        &f.product("earwig").join("Cargo.toml"),
+        "[package]\nname = \"earwig\"\nversion = \"0.1.0\"\n",
+    );
+    f.commit("earwig's own installer");
+    for v in ["0.1.0", "0.2.0"] {
+        executable(&f.home().join(format!("earwig-{v}")), &versioned_earwig(v));
+    }
+    let sudo = f.root.join("fake-sudo");
+    executable(&sudo, FAKE_SUDO);
+    f.set_env(klug::admin::SUDO_ENV, sudo.to_str().unwrap());
+    for (k, v) in installer_vars(&f, "0.1.0") {
+        f.set_env(&k, &v);
+    }
+    f
+}
+
+/// Earwig 0.2.0 in the checkout, its build the fake 0.2.0.
+fn earwig_020(f: &mut Fixture) {
+    write(&f.product("earwig").join("VERSION"), "0.2.0");
+    write(
+        &f.product("earwig").join("Cargo.toml"),
+        "[package]\nname = \"earwig\"\nversion = \"0.2.0\"\n",
+    );
+    let toml = std::fs::read_to_string(f.ctx.repo.join("klug.toml"))
+        .unwrap()
+        .replace("tag = \"v0.1.0\"", "tag = \"v0.2.0\"");
+    f.manifest(&toml);
+    f.commit("earwig 0.2.0");
+    let bin = installer_vars(f, "0.2.0").remove(0).1;
+    f.clear_env("EARWIG_BIN");
+    f.set_env("EARWIG_BIN", &bin);
+}
+
+/// What Earwig's installer printed in the newest run that ran it (its log
+/// holds what a terminal shows of it).
+fn last_earwig_log(f: &Fixture) -> String {
+    let logs = f.ctx.klug_home.join("logs");
+    let newest = std::fs::read_dir(&logs)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u64>().ok())
+        .filter(|n| logs.join(n.to_string()).join("earwig.log").exists())
+        .max()
+        .expect("a run with Earwig's log");
+    read(&logs.join(newest.to_string()).join("earwig.log"))
+}
+
+fn shell_block(f: &Fixture) -> String {
+    read(&f.home().join("shell-block")).trim().to_string()
+}
+
+/// The owner's update of 2026-12-21 (Earwig 0.8.0 -> 0.9.0): the installer
+/// warned that the shell integration was an older earwig's, then klug
+/// refreshed it. Now the installer says nothing of it under klug, klug
+/// refreshes it right after Earwig's install, and the run ends with it
+/// current.
+#[test]
+fn an_update_that_upgrades_earwig_refreshes_its_older_shell_block_without_a_warning() {
+    let mut f = real_installer_fixture();
+    let out = f.ok(&["setup", "earwig", "--no-pull"]);
+    assert_eq!(shell_block(&f), "0.1.0", "{out}");
+    earwig_020(&mut f);
+    let out = f.ok(&["update", "--no-pull"]);
+    let log = last_earwig_log(&f);
+    assert!(log.contains("installed "), "{log}");
+    assert!(!log.contains("your shell integration"), "{log}");
+    assert!(!log.contains('⚠'), "{log}");
+    assert!(!out.contains("your shell integration"), "{out}");
+    // Refreshed right after Earwig's install, before the run's status.
+    let refreshed = format!(
+        "  earwig: updated the earwig block in {}/.zshrc",
+        f.home().display()
+    );
+    let at = out.find(&refreshed).unwrap_or_else(|| panic!("{out}"));
+    assert!(out.find("ok: earwig 0.2.0").unwrap() < at, "{out}");
+    assert!(at < out.find(". status").unwrap(), "{out}");
+    assert_eq!(out.matches("updated the earwig block").count(), 1, "{out}");
+    // Not again in the last phase, and nothing left for the owner.
+    assert!(!out.contains("shell integration: already set up"), "{out}");
+    assert!(!out.contains("needs you: earwig"), "{out}");
+    assert_eq!(shell_block(&f), "0.2.0");
+    assert_eq!(called(&f, "install --shell-only"), 2);
+}
+
+/// Run by hand, outside klug, Earwig's installer still warns of a block
+/// from an older earwig, word for word (and under KLUG=1 it does not).
+#[test]
+fn earwigs_installer_run_by_hand_still_warns_of_an_older_shell_block() {
+    let f = real_installer_fixture();
+    write(&f.home().join("shell-block"), "0.0.9\n");
+    let run = |klug: bool| {
+        let mut c = std::process::Command::new(f.product("earwig").join("scripts/install.sh"));
+        c.arg("--upgrade")
+            .current_dir(f.product("earwig"))
+            .env_remove("KLUG")
+            .env_remove("KLUG_SCRATCH")
+            .env("HOME", f.home())
+            .env("KLUG_HOME", &f.ctx.klug_home)
+            .envs(installer_vars(&f, "0.1.0"));
+        if klug {
+            c.env("KLUG", "1");
+        }
+        let o = c.output().unwrap();
+        assert!(o.status.success(), "{o:?}");
+        // Its colours off, as a photo of the terminal reads.
+        String::from_utf8_lossy(&o.stderr)
+            .replace("\u{1b}[33m", "")
+            .replace("\u{1b}[0m", "")
+    };
+    let by_hand = run(false);
+    assert!(by_hand.contains(&STALE_WARNING.join("\n")), "{by_hand}");
+    let under_klug = run(true);
+    assert!(
+        !under_klug.contains("your shell integration"),
+        "{under_klug}"
+    );
+    // The installer never edits the block itself.
+    assert_eq!(shell_block(&f), "0.0.9");
+}
+
+/// The shell integration left out on this machine, and a block from an
+/// older earwig there: klug does not touch it, so the run says so and the
+/// ending names it.
+#[test]
+fn an_older_shell_block_left_out_with_no_shell_is_named_in_the_ending() {
+    let mut f = real_installer_fixture();
+    write(&f.home().join("shell-block"), "0.0.9\n");
+    f.ok(&["setup", "earwig", "--no-pull", "--no-shell"]);
+    earwig_020(&mut f);
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(!last_earwig_log(&f).contains("your shell integration"));
+    assert!(
+        out.contains("  earwig: the shell integration block is another earwig's, or an older one's, and left out on this machine (--no-shell): `~/bin/earwig install --shell-only` refreshes it, `~/bin/earwig uninstall --shell-only` removes it"),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "needs you: earwig shell integration: an older block, left out here (--no-shell)"
+        ),
+        "{out}"
+    );
+    assert_eq!(called(&f, "install --shell-only"), 0);
+    assert_eq!(shell_block(&f), "0.0.9");
+}
+
+// ---------------------------------------------------------------- the precheck
+
+/// A fake Rust toolchain at `version` first on the installers' PATH (with
+/// rustup's proxy beside it when `rustup`): cargo and rustc note each call
+/// in ~/rust-calls. Returns its folder.
+fn fake_rust(f: &mut Fixture, version: &str, rustup: bool) -> PathBuf {
+    let bin = f.root.join("rustbin");
+    for tool in ["cargo", "rustc"] {
+        executable(
+            &bin.join(tool),
+            &format!(
+                "#!/bin/sh\necho \"{tool} $*\" >> \"$HOME/rust-calls\"\necho '{tool} {version} (abc 2026-11-26)'\n"
+            ),
+        );
+    }
+    if rustup {
+        executable(&bin.join("rustup"), "#!/bin/sh\nexit 0\n");
+    }
+    // A pkg-config that knows no package, ahead of any real one.
+    executable(
+        &bin.join("pkg-config"),
+        "#!/bin/sh\necho \"pkg-config $*\" >> \"$HOME/rust-calls\"\nexit 1\n",
+    );
+    f.clear_env("PATH");
+    f.set_env("PATH", &format!("{}:/usr/bin:/bin", bin.display()));
+    bin
+}
+
+/// Earwig's checkout declares the Rust it needs, as products/earwig does.
+fn earwig_needs_rust(f: &Fixture, version: &str) {
+    write(
+        &f.product("earwig").join("Cargo.toml"),
+        &format!(
+            "[workspace]\nmembers = [\"crates/*\"]\n\n[workspace.package]\nversion = \"0.2.0\"\nrust-version = \"{version}\"\n"
+        ),
+    );
+    f.commit("earwig declares its rust-version");
+}
+
+/// The owner's Linux box (2026-12-21): `./klug setup earwig` built for a
+/// while, then cargo refused (`earwig@0.9.0 requires rustc 1.100`, the box
+/// had rustup's 1.99.1). Now the plan phase says so before any password or
+/// build, leaves Earwig out, and the rest installs.
+#[test]
+fn a_too_old_rustc_leaves_earwig_out_at_the_start_and_the_rest_installs() {
+    let mut f = fixture();
+    earwig_needs_rust(&f, "1.100");
+    let bin = fake_rust(&mut f, "1.99.1", true);
+    // Capture off at a terminal: without the precheck, the start asks.
+    f.terminal(true);
+    after_admin(&f, "ready");
+    let (code, out) = f.klug(&["setup", "b", "earwig", "--no-pull"]);
+    assert_eq!(code, 0, "{out}");
+    let block = [
+        "  ⚠ precheck: earwig left out of this run, before anything is built; the others go on:"
+            .to_string(),
+        format!(
+            "    earwig: needs rustc 1.100 or newer; the build here would use {}/rustc 1.99.1",
+            bin.display()
+        ),
+        "      fix: rustup update stable".to_string(),
+    ]
+    .join("\n");
+    let at = out.find(&block).unwrap_or_else(|| panic!("{out}"));
+    assert!(out.find("== 2. the plan").unwrap() < at, "{out}");
+    assert!(at < out.find(". install and upgrade").unwrap(), "{out}");
+    // No password, no sudo, no build of Earwig; b installed.
+    assert!(!out.contains(START), "{out}");
+    assert_eq!(sudo_calls(&f), "");
+    assert!(!f.ran("earwig"), "{out}");
+    assert!(f.ran("b"), "{out}");
+    let calls = read(&f.home().join("rust-calls"));
+    assert!(!calls.contains("cargo"), "{calls}");
+    // The ending repeats the one thing to do.
+    let end = &out[out.find(": the end").unwrap()..];
+    assert!(end.contains("earwig   not run: the precheck"), "{end}");
+    assert!(
+        end.contains("needs you: earwig: needs rustc 1.100 or newer; the build here would use"),
+        "{end}"
+    );
+    assert_eq!(end.matches("needs rustc 1.100").count(), 1, "{end}");
+    assert!(end.contains("next: rustup update stable"), "{end}");
+    // `klug check` says the same.
+    let (code, check) = f.klug(&["check"]);
+    assert_eq!(code, 1, "{check}");
+    assert!(
+        check.contains("earwig: needs rustc 1.100 or newer"),
+        "{check}"
+    );
+    assert!(check.contains("fix: rustup update stable"), "{check}");
+    // `klug install` runs the same precheck.
+    let (code, out) = f.klug(&["install", "earwig"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("⚠ precheck: earwig left out"), "{out}");
+    assert!(!f.ran("earwig") && !out.contains(START), "{out}");
+
+    // A distribution's rustc (no rustup beside it): its own fix.
+    let _ = std::fs::remove_file(bin.join("rustup"));
+    let (_, out) = f.klug(&["update", "--no-pull"]);
+    assert!(
+        out.contains("is the system's, not rustup's: `brew upgrade rust` if that brings 1.100, else install rustup (https://rustup.rs) and put ~/.cargo/bin first on PATH"),
+        "{out}"
+    );
+
+    // Updated: nothing more is said, and Earwig installs.
+    fake_rust(&mut f, "1.100.0", true);
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(!out.contains("precheck"), "{out}");
+    assert!(f.ran("earwig"), "{out}");
+    assert!(!out.contains("needs you: earwig: needs rustc"), "{out}");
+}
+
+/// Earwig's Linux build needs libpcap's headers and its capture helper
+/// setcap; the owner had to know to `pacman -S` them. Now the precheck
+/// names the packages for this machine's package manager, before any
+/// password or build.
+#[test]
+fn on_linux_missing_libpcap_leaves_earwig_out_with_the_install_command() {
+    let mut f = linux_fixture();
+    let needs = r#"default_selected = false
+needs = [
+    { os = "linux", what = "libpcap's headers (the build links it)", pkg_config = "libpcap", files = ["~/sys/pcap.h"], pacman = "libpcap", apt = "libpcap-dev", dnf = "libpcap-devel" },
+    { os = "linux", what = "setcap (libcap; packet capture's helper)", commands = ["klug-test-setcap"], files = ["~/sys/setcap"], pacman = "libcap", apt = "libcap2-bin", dnf = "libcap" },
+    { os = "macos", what = "nothing on Linux", files = ["~/never-there"] },
+]"#;
+    let toml = std::fs::read_to_string(f.ctx.repo.join("klug.toml"))
+        .unwrap()
+        .replace("default_selected = false", needs);
+    f.manifest(&toml);
+    f.commit("earwig's needs");
+    fake_rust(&mut f, "1.100.0", true);
+    let release = f.home().join("os-release");
+    write(&release, "NAME=\"Arch Linux\"\nID=arch\n");
+    f.set_env(klug::precheck::OS_RELEASE_ENV, release.to_str().unwrap());
+    f.terminal(true);
+    let (code, out) = f.klug(&["setup", "b", "earwig", "--no-pull"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("    earwig: missing on this machine: libpcap's headers (the build links it), setcap (libcap; packet capture's helper)\n      fix: sudo pacman -S --needed libpcap libcap"),
+        "{out}"
+    );
+    assert!(!out.contains("nothing on Linux"), "{out}");
+    assert!(!out.contains(START), "{out}");
+    assert_eq!(sudo_calls(&f), "");
+    assert!(!f.ran("earwig") && f.ran("b"), "{out}");
+    assert!(
+        out.contains("next: sudo pacman -S --needed libpcap libcap"),
+        "{out}"
+    );
+    // Debian's names on Ubuntu.
+    write(&release, "ID=ubuntu\nID_LIKE=debian\n");
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(
+        out.contains("fix: sudo apt install libpcap-dev libcap2-bin"),
+        "{out}"
+    );
+    // One there, one missing: only the missing one.
+    write(&f.home().join("sys/pcap.h"), "");
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(
+        out.contains("earwig: missing on this machine: setcap (libcap; packet capture's helper)\n      fix: sudo apt install libcap2-bin"),
+        "{out}"
+    );
+    // Both there: no extra output, Earwig installs.
+    write(&f.home().join("sys/setcap"), "");
+    let out = f.ok(&["update", "--no-pull"]);
+    assert!(
+        !out.contains("precheck") && !out.contains("missing on"),
+        "{out}"
+    );
+    assert!(f.ran("earwig"), "{out}");
+}
+
+/// Everything there: the precheck says nothing at all.
+#[test]
+fn with_everything_there_the_precheck_says_nothing() {
+    let mut f = fixture();
+    earwig_needs_rust(&f, "1.100");
+    fake_rust(&mut f, "1.100.0", true);
+    let out = f.ok(&["setup", "b", "earwig", "--no-pull"]);
+    assert!(!out.contains("precheck"), "{out}");
+    assert!(!out.contains('⚠'), "{out}");
+    assert!(f.ran("earwig") && f.ran("b"), "{out}");
+    // Only rustc was asked, in Earwig's folder; cargo never ran.
+    let calls = read(&f.home().join("rust-calls"));
+    assert!(calls.lines().all(|l| l == "rustc --version"), "{calls}");
 }

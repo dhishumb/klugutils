@@ -321,6 +321,17 @@ pub fn gather(ctx: &Ctx, m: &Manifest, reg: &Registry, names: &[String]) -> Vec<
         }
         folder(ctx, reg, &mut c, n, t, procs.as_deref(), &app_dir);
         pin(&mut c, n, t);
+        // Its next build is due: what that build needs and this machine
+        // lacks, as setup and update's precheck says it (one function).
+        if c.installed.as_deref() != Some(t.pin()) {
+            for s in crate::precheck::product(ctx, n, t) {
+                c.findings.push(Finding {
+                    what: s.what,
+                    fix: s.fix,
+                    repair: Repair::None,
+                });
+            }
+        }
         v.push(c);
     }
     if let Some(c) = recovery_pub(ctx) {

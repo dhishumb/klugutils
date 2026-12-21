@@ -34,7 +34,11 @@
 //! 1. the shell integration (`earwig install --shell-only`, no sudo), only
 //!    when `earwig install --shell-only --status --json` says it is not
 //!    there or not current, so an rc file already right is never
-//!    rewritten;
+//!    rewritten. When the run installed Earwig, right after its install
+//!    ([`after_earwig_install`]): Earwig's installer, under klug (`KLUG=1`),
+//!    says nothing of a block from an older earwig, since this step
+//!    refreshes it before anything checks. What it could not do (or a stale
+//!    block left out with `--no-shell`) is a `needs you` line of the ending;
 //! 2. packet capture, only when the status says it is off, partly set up
 //!    or set up by an older Earwig: a short statement of what changes, then
 //!    the script through `sudo -n` with the password sudo took at the start
@@ -574,6 +578,9 @@ pub struct Auto {
     pub retry: bool,
     /// What the start of this run settled ([`AtStart`]).
     pub start: Start,
+    /// The shell integration step ran right after Earwig's install in this
+    /// run ([`after_earwig_install`]); the last phase says no more of it.
+    pub shell_done: bool,
 }
 
 /// What the start of a run settled about the administrator password.
@@ -654,6 +661,7 @@ impl Auto {
             shell,
             retry: admin == Some(true) || named.iter().any(|n| n == TENANT),
             start: Start::NotAsked,
+            shell_done: false,
         })
     }
 }
@@ -743,6 +751,10 @@ pub fn after_install_applies(
     if after_install_bin(ctx, m, tenants).is_none() {
         return Ok(false);
     }
+    // Both done right after Earwig's install: nothing left to say.
+    if auto.shell_done && auto.start == Start::Done {
+        return Ok(false);
+    }
     let left_out = |key| Ok::<_, String>(machine_value(reg, key)?.as_deref() == Some("no"));
     let quiet = auto.admin.is_none()
         && auto.shell.is_none()
@@ -775,12 +787,68 @@ pub fn after_install(
     }
     let shell_on = machine_value(reg, AUTO_SHELL_KEY)?.as_deref() != Some("no");
     let admin_on = machine_value(reg, AUTO_ADMIN_KEY)?.as_deref() != Some("no");
-    shell_step(ctx, out, &bin, shell_on, auto.shell == Some(false))?;
+    if !auto.shell_done {
+        shell_step(ctx, out, &bin, shell_on, auto.shell == Some(false))?;
+    }
     admin_step(ctx, out, m, reg, &bin, admin_on, auto)
 }
 
+/// Right after Earwig's own install in this run (the `after_ok` of
+/// [`crate::install::execute`]): [`admin_early`], then the shell
+/// integration at once, not in the last phase. Earwig's installer, under
+/// klug, says nothing of a block from an older earwig and leaves it to this
+/// step, so it is refreshed (or what stops it said, and named in the
+/// ending) before anything else runs or checks, even when a later product
+/// fails and the last phase never comes.
+pub fn after_earwig_install(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    m: &Manifest,
+    reg: &crate::registry::Registry,
+    tenants: &[String],
+    auto: &mut Auto,
+) -> Result<()> {
+    admin_early(ctx, out, m, reg, tenants, auto)?;
+    let Some(bin) = after_install_bin(ctx, m, tenants) else {
+        return Ok(());
+    };
+    if let Some(on) = auto.shell {
+        reg.set_machine(AUTO_SHELL_KEY, if on { "yes" } else { "no" })?;
+    }
+    let on = machine_value(reg, AUTO_SHELL_KEY)?.as_deref() != Some("no");
+    shell_step(ctx, out, &bin, on, auto.shell == Some(false))?;
+    auto.shell_done = true;
+    Ok(())
+}
+
+/// `earwig install --shell-only --status --json`: (every block there and
+/// current, some block there but not this earwig's).
+fn shell_status(ctx: &Ctx, bin: &Path) -> (bool, bool) {
+    let v = match stdout_of(
+        ctx,
+        bin,
+        &["install", "--shell-only", "--status", "--json"],
+        ASK_LIMIT,
+    ) {
+        Ok((_, text)) => serde_json::from_str::<serde_json::Value>(text.trim()).ok(),
+        Err(_) => None,
+    };
+    let Some(v) = v else {
+        return (false, false);
+    };
+    let current = v["installed"].as_bool().unwrap_or(false);
+    let stale = v["shell"].as_array().is_some_and(|a| {
+        a.iter().any(|s| {
+            s["installed"].as_bool() == Some(true) && s["current"].as_bool() == Some(false)
+        })
+    });
+    (current, stale)
+}
+
 /// `earwig install --shell-only`, unless its status says the block and its
-/// code file are there and current.
+/// code file are there and current. What it could not do is also a `needs
+/// you` line of the ending: the step may run mid-run, right after Earwig's
+/// install.
 fn shell_step(
     ctx: &Ctx,
     out: &mut dyn Write,
@@ -797,20 +865,21 @@ fn shell_step(
             )
             .map_err(w)?;
         }
+        // Left out, yet a block is there and not this earwig's: klug does
+        // not touch it, so it is the owner's to refresh or remove.
+        if shell_status(ctx, bin).1 {
+            writeln!(
+                out,
+                "  earwig: the shell integration block is another earwig's, or an older one's, and left out on this machine (--no-shell): `{shown} install --shell-only` refreshes it, `{shown} uninstall --shell-only` removes it"
+            )
+            .map_err(w)?;
+            ctx.run.borrow_mut().need(&format!(
+                "earwig shell integration: an older block, left out here (--no-shell): `{shown} install --shell-only` refreshes it, `{shown} uninstall --shell-only` removes it"
+            ));
+        }
         return Ok(());
     }
-    let current = match stdout_of(
-        ctx,
-        bin,
-        &["install", "--shell-only", "--status", "--json"],
-        ASK_LIMIT,
-    ) {
-        Ok((_, text)) => serde_json::from_str::<serde_json::Value>(text.trim())
-            .ok()
-            .and_then(|v| v["installed"].as_bool())
-            .unwrap_or(false),
-        Err(_) => false,
-    };
+    let (current, _) = shell_status(ctx, bin);
     if current {
         writeln!(out, "  earwig: shell integration: already set up").map_err(w)?;
         return Ok(());
@@ -836,6 +905,9 @@ fn shell_step(
                 "  earwig: shell integration not installed ({why}); Earwig itself is installed. `{shown} install --shell-only` tries again"
             )
             .map_err(w)?;
+            ctx.run.borrow_mut().need(&format!(
+                "earwig shell integration: not installed ({why}); `{shown} install --shell-only` tries again"
+            ));
         }
     }
     Ok(())

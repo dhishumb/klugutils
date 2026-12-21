@@ -19,6 +19,7 @@ pub mod manifest;
 pub mod migrate;
 pub mod plan;
 pub mod plyrestart;
+pub mod precheck;
 pub mod privacy;
 pub mod probe;
 pub mod registry;
@@ -263,7 +264,11 @@ usage: klug <command> [args]
                            every time after: on main with nothing uncommitted under
                            products/ or tools/, `git pull --ff-only` (offline: carries
                            on with what is here; diverged: stops; when klug's own
-                           source came in, the new klug carries on); then, for every
+                           source came in, the new klug carries on); then the
+                           precheck: a product whose build needs a newer rustc (its
+                           Cargo.toml's rust-version) or a system package (klug.toml
+                           `needs`) is left out, before any password or build, with
+                           the command that fixes it; the others go on; then, for every
                            selected tenant: installs one chosen here but missing, upgrades one whose
                            code or pin changed, adopts one installed outside klug at
                            its pin (one whose files are still in its old folder is
@@ -284,7 +289,8 @@ usage: klug <command> [args]
                            folder), what runs is the installed build (its own answer,
                            or Linux's `(deleted)`; `cannot tell` where nothing says),
                            no old folder beside <root>/data/<t>, the installed version
-                           is the pin. One line per product, each finding with a
+                           is the pin, and when its next build is due, what that build
+                           needs (the precheck). One line per product, each finding with a
                            `fix:` line. Read-only; exit 0 clean, 1 with findings.
                            As setup's and update's last phase it repairs: a leftover
                            old folder (of a product klug moved) or a stray copy klug
@@ -313,7 +319,8 @@ usage: klug <command> [args]
   install [t...] [--dry-run] [--no-admin|--admin] [--no-shell|--shell]
                            run the plan through each tenant's scripts/install.sh; on a
                            machine with nothing installed, asks which products first.
-                           A new product starts in <root>/data/<t>. Earwig: as setup
+                           The precheck first, as update's. A new product starts in
+                           <root>/data/<t>. Earwig: as setup
   migrate                  ended: moving a product's old folder into <root>/data/<t>
                            ended with klugutils tag last-migrate. It says so and changes
                            nothing; a machine with an old folder checks out that tag,
