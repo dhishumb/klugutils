@@ -10,7 +10,14 @@ only where you name it: `./klug setup earwig`. Its packet capture is the
 one step in the suite that needs an administrator: setup and update set it
 up once, at a terminal, with `sudo` (on a Mac read access to `/dev/bpf*`;
 on Linux a capture helper with `cap_net_raw` only), and never ask again
-once it is on; `--no-admin` leaves it out. `./klug admin earwig` shows the
+once it is on; `--no-admin` leaves it out. The password for it is asked at
+the start of the run, before anything is built, with the run's other
+passwords (below; the same prompt when the run asks your login password
+anyway), so the rest of the run is unattended; Earwig is then installed
+first and its step runs right after it. Skipping it (Ctrl-C) skips only
+this step. With temporary admin rights (a work Mac), a run started without
+them installs the rest and asks nothing; once you have them, `./klug admin
+earwig` does the step in a few seconds (no build, no pull). `./klug admin earwig` shows the
 script and runs it on your yes (`--undo` takes it away); `klug status` and
 `klug doctor` say whether it is on.
 
@@ -41,9 +48,14 @@ Run from this checkout (`./klug help` lists everything). On any machine:
   carry on), and says "nothing to do" when nothing changed. A product whose
   old and new folders are both there is updated as usual (it uses the new
   one) and never holds up the others. `--no-pull` skips the pull,
-  `--no-repair` leaves the check at reporting. On macOS it asks your login
-  keychain password once, at the terminal, so the new builds read their
-  Keychain items with no dialog (Enter on the empty line skips it).
+  `--no-repair` leaves the check at reporting. Every password it needs is
+  asked at the start, before anything is built, each only when needed: on
+  macOS your login keychain password, so the new builds read their Keychain
+  items with no dialog (Enter on the empty line skips it); on Linux the
+  login keyring's; and Earwig's administrator password when Earwig's packet
+  capture is not set up yet. When both are needed it is one prompt: the
+  login password, once the keychain or keyring took it, is offered to sudo
+  once, and only if sudo's password differs does sudo ask its own.
 - `./klug check [products] [--json]`: is this machine what klug installed?
   For each selected product: one copy of its commands and (macOS) its app,
   what runs is the installed build, no old folder beside

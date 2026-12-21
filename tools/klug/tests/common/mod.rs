@@ -74,6 +74,8 @@ pub struct FakeState {
     pub ply: Rc<RefCell<Option<Sessions>>>,
     /// When the Mac booted.
     pub boot: Rc<Cell<Option<i64>>>,
+    /// Whether the account may use sudo now (None: can't tell).
+    pub admin: Rc<Cell<Option<bool>>>,
     /// Linux: the default collection (None: unlocked, a healthy machine).
     pub collection: Rc<RefCell<Option<Collection>>>,
     /// The Login keyring's password; None: there is no Login keyring yet
@@ -306,6 +308,9 @@ impl Probe for Fake {
     }
     fn boot_time(&self) -> Option<i64> {
         self.0.boot.get()
+    }
+    fn admin_rights(&self) -> Option<bool> {
+        self.0.admin.get()
     }
     fn sleep(&self, d: std::time::Duration) {
         self.0.slept.set(self.0.slept.get() + d.as_secs());

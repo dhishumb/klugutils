@@ -23,6 +23,7 @@ use crate::install::session_env;
 use crate::layout;
 use crate::probe::{Collection, Keyring};
 use crate::util::{Result, tilde};
+use zeroize::Zeroizing;
 
 fn w(e: std::io::Error) -> String {
     e.to_string()
@@ -288,9 +289,45 @@ pub fn ensure(ctx: &Ctx, out: &mut dyn Write) -> Result<bool> {
     fix(ctx, out, &k)
 }
 
+/// [`ensure`], with the login password offered to sudo for Earwig's
+/// packet capture when `share` ([`crate::admin::AtStart`]): the line
+/// before the prompt says so, the prompt names both, and the password that
+/// unlocked Login comes back (None when none was asked or none worked; a
+/// wrong one is never given back).
+pub fn ensure_sharing(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    share: bool,
+) -> Result<(bool, Option<Zeroizing<String>>)> {
+    if !share {
+        return Ok((ensure(ctx, out)?, None));
+    }
+    let k = state(ctx);
+    if ready(&k) {
+        writeln!(out, "  login keyring: unlocked").map_err(w)?;
+        return Ok((true, None));
+    }
+    writeln!(out, "  the login keyring is not ready: {}", why(&k)).map_err(w)?;
+    report(ctx, out, &k)?;
+    let mut kept = None;
+    let ok = fix_with(ctx, out, &k, Some(&mut kept))?;
+    Ok((ok, kept))
+}
+
 /// Makes or unlocks Login with the login password. Never asks when it
 /// can't help; every wait is bounded. True once it is unlocked.
 fn fix(ctx: &Ctx, out: &mut dyn Write, k: &Keyring) -> Result<bool> {
+    fix_with(ctx, out, k, None)
+}
+
+/// [`fix`]; with `keep`, the prompt is the shared one and the password that
+/// unlocked Login is put there.
+fn fix_with(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    k: &Keyring,
+    mut keep: Option<&mut Option<Zeroizing<String>>>,
+) -> Result<bool> {
     let say = |out: &mut dyn Write, s: &str| writeln!(out, "klug keyring: {s}").map_err(w);
     if !k.prompters.is_empty() {
         say(
@@ -346,8 +383,14 @@ fn fix(ctx: &Ctx, out: &mut dyn Write, k: &Keyring) -> Result<bool> {
     .map_err(w)?;
     let mut env = ctx.child_vars();
     env.extend(session_env(ctx));
+    let prompt = if keep.is_some() {
+        writeln!(out, "  {}", crate::admin::SHARED_LINE).map_err(w)?;
+        crate::admin::SHARED_KEYRING_PROMPT
+    } else {
+        "login password: "
+    };
     for attempt in 1..=3 {
-        let Some(pw) = ctx.ask_secret(out, "login password: ") else {
+        let Some(pw) = ctx.ask_secret(out, prompt) else {
             say(out, "no password given; nothing was changed")?;
             return Ok(false);
         };
@@ -378,7 +421,6 @@ fn fix(ctx: &Ctx, out: &mut dyn Write, k: &Keyring) -> Result<bool> {
             say(out, &format!("{e}{hint}"))?;
             return Ok(false);
         }
-        drop(pw);
         // The new daemon takes the bus name a moment after it starts.
         let mut now = state(ctx);
         for i in 0..10 {
@@ -387,6 +429,11 @@ fn fix(ctx: &Ctx, out: &mut dyn Write, k: &Keyring) -> Result<bool> {
             }
             ctx.probe.sleep(Duration::from_secs(1));
             now = state(ctx);
+        }
+        // Kept only when it unlocked Login (a typo never goes on).
+        match keep.as_deref_mut() {
+            Some(slot) if ready(&now) => *slot = Some(pw),
+            _ => drop(pw),
         }
         if ready(&now) {
             say(

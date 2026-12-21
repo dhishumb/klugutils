@@ -275,8 +275,9 @@ usage: klug <command> [args]
                            updated as usual (it uses the new one) and never holds up
                            the others. Linux: the login keyring step below runs inline
                            when a tenant needs it, and a DISPLAY with no X server is
-                           replaced by the only one. macOS, Earwig selected: a last
-                           phase sets up what is not set up yet (see admin below)
+                           replaced by the only one. Earwig selected: a last phase
+                           sets up what is not set up yet (see admin below). Every
+                           password is asked at the start (see Passwords below)
   check [t...] [--json]    is this machine what klug installed? Per selected product:
                            one copy (its commands on PATH and the usual places; macOS:
                            its app in /Applications, ~/Applications, klug's app
@@ -355,20 +356,26 @@ usage: klug <command> [args]
                            update and install run status at the end, and fix
                            when something is untrusted
   admin earwig [--undo] [--dry-run]
-                           macOS: Earwig's one step that needs an administrator (packet
-                           capture for programs it did not start). Shows the script the
-                           installed earwig gives (`earwig install --dry-run`) and what it
-                           changes under /Library, then, at a terminal and only on `y`,
-                           runs exactly it with sudo (your password once). --undo takes it
-                           back (`earwig uninstall --dry-run`'s script). status and doctor
-                           say whether capture is on.
+                           macOS and Linux: Earwig's one step that needs an administrator
+                           (packet capture for programs it did not start). Shows the
+                           script the installed earwig gives (`earwig install --dry-run`)
+                           and what it changes (macOS: under /Library; Linux: a capture
+                           helper under /usr/local/lib/earwig), then, at a terminal and
+                           only on `y`, runs exactly it with sudo (your password once).
+                           --undo takes it back (`earwig uninstall --dry-run`'s script).
+                           status and doctor say whether capture is on.
                            setup, update and install with Earwig selected end with its
                            shell integration (`earwig install --shell-only`, no sudo) and
                            this step, each only when not set up yet, with no question:
-                           one statement of what changes and why, then sudo asks your
-                           password (Ctrl-C skips it). Away from a terminal, in a scratch
-                           run, and on update after a try that did not finish: one line
-                           instead, never sudo; a cancelled sudo never fails the run.
+                           one statement of what changes, then the script through sudo
+                           with the password sudo took at the run's start (Passwords
+                           below), right after Earwig's install (Earwig goes first);
+                           it never asks one itself. Away from a terminal, in a
+                           scratch run, on update after a try that did not finish,
+                           when the start's password was refused, and without
+                           administrator rights: one line, and the ending names
+                           `./klug admin earwig`; never a failed run. It builds and
+                           pulls nothing: a few seconds
                            --no-admin / --no-shell leave either out on this machine
                            (remembered; --admin / --shell put it back)
   doctor [--login [--after <s>]]
@@ -422,12 +429,28 @@ product (ok and its version, FAILED and why, waiting, not run), what the
 check repaired, what still needs you, and one `next:` line with the command
 to run (or: nothing more to do).
 
-On macOS, update and install ask your login keychain password (usually
-your Mac login password) once, at the terminal, when a product they install keeps
-Keychain items: each new build is then added to its items' access, so no Keychain
-dialog asks for them. The password is checked by the first write it is needed for
-(codesign's key), three tries. Enter on the empty line skips it (the Keychain
-asks, as before).
+Passwords: setup, update and install ask every password they need at the
+start, before anything is built, so the rest of the run needs nothing from you.
+Each only when needed, and only at a terminal:
+- macOS: your login keychain password (usually your Mac login password), when
+  a product they install keeps Keychain items: each new build is then added
+  to its items' access, so no Keychain dialog asks for them. It is checked by
+  the first write it is needed for (codesign's key), three tries. Enter on the
+  empty line skips it (the Keychain asks, as before).
+- Linux: the login keyring's password, when it is missing or locked (keyring).
+- Earwig's administrator password, when Earwig is selected and its packet
+  capture is not set up yet (off, partly, or by an older Earwig; or Earwig not
+  installed yet). When the run asks one of the two above, it is the same
+  prompt: once the keychain or keyring accepted the password, it is offered to
+  sudo once, on a pipe; if sudo's password differs, one line says so and sudo
+  asks its own. Otherwise one line says why and sudo asks in the terminal
+  (klug never sees that one). Earwig is then installed first and its step runs
+  right after it; sudo's timestamp is kept fresh meanwhile and dropped at the
+  end (sudo -k). Ctrl-C at sudo's prompt skips only Earwig's step; the ending
+  says `./klug admin earwig`. Already set up: nothing asked. Temporary admin
+  rights (macOS: in the admin group for a while): without them at the start
+  nothing is asked and the rest installs; once you have them,
+  `./klug admin earwig` does the step in a few seconds.
 
 environment: KLUG_HOME (the root, default ~/.klugutils), KEEP_BUILD=1 keeps build
 dirs, APP_DIR (where .app bundles go), KLUG_SCRATCH=1 (scratch installs: ad hoc

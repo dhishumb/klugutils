@@ -269,11 +269,15 @@ tag = "v0.8.0"
 #   - the shell integration, `earwig install --shell-only` (no sudo): one
 #     block in ~/.zshrc (and ~/.bashrc) loading data/earwig/shell-init.zsh,
 #     so shells follow "HTTPS proxy for my shells";
-#   - packet capture, the one step that needs an administrator: klug says
-#     what changes and why, then runs `earwig install --dry-run`'s script
-#     with sudo (your password in the terminal; Ctrl-C skips it). Never
-#     without a terminal, never in a scratch run; a cancelled sudo leaves
-#     Earwig in reduced mode and the run successful.
+#   - packet capture, the one step that needs an administrator: when it
+#     will be needed, its password is asked at the start of the run,
+#     before anything is built (with the keychain or keyring password when
+#     the run asks one: one prompt; Ctrl-C at sudo's own skips it); Earwig
+#     is then installed first, and right after it klug says what changes
+#     and runs `earwig install --dry-run`'s script with `sudo -n`, asking
+#     nothing. Never without a terminal, never in a scratch run, never
+#     without administrator rights (macOS: the admin group); a skipped or
+#     cancelled sudo leaves Earwig in reduced mode and the run successful.
 #   `--no-shell` / `--no-admin` on setup or update leave either out on this
 #   machine (`--shell` / `--admin` put them back); `./klug admin earwig
 #   [--dry-run|--undo]` is the manual way.

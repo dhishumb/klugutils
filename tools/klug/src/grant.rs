@@ -443,6 +443,17 @@ pub struct Password {
 impl Password {
     /// Asks it when [`wanted`]; None when not asked, skipped or refused.
     pub fn ask(ctx: &Ctx, out: &mut dyn Write, m: &Manifest, tenants: &[String]) -> Option<Self> {
+        Self::ask_as(ctx, out, m, tenants, PROMPT)
+    }
+
+    /// [`Password::ask`] with `prompt`.
+    fn ask_as(
+        ctx: &Ctx,
+        out: &mut dyn Write,
+        m: &Manifest,
+        tenants: &[String],
+        prompt: &str,
+    ) -> Option<Self> {
         if !wanted(ctx, m, tenants) {
             return None;
         }
@@ -463,7 +474,7 @@ impl Password {
         let name = m.identity();
         let sha1 = ctx.probe.identity_sha1(&name);
         let key = sha1.as_deref().map(|s| (s, name.as_str()));
-        let (pw, _) = ask_checked(ctx, out, PROMPT, &kc, key, &items_of(m, tenants))?;
+        let (pw, _) = ask_checked(ctx, out, prompt, &kc, key, &items_of(m, tenants))?;
         Some(Password { pw, keychain: path })
     }
 
@@ -519,6 +530,33 @@ pub fn begin(
     tenants: &[String],
 ) -> Option<Grants> {
     Password::ask(ctx, out, m, tenants)?.start(ctx, out, m, reg)
+}
+
+/// [`begin`], and Earwig's administrator password when `at` still wants
+/// it: when this run asks the login keychain password, one prompt for
+/// both ([`crate::admin::SHARED_KEYCHAIN_PROMPT`]) and only the password
+/// the Keychain accepted is offered to sudo (a typo never reaches it);
+/// else sudo's own prompt ([`crate::admin::AtStart::ask`]).
+pub fn begin_sharing(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    m: &Manifest,
+    reg: &Registry,
+    tenants: &[String],
+    at: &mut crate::admin::AtStart,
+) -> Result<Option<Grants>> {
+    if !at.wants() {
+        return Ok(begin(ctx, out, m, reg, tenants));
+    }
+    let share = wanted(ctx, m, tenants);
+    let pw = if share {
+        at.announce(out)?;
+        Password::ask_as(ctx, out, m, tenants, crate::admin::SHARED_KEYCHAIN_PROMPT)
+    } else {
+        None
+    };
+    at.ask(ctx, out, reg, pw.as_ref().map(|p| p.pw.as_str()), share)?;
+    Ok(pw.and_then(|p| p.start(ctx, out, m, reg)))
 }
 
 /// The folders an installer stages a build in besides its own: `$TMPDIR`

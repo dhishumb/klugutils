@@ -36,6 +36,15 @@ pub trait Probe {
         None
     }
 
+    /// Whether this account may use sudo right now, asked without a
+    /// password or a prompt: Some(false) only when it surely may not
+    /// (macOS: not in the admin group, which temporary admin rights add and
+    /// take away). None when it can't be told that way (Linux: sudo's rules
+    /// are not readable without a password).
+    fn admin_rights(&self) -> Option<bool> {
+        None
+    }
+
     /// Creates the self-signed code-signing identity `name` in the login
     /// keychain with `script` (tools/klug/scripts/identity-create.sh; one
     /// password prompt).
@@ -621,6 +630,19 @@ impl Probe for System {
             return None;
         }
         identity_hash(&String::from_utf8_lossy(&out.stdout), name)
+    }
+
+    fn admin_rights(&self) -> Option<bool> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        // macOS's sudoers lets %admin in; temporary admin rights add the
+        // account to that group and take it out again. Asked of the
+        // directory (no password, no prompt), bounded.
+        let mut cmd = Command::new("/usr/sbin/dseditgroup");
+        cmd.args(["-o", "checkmember", "admin"]);
+        let (_, text) = crate::util::capture(cmd, std::time::Duration::from_secs(5)).ok()?;
+        admin_member(&text)
     }
 
     fn create_identity(&self, name: &str, script: &Path) -> Result<()> {
@@ -1561,6 +1583,19 @@ pub fn parse_identities(text: &str) -> Vec<(String, bool)> {
     all
 }
 
+/// `dseditgroup -o checkmember admin`'s answer: `yes <user> is a member of
+/// admin` or `no <user> is NOT a member of admin`; None for anything else.
+pub fn admin_member(text: &str) -> Option<bool> {
+    let t = text.trim_start();
+    if t.starts_with("yes ") {
+        Some(true)
+    } else if t.starts_with("no ") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// The SHA-1 of identity `name` in `security find-identity -v` output
 /// (`1) 0A1B… "name"`); None when it is missing or named twice.
 pub fn identity_hash(text: &str, name: &str) -> Option<String> {
@@ -1660,11 +1695,25 @@ pub fn parse_codesign(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        Collection, Job, Proc, Reset, applescript_string, identity_hash, parse_boottime,
-        parse_codesign, parse_identities, parse_launchctl_print, parse_locked, parse_ply_ls,
-        parse_ply_shells, parse_ps, tcc_reset_args, tccutil_result,
+        Collection, Job, Proc, Reset, admin_member, applescript_string, identity_hash,
+        parse_boottime, parse_codesign, parse_identities, parse_launchctl_print, parse_locked,
+        parse_ply_ls, parse_ply_shells, parse_ps, tcc_reset_args, tccutil_result,
     };
     use super::{ancestry, parse_os_release, parse_ppids, parse_sw_vers};
+
+    #[test]
+    fn admin_membership_reads_dseditgroups_answer() {
+        assert_eq!(
+            admin_member("yes vgupta is a member of admin\n"),
+            Some(true)
+        );
+        assert_eq!(
+            admin_member("no vgupta is NOT a member of admin\n"),
+            Some(false)
+        );
+        assert_eq!(admin_member("Group not found.\n"), None);
+        assert_eq!(admin_member(""), None);
+    }
 
     #[test]
     fn ancestors_walk_up_and_stop() {

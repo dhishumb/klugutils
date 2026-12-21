@@ -488,7 +488,7 @@ pub fn install(
         }
         only = chosen;
     }
-    let plan = plan::make(ctx, &m, &reg, &only)?;
+    let mut plan = plan::make(ctx, &m, &reg, &only)?;
     show_plan(out, &plan)?;
     crate::migrate::skip_unmoved(ctx, &plan.unmoved);
     ctx.run.borrow_mut().current(
@@ -516,13 +516,37 @@ pub fn install(
         sum.next(crate::summary::NEXT_KEYRING, "./klug keyring");
         return Ok(1);
     }
+    // Earwig's administrator password, when its step after the install
+    // will need one: asked before anything is built, with the keychain
+    // password when there is one (one prompt), and held until this
+    // returns. Earwig then goes first and its step runs right after it.
+    let mut auto = auto.clone();
+    let mut at = crate::admin::AtStart::decide(ctx, out, &m, &reg, &tenants, &tenants, &auto)?;
     let asked = grant::wanted(ctx, &m, &tenants);
-    let grants = grant::begin(ctx, out, &m, &reg, &tenants);
+    let grants = grant::begin_sharing(ctx, out, &m, &reg, &tenants, &mut at)?;
+    auto.start = at.start();
+    crate::admin::earwig_first(out, &m, &mut plan, &auto)?;
     let mut env = installer_env(ctx, &m, &reg, false)?;
     if let Some(g) = &grants {
         env.extend(g.env());
     }
-    let code = execute(ctx, out, &m, &reg, &plan, &command, &env, grants.as_ref());
+    let code = execute(
+        ctx,
+        out,
+        &m,
+        &reg,
+        &plan,
+        &command,
+        &env,
+        grants.as_ref(),
+        &mut |out: &mut dyn Write, t: &str| {
+            if t == crate::admin::TENANT {
+                crate::admin::admin_early(ctx, out, &m, &reg, &tenants, &mut auto)?;
+            }
+            Ok(())
+        },
+    );
+    let auto = &auto;
     // The products this run installed: a program their installers didn't
     // send, or a run with no terminal (the ending names `klug grant --fix`).
     grant::settle(ctx, out, &m, &reg, &tenants, grants.as_ref(), !asked);
@@ -539,7 +563,8 @@ pub fn install(
 /// Runs `plan`'s steps through each tenant's installer (`install` or
 /// `upgrade`), recording a run called `command`. The first failure stops it.
 /// With `grants`, each installer's `klug grant` calls are answered for its
-/// own product only.
+/// own product only. `after_ok` runs after each product installed well,
+/// with its name (Earwig's administrator step, [`crate::admin::admin_early`]).
 #[allow(clippy::too_many_arguments)]
 pub fn execute(
     ctx: &Ctx,
@@ -550,6 +575,7 @@ pub fn execute(
     command: &str,
     env: &[(String, String)],
     grants: Option<&Grants>,
+    after_ok: &mut dyn FnMut(&mut dyn Write, &str) -> Result<()>,
 ) -> Result<i32> {
     let w = |e: std::io::Error| e.to_string();
     let verb = command.split_whitespace().next().unwrap_or("install");
@@ -712,6 +738,7 @@ pub fn execute(
             .borrow_mut()
             .product(&s.tenant, Outcome::Ok(t.pin().to_string()));
         writeln!(out, "  ok: {} {} ({seconds}s)", s.tenant, t.pin()).map_err(w)?;
+        after_ok(out, &s.tenant)?;
     }
     let done = if verb == "update" {
         "updated"

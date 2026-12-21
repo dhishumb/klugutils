@@ -36,14 +36,40 @@
 //!    there or not current, so an rc file already right is never
 //!    rewritten;
 //! 2. packet capture, only when the status says it is off, partly set up
-//!    or set up by an older Earwig: a short statement of what changes and
-//!    why a password is needed first, then step 3 above without the
-//!    question. Ctrl-C at sudo's prompt reaches sudo, not klug. Skipped,
-//!    with one line saying how to do it later, away from a terminal (CI,
-//!    the rehearsals), in a scratch or test run without the `KLUG_SUDO`
-//!    stand-in, and on `update` after an automatic try that did not finish
-//!    (`setup earwig` asks again). A cancelled or failed sudo never fails
-//!    the run: Earwig stays installed, in reduced mode.
+//!    or set up by an older Earwig: a short statement of what changes, then
+//!    the script through `sudo -n` with the password sudo took at the start
+//!    of the run (below). Skipped, with one line saying how to do it later,
+//!    away from a terminal (CI, the rehearsals), in a scratch or test run
+//!    without the `KLUG_SUDO` stand-in, on `update` after an automatic try
+//!    that did not finish (`setup earwig` asks again), and when the start
+//!    asked nothing or was refused. It never asks a password itself, so a
+//!    run is unattended after its start. A cancelled or failed sudo never
+//!    fails the run: Earwig stays installed, in reduced mode.
+//!
+//! **At the start** ([`AtStart`], the owner's wish of 2026-12-21: "can
+//! it be asked at the start ... so its out of the way"): setup, update and
+//! install work out, before anything is built, whether step 2 will need an
+//! administrator (Earwig selected, its step not left out or refused
+//! before, and capture off, partial or older by the installed earwig's
+//! status; or Earwig not installed yet), and only at a terminal
+//! ([`AtStart`]). When the run asks the login keychain (macOS) or keyring
+//! (Linux) password anyway, that is the one prompt: once accepted there it
+//! is offered to `sudo -S -v` once, on a pipe; sudo's own prompt (`sudo
+//! -v`, which klug never sees) only when sudo's password differs or no
+//! login password was asked. sudo keeps its own timestamp, which a thread
+//! in klug ([`Keepalive`]) renews with `sudo -n -v` every minute, and
+//! `sudo -k` drops when the run ends. Earwig's script must come from the
+//! built earwig (on Linux the helper is a copy of it), so Earwig is
+//! installed first and the step runs right after it ([`earwig_first`],
+//! [`admin_early`]; at once when Earwig is current): temporary admin rights
+//! (about 10 minutes on a work Mac) end, and sudo checks them at every
+//! call. Without them at the start (macOS: not in the admin group) nothing
+//! is asked, the rest installs, and the ending names `./klug admin earwig`;
+//! rights that end before the step are named the same way. Neither counts
+//! as a refusal. The step's only change verify sees is its `system` paths
+//! appearing, which verify expects. A capture that turns out older only
+//! once the new earwig is built is not asked for mid-run: the next update's
+//! start asks.
 //!
 //! `--no-shell` / `--no-admin` on setup, update or install leave either
 //! out on this machine (remembered in the registry; `--shell` / `--admin`
@@ -52,6 +78,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::Ctx;
@@ -314,12 +341,16 @@ fn status_keeping_klug(cmd: &mut Command) -> std::io::Result<ExitStatus> {
 
 /// Runs exactly `script` as root: `<sudo> /bin/sh <file>` on a private
 /// copy in `<root>/tmp` (removed after), in this terminal. Its exit code.
-fn run_as_root(ctx: &Ctx, sudo: &Path, script: &str) -> Result<i32> {
+/// `quiet`: `sudo -n`, which never asks a password (it fails instead).
+fn run_as_root(ctx: &Ctx, sudo: &Path, script: &str, quiet: bool) -> Result<i32> {
     let dir = ctx.klug_home.join("tmp");
     crate::util::private_dir(&dir)?;
     let file = dir.join(format!("earwig-admin-{}.sh", std::process::id()));
     crate::util::write_private(&file, script.as_bytes())?;
     let mut cmd = Command::new(sudo);
+    if quiet {
+        cmd.arg("-n");
+    }
     cmd.arg("/bin/sh").arg(&file);
     ctx.child_env(&mut cmd);
     let st = status_keeping_klug(&mut cmd);
@@ -468,6 +499,14 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
         writeln!(out, "klug admin earwig: --dry-run; nothing run").map_err(w)?;
         return Ok(0);
     }
+    if ctx.probe.admin_rights() == Some(false) {
+        writeln!(
+            out,
+            "klug admin earwig: this account has no administrator rights right now (not in the admin group), so sudo would refuse; once it has them, run this again (it takes a few seconds)"
+        )
+        .map_err(w)?;
+        return Ok(1);
+    }
     if !ctx.answers.terminal() {
         writeln!(
             out,
@@ -483,7 +522,7 @@ pub fn command(ctx: &Ctx, out: &mut dyn Write, rest: &[String]) -> Result<i32> {
 
     // 3. Exactly the script shown, from a private file.
     out.flush().map_err(w)?;
-    let code = match run_as_root(ctx, &sudo(ctx), &script) {
+    let code = match run_as_root(ctx, &sudo(ctx), &script, false) {
         Ok(c) => c,
         Err(e) => {
             writeln!(out, "klug admin earwig: {e}").map_err(w)?;
@@ -533,6 +572,66 @@ pub struct Auto {
     /// Ask for the password even after an automatic try that did not
     /// finish (`klug setup earwig`, `--admin`).
     pub retry: bool,
+    /// What the start of this run settled ([`AtStart`]).
+    pub start: Start,
+}
+
+/// What the start of a run settled about the administrator password.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Start {
+    /// Not asked: not needed as far as the start could tell, or nobody
+    /// (or no sudo) to ask. The step after the install asks nothing.
+    #[default]
+    NotAsked,
+    /// sudo took the password; its timestamp is kept fresh for the run.
+    Ready,
+    /// Asked, and sudo was cancelled, refused it, or could not run: why.
+    Declined(String),
+    /// Not asked: this account has no administrator rights right now
+    /// (macOS: not in the admin group, as with temporary admin rights that
+    /// ended). Not a refusal: the next run looks again.
+    NoRights,
+    /// The step ran right after Earwig's install, or at the start when
+    /// Earwig was current ([`admin_early`]); the last phase says no more.
+    Done,
+}
+
+/// What the ending lists when the account has no administrator rights.
+const NO_RIGHTS_NEED: &str = "earwig packet capture: needs administrator rights, which this account does not have right now; once it has them, `./klug admin earwig` (a few seconds)";
+
+/// The step's line when the rights went between the start and the step.
+const RIGHTS_ENDED: &str = "packet capture not set up: administrator rights ended before Earwig was built; get them again, then `./klug admin earwig` (a few seconds)";
+
+/// Whether sudo still lets this run in without a password.
+enum Still {
+    Yes,
+    /// The timestamp ran out: sudo would ask a password.
+    Lapsed,
+    /// This account may not use sudo any more (temporary admin rights
+    /// ended): sudo checks its rules at every call, whatever the
+    /// timestamp.
+    NoRights,
+}
+
+/// `sudo -n -v`, which never asks: its answer, and when it fails, why
+/// (sudo's words, or the account's groups as [`crate::probe::Probe::admin_rights`]
+/// reads them).
+fn still(ctx: &Ctx, sudo: &Path) -> Still {
+    let (ok, err) = match output_of(ctx, sudo, &["-n", "-v"], QUIET_LIMIT) {
+        Ok((ok, _, err)) => (ok, err),
+        Err(_) => (false, String::new()),
+    };
+    if ok {
+        return Still::Yes;
+    }
+    let refused = ["may not run sudo", "not in the sudoers", "is not allowed"]
+        .iter()
+        .any(|s| err.contains(s));
+    if refused || ctx.probe.admin_rights() == Some(false) {
+        Still::NoRights
+    } else {
+        Still::Lapsed
+    }
 }
 
 impl Auto {
@@ -554,6 +653,7 @@ impl Auto {
             admin,
             shell,
             retry: admin == Some(true) || named.iter().any(|n| n == TENANT),
+            start: Start::NotAsked,
         })
     }
 }
@@ -757,6 +857,10 @@ fn admin_step(
     let Some(words) = words(ctx) else {
         return Ok(());
     };
+    // Done right after Earwig's install (or at the start): said there.
+    if auto.start == Start::Done {
+        return Ok(());
+    }
     let before = capture(ctx, m).unwrap_or(Capture::Unknown("no answer".to_string()));
     let opening = match &before {
         Capture::On => {
@@ -806,12 +910,55 @@ fn admin_step(
             "packet capture not set up: a scratch or test run never runs the real sudo. `./klug admin earwig` sets it up",
         );
     };
+    if let Start::Declined(why) = &auto.start {
+        need();
+        return say(
+            out,
+            &format!(
+                "packet capture not set up ({why}); Earwig is installed and works in reduced mode. `./klug admin earwig` sets it up later"
+            ),
+        );
+    }
+    // No administrator rights at the start: not a refusal (the next run
+    // looks again).
+    if auto.start == Start::NoRights {
+        ctx.run.borrow_mut().need(NO_RIGHTS_NEED);
+        return say(
+            out,
+            "packet capture not set up: this account has no administrator rights right now; once it has them, `./klug admin earwig` does this one step in a few seconds",
+        );
+    }
     if !auto.retry && machine_value(reg, ADMIN_FAILED_KEY)?.is_some() {
         need();
         return say(
             out,
             "packet capture is off (reduced mode): the last try did not finish. `./klug admin earwig` sets it up (or `./klug setup earwig` asks again)",
         );
+    }
+    // Never a password here: only what sudo took at the start.
+    if auto.start != Start::Ready {
+        need();
+        return say(
+            out,
+            &format!(
+                "packet capture not set up: {}, found only once this run's earwig was built, so its start asked no password. The next `./klug update` asks at its start (or `./klug admin earwig` now)",
+                before.what()
+            ),
+        );
+    }
+    match still(ctx, &sudo) {
+        Still::Yes => {}
+        Still::NoRights => {
+            ctx.run.borrow_mut().need(NO_RIGHTS_NEED);
+            return say(out, RIGHTS_ENDED);
+        }
+        Still::Lapsed => {
+            need();
+            return say(
+                out,
+                "packet capture not set up: the administrator password from the start of this run has run out (sudo's own timeout); Earwig works in reduced mode. The next `./klug update` asks at its start (or `./klug admin earwig` now)",
+            );
+        }
     }
     let script = match stdout_of(ctx, bin, &["install", "--dry-run"], ASK_LIMIT) {
         Ok((true, s)) if s.starts_with("#!/bin/sh") => s,
@@ -835,10 +982,10 @@ fn admin_step(
     }
     say(
         out,
-        "sudo asks your password for this now (Ctrl-C skips it: Earwig then works in reduced mode). `./klug admin earwig --dry-run` shows the script; `--no-admin` leaves this step out.",
+        "with the administrator password sudo took at the start of this run. `./klug admin earwig --dry-run` shows the script; `--no-admin` leaves this step out.",
     )?;
     out.flush().map_err(w)?;
-    let code = run_as_root(ctx, &sudo, &script);
+    let code = run_as_root(ctx, &sudo, &script, true);
     let after = capture(ctx, m).unwrap_or(Capture::Unknown("no answer".to_string()));
     match (&code, &after) {
         (Ok(0), Capture::On) => {
@@ -851,6 +998,11 @@ fn admin_step(
                 out,
                 "packet capture is set up; log out and back in for it to apply",
             )
+        }
+        // Rights taken away while the script ran: not a refusal either.
+        (Ok(c), _) if *c != 0 && ctx.probe.admin_rights() == Some(false) => {
+            ctx.run.borrow_mut().need(NO_RIGHTS_NEED);
+            say(out, RIGHTS_ENDED)
         }
         _ => {
             reg.set_machine(ADMIN_FAILED_KEY, &crate::util::now_secs().to_string())?;
@@ -870,9 +1022,469 @@ fn admin_step(
     }
 }
 
+// ------------------------------------------------------------ at the start
+
+/// The one line before sudo's prompt at the start of a run.
+pub const START_LINE: &str = "earwig: packet capture needs an administrator once; sudo asks your password now, so the rest of the run needs nothing from you (Ctrl-C skips it: Earwig then works in reduced mode)";
+
+/// sudo's prompt (`sudo -v -p`; no `%`, which sudo would expand).
+pub const SUDO_PROMPT: &str = "Password for sudo (Earwig's packet capture): ";
+
+/// How often [`Keepalive`] renews sudo's timestamp: well inside sudo's
+/// default timeouts (5 minutes on macOS, 15 on most Linux systems).
+pub const REFRESH: Duration = Duration::from_secs(60);
+
+/// How long a `sudo -n` that cannot ask anything gets before it is killed.
+const QUIET_LIMIT: Duration = Duration::from_secs(10);
+
+/// Whether Earwig's capture, as the installed earwig says it (None: no
+/// earwig installed yet), will need the administrator step. With no earwig
+/// to ask, its paths under /Library or /usr/local/lib all there mean an
+/// earlier install set it up: nothing asked (the step after the build says
+/// it when they turn out older, and the next update's start asks).
+pub fn capture_needs_admin(now: Option<&Capture>, system_present: bool) -> bool {
+    match now {
+        Some(Capture::Off | Capture::Older | Capture::Partial(_)) => true,
+        Some(Capture::On | Capture::NeedsLogin | Capture::Unknown(_)) => false,
+        None => !system_present,
+    }
+}
+
+/// Whether this run's start asks the administrator password: macOS or
+/// Linux, Earwig among `tenants` and installed or about to be
+/// (`will_install`), its step not left out here (`--no-admin`) nor refused
+/// on an earlier run (unless `setup earwig` or `--admin` asks again), a
+/// person at the terminal, a sudo klug may run, and capture needing it
+/// ([`capture_needs_admin`]). Asks earwig its status (bounded); no sudo.
+pub fn wanted_at_start(
+    ctx: &Ctx,
+    m: &Manifest,
+    reg: &crate::registry::Registry,
+    tenants: &[String],
+    will_install: &[String],
+    auto: &Auto,
+) -> Result<bool> {
+    if words(ctx).is_none() || !tenants.iter().any(|t| t == TENANT) {
+        return Ok(false);
+    }
+    let on = match auto.admin {
+        Some(on) => on,
+        None => machine_value(reg, AUTO_ADMIN_KEY)?.as_deref() != Some("no"),
+    };
+    if !on
+        || (!auto.retry && machine_value(reg, ADMIN_FAILED_KEY)?.is_some())
+        || !ctx.answers.terminal()
+        || auto_sudo(ctx).is_none()
+    {
+        return Ok(false);
+    }
+    let installed = earwig_bin(ctx, m).is_some();
+    if !installed && !will_install.iter().any(|t| t == TENANT) {
+        return Ok(false);
+    }
+    let now = if installed { capture(ctx, m) } else { None };
+    let system = m.get(TENANT)?.system_here(&ctx.os);
+    let present = !system.is_empty()
+        && system
+            .iter()
+            .all(|p| Path::new(p).symlink_metadata().is_ok());
+    Ok(capture_needs_admin(now.as_ref(), present))
+}
+
+/// The line before the login password's prompt when that password is
+/// offered to sudo too.
+pub const SHARED_LINE: &str = "earwig: packet capture needs an administrator once; the login password asked next is offered to sudo for it too, so the rest of the run needs nothing from you";
+
+/// macOS: the login keychain's prompt when its password is offered to sudo.
+pub const SHARED_KEYCHAIN_PROMPT: &str = "Login password (usually your Mac login password; for the login keychain, and as administrator for Earwig's packet capture): ";
+
+/// Linux: the login keyring's prompt when its password is offered to sudo.
+pub const SHARED_KEYRING_PROMPT: &str =
+    "login password (for the login keyring, and as administrator for Earwig's packet capture): ";
+
+/// Earwig's administrator password at the start of setup, update and
+/// install, before anything is built. [`AtStart::decide`] works out
+/// whether the run needs it ([`wanted_at_start`]); [`AtStart::ask`] asks
+/// it, with the login password the run asked anyway when there is one
+/// (the owner, 2026-12-21: "most times the password is same"):
+///
+/// - a login password the keychain (macOS) or keyring (Linux) accepted is
+///   offered to `sudo -S -v` once, on a pipe (never argv, environment,
+///   file or log; wiped after). Taken: no second prompt.
+/// - refused (another password for sudo, not an administrator, sudo wants
+///   a terminal, ...): one line, then sudo's own prompt, as below. The
+///   refusal alone is never a decline.
+/// - no login password this run: one line, then `sudo -v` asks in the
+///   terminal (klug never sees that one; Ctrl-C reaches sudo, not klug).
+///
+/// Taken: [`Start::Ready`] and a [`Keepalive`], held here for the run.
+/// sudo's own prompt cancelled, refused or failed: [`Start::Declined`],
+/// remembered like a cancelled try (update does not ask again; `setup
+/// earwig` does), and the run goes on.
+#[derive(Default)]
+pub struct AtStart {
+    /// The sudo to ask, while the password is still to be asked.
+    pending: Option<PathBuf>,
+    start: Start,
+    keep: Option<Keepalive>,
+}
+
+impl AtStart {
+    /// Whether this run will need Earwig's administrator password
+    /// ([`wanted_at_start`]). Asks nothing. When it will, but this account
+    /// has no administrator rights right now (macOS: not in the admin
+    /// group, as when temporary admin rights ended), one line says so and
+    /// nothing is asked or offered to sudo: [`Start::NoRights`], which is
+    /// no refusal (the next run looks again).
+    pub fn decide(
+        ctx: &Ctx,
+        out: &mut dyn Write,
+        m: &Manifest,
+        reg: &crate::registry::Registry,
+        tenants: &[String],
+        will_install: &[String],
+        auto: &Auto,
+    ) -> Result<AtStart> {
+        if !wanted_at_start(ctx, m, reg, tenants, will_install, auto)? {
+            return Ok(AtStart::default());
+        }
+        if ctx.probe.admin_rights() == Some(false) {
+            writeln!(
+                out,
+                "  earwig: packet capture needs administrator rights, which this account does not have right now; the run installs everything else, and once you have them `./klug admin earwig` does that one step in a few seconds"
+            )
+            .map_err(w)?;
+            return Ok(AtStart {
+                start: Start::NoRights,
+                ..AtStart::default()
+            });
+        }
+        Ok(AtStart {
+            pending: auto_sudo(ctx),
+            ..AtStart::default()
+        })
+    }
+
+    /// Whether the password is still to be asked.
+    pub fn wants(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// What the start settled, for the step after the install.
+    pub fn start(&self) -> Start {
+        self.start.clone()
+    }
+
+    /// Whether a [`Keepalive`] is held (sudo took a password).
+    pub fn holds(&self) -> bool {
+        self.keep.is_some()
+    }
+
+    /// [`SHARED_LINE`], before a login password prompt that will be offered
+    /// to sudo; nothing when the password is not wanted.
+    pub fn announce(&self, out: &mut dyn Write) -> Result<()> {
+        if self.wants() {
+            writeln!(out, "  {SHARED_LINE}").map_err(w)?;
+        }
+        Ok(())
+    }
+
+    /// Asks it, once: `login` is a password the keychain or keyring
+    /// accepted this run, offered to sudo first; `announced`: the line
+    /// before the login prompt said so. Nothing when not wanted or asked
+    /// already.
+    pub fn ask(
+        &mut self,
+        ctx: &Ctx,
+        out: &mut dyn Write,
+        reg: &crate::registry::Registry,
+        login: Option<&str>,
+        announced: bool,
+    ) -> Result<()> {
+        let Some(sudo) = self.pending.take() else {
+            return Ok(());
+        };
+        match login {
+            Some(pw) if sudo_takes(ctx, &sudo, pw) => {
+                writeln!(
+                    out,
+                    "  earwig: sudo took the same password; packet capture is set up once Earwig is built, with no further question"
+                )
+                .map_err(w)?;
+                self.start = Start::Ready;
+                self.keep = Some(Keepalive::start(sudo, ctx.child_vars(), REFRESH));
+                return Ok(());
+            }
+            Some(_) => writeln!(
+                out,
+                "  earwig: the login password is not your sudo password here; sudo asks its own (Ctrl-C skips it: Earwig then works in reduced mode)"
+            )
+            .map_err(w)?,
+            None if announced => writeln!(
+                out,
+                "  earwig: sudo asks its own password (Ctrl-C skips it: Earwig then works in reduced mode)"
+            )
+            .map_err(w)?,
+            None => writeln!(out, "  {START_LINE}").map_err(w)?,
+        }
+        out.flush().map_err(w)?;
+        let mut cmd = Command::new(&sudo);
+        cmd.args(["-v", "-p", SUDO_PROMPT]);
+        ctx.child_env(&mut cmd);
+        let why = match status_keeping_klug(&mut cmd) {
+            Ok(s) if s.success() => {
+                writeln!(
+                    out,
+                    "  earwig: password taken; packet capture is set up once Earwig is built, with no further question"
+                )
+                .map_err(w)?;
+                self.start = Start::Ready;
+                self.keep = Some(Keepalive::start(sudo, ctx.child_vars(), REFRESH));
+                return Ok(());
+            }
+            Ok(s) => match s.code() {
+                Some(c) => format!("sudo was cancelled or did not take the password: exit {c}"),
+                None => "sudo was cancelled".to_string(),
+            },
+            Err(e) => format!("could not run {}: {e}", sudo.display()),
+        };
+        writeln!(
+            out,
+            "  earwig: no administrator password ({why}); everything else goes on as usual, Earwig in reduced mode, and the ending says how to set up packet capture later"
+        )
+        .map_err(w)?;
+        reg.set_machine(ADMIN_FAILED_KEY, &crate::util::now_secs().to_string())?;
+        self.start = Start::Declined(why);
+        Ok(())
+    }
+}
+
+/// When sudo took the password at the start and Earwig is in `plan`,
+/// Earwig goes first and its administrator step runs right after it
+/// ([`admin_early`], from the install loop), so the step comes minutes
+/// after the password, not after every other build: temporary admin rights
+/// (about 10 minutes on a work Mac) end, and sudo checks them at every
+/// call, whatever its timestamp. Moved only when nothing else in the plan
+/// requires Earwig and Earwig requires nothing in it; any other run's order
+/// is unchanged. Whether Earwig is in the plan (its step then runs after
+/// Earwig's install, wherever that is).
+pub fn earwig_first(
+    out: &mut dyn Write,
+    m: &Manifest,
+    plan: &mut crate::plan::Plan,
+    auto: &Auto,
+) -> Result<bool> {
+    let Some(i) = plan.steps.iter().position(|s| s.tenant == TENANT) else {
+        return Ok(false);
+    };
+    if auto.start != Start::Ready || i == 0 {
+        return Ok(true);
+    }
+    let names: Vec<&str> = plan.steps.iter().map(|s| s.tenant.as_str()).collect();
+    let tied = m
+        .get(TENANT)
+        .is_ok_and(|t| t.requires.keys().any(|d| names.contains(&d.as_str())))
+        || names
+            .iter()
+            .filter_map(|n| m.get(n).ok())
+            .any(|t| t.requires.contains_key(TENANT));
+    if !tied {
+        let s = plan.steps.remove(i);
+        plan.steps.insert(0, s);
+        writeln!(
+            out,
+            "  earwig goes first: its packet capture is set up right after it, while the administrator rights are fresh"
+        )
+        .map_err(w)?;
+    }
+    Ok(true)
+}
+
+/// Earwig's administrator step as soon as the installed earwig is the one
+/// this run wants: right after its install ([`earwig_first`]), or before
+/// any build when Earwig is current. Only when sudo took the password at
+/// the start; afterwards [`Start::Done`], so the last phase does only the
+/// shell integration. `tenants` as for [`after_install`].
+pub fn admin_early(
+    ctx: &Ctx,
+    out: &mut dyn Write,
+    m: &Manifest,
+    reg: &crate::registry::Registry,
+    tenants: &[String],
+    auto: &mut Auto,
+) -> Result<()> {
+    if auto.start != Start::Ready {
+        return Ok(());
+    }
+    let Some(bin) = after_install_bin(ctx, m, tenants) else {
+        return Ok(());
+    };
+    if let Some(on) = auto.admin {
+        reg.set_machine(AUTO_ADMIN_KEY, if on { "yes" } else { "no" })?;
+    }
+    let on = machine_value(reg, AUTO_ADMIN_KEY)?.as_deref() != Some("no");
+    admin_step(ctx, out, m, reg, &bin, on, auto)?;
+    auto.start = Start::Done;
+    Ok(())
+}
+
+/// Offers `pw` to `<sudo> -S -v -p ''` once, on a pipe closed after one
+/// line, so a password sudo refuses costs one failed attempt (it then
+/// reads the end of input and gives up). Nothing on argv or in the
+/// environment; the buffer is wiped; sudo's messages are not shown (the
+/// caller says what happened). Killed after [`QUIET_LIMIT`]. Whether sudo
+/// took it.
+fn sudo_takes(ctx: &Ctx, sudo: &Path, pw: &str) -> bool {
+    let mut cmd = Command::new(sudo);
+    cmd.args(["-S", "-v", "-p", ""])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    ctx.child_env(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let mut line = zeroize::Zeroizing::new(Vec::with_capacity(pw.len() + 1));
+        line.extend_from_slice(pw.as_bytes());
+        line.push(b'\n');
+        // A sudo that needs no password (a fresh timestamp) may not read:
+        // a broken pipe is no failure of ours.
+        let _ = stdin.write_all(&line);
+        drop(stdin);
+    }
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if start.elapsed() < QUIET_LIMIT => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// `<sudo> <args>` that can ask nothing (stdin, stdout and stderr closed),
+/// killed after [`QUIET_LIMIT`]: whether it succeeded.
+fn quiet_sudo(sudo: &Path, env: &[(String, String)], args: &[&str]) -> bool {
+    let mut cmd = Command::new(sudo);
+    cmd.args(args)
+        .envs(env.iter().map(|(k, v)| (k, v)))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if start.elapsed() < QUIET_LIMIT => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Keeps sudo's timestamp from the start of a run fresh while it builds:
+/// a thread in klug (no process of its own) runs `sudo -n -v` every
+/// `every`, which never asks a password. Dropping it (the run returned,
+/// failed or panicked) stops the thread, waits for it, and runs `sudo -k`,
+/// so root is not left a sudo away after the run. When klug is killed
+/// (Ctrl-C during a build) the thread ends with it: nothing is left
+/// running, and the timestamp ends by sudo's own timeout.
+pub struct Keepalive {
+    sudo: PathBuf,
+    env: Vec<(String, String)>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Keepalive {
+    /// Starts renewing with `sudo` (and `env` over klug's environment).
+    pub fn start(sudo: PathBuf, env: Vec<(String, String)>, every: Duration) -> Keepalive {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let thread = {
+            let (sudo, env, stop) = (sudo.clone(), env.clone(), Arc::clone(&stop));
+            std::thread::Builder::new()
+                .name("klug-sudo-keepalive".to_string())
+                .spawn(move || {
+                    let (lock, cv) = &*stop;
+                    loop {
+                        {
+                            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            let (g, _) = cv
+                                .wait_timeout_while(g, every, |stopped| !*stopped)
+                                .unwrap_or_else(|e| e.into_inner());
+                            if *g {
+                                return;
+                            }
+                        }
+                        let _ = quiet_sudo(&sudo, &env, &["-n", "-v"]);
+                    }
+                })
+                .ok()
+        };
+        Keepalive {
+            sudo,
+            env,
+            stop,
+            thread,
+        }
+    }
+}
+
+impl Drop for Keepalive {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.stop;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        let _ = quiet_sudo(&self.sudo, &self.env, &["-k"]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_capture_needs_the_password_at_the_start() {
+        // Installed earwig's answer decides.
+        for c in [
+            Capture::Off,
+            Capture::Older,
+            Capture::Partial("missing".to_string()),
+        ] {
+            assert!(capture_needs_admin(Some(&c), false), "{c:?}");
+            assert!(capture_needs_admin(Some(&c), true), "{c:?}");
+        }
+        for c in [
+            Capture::On,
+            Capture::NeedsLogin,
+            Capture::Unknown("x".to_string()),
+        ] {
+            assert!(!capture_needs_admin(Some(&c), false), "{c:?}");
+        }
+        // No earwig yet: asked, unless an earlier install left it all there.
+        assert!(capture_needs_admin(None, false));
+        assert!(!capture_needs_admin(None, true));
+        // sudo's prompt has nothing sudo would expand.
+        assert!(!SUDO_PROMPT.contains('%'));
+    }
 
     fn st(state: &str, installed: bool, current: bool) -> String {
         serde_json::json!({

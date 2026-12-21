@@ -14,6 +14,13 @@
 //!    is not there) is left alone with a `needs you:` line: moving old
 //!    folders ended with the `last-migrate` tag (src/migrate.rs); the
 //!    others carry on.
+//!    Every password comes before anything is built: Linux's keyring (3.),
+//!    macOS's login keychain (5., before the first installer), and
+//!    Earwig's administrator password when its step will need one
+//!    ([`crate::admin::AtStart`], decided here): with one of the other two
+//!    when the run asks it (one prompt, offered to sudo once), else on its
+//!    own right here. Earwig then goes first and its step runs right
+//!    after it ([`crate::admin::admin_early`]).
 //! 3. Linux: the login keyring, made or unlocked inline when a product
 //!    about to run needs it ([`keyring`]).
 //! 4. (moving old folders: ended), 5. install/upgrade, 6. status,
@@ -138,7 +145,7 @@ fn stop(ctx: &Ctx, out: &mut dyn Write, verb: &str, why: &str) -> Result<i32> {
     Ok(1)
 }
 
-fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
+fn run(ctx: &Ctx, out: &mut dyn Write, mut o: Opts) -> Result<i32> {
     let verb = o.verb;
     let mut ph = Phases(0);
     if !o.dry {
@@ -286,7 +293,26 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
     if o.dry {
         return Ok(0);
     }
+    // Earwig's administrator password, when its step will need one: decided
+    // here; asked before anything is built, with the login keyring's
+    // (Linux, below) or keychain's (macOS, in apply) password when the run
+    // asks one (one prompt), else on its own. Held (sudo's timestamp kept
+    // fresh) until run returns. Then Earwig's step runs as soon as Earwig
+    // is the build this run wants (admin::admin_early).
+    let will_install: Vec<String> = work
+        .plan
+        .steps
+        .iter()
+        .map(|s| s.tenant.clone())
+        .chain(work.adopt.iter().cloned())
+        .collect();
+    let mut at =
+        crate::admin::AtStart::decide(ctx, out, &m, &reg, &selected, &will_install, &o.auto)?;
+    o.auto.start = at.start();
     if work.is_empty() {
+        at.ask(ctx, out, &reg, None, false)?;
+        o.auto.start = at.start();
+        crate::admin::admin_early(ctx, out, &m, &reg, &selected, &mut o.auto)?;
         writeln!(
             out,
             "klug {verb}: nothing to do: every selected product is current"
@@ -318,7 +344,8 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             out,
             &format!("the login keyring ({} need it)", need.join(" ")),
         )?;
-        if !keyring::ensure(ctx, out)? {
+        let (ok, login) = keyring::ensure_sharing(ctx, out, at.wants())?;
+        if !ok {
             ctx.run
                 .borrow_mut()
                 .next(crate::summary::NEXT_KEYRING, "./klug keyring");
@@ -329,8 +356,24 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
                 "the login keyring is not unlocked, so nothing was installed (`./klug keyring` says why)",
             );
         }
+        at.ask(
+            ctx,
+            out,
+            &reg,
+            login.as_ref().map(|p| p.as_str()),
+            login.is_some(),
+        )?;
     }
-    // What verify compares with: taken before anything changes.
+    // macOS asks it with the login keychain password, in apply; any other
+    // run here, on its own.
+    let planned: Vec<String> = work.plan.steps.iter().map(|s| s.tenant.clone()).collect();
+    if !grant::wanted(ctx, &m, &planned) {
+        at.ask(ctx, out, &reg, None, false)?;
+    }
+    o.auto.start = at.start();
+    // What verify compares with: taken before anything changes. (Earwig's
+    // step, which may run before verify, only makes its `system` paths
+    // appear, which verify expects.)
     let snap = migrate::free_name(|n| snapshot::exists(ctx, n), verb);
     write!(out, "  ").map_err(w)?;
     snapshot::write(ctx, out, &snap, None)?;
@@ -341,8 +384,11 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
         crate::install::adopt(ctx, out, &work.adopt)?;
     }
     let reg = Registry::open(&ctx.klug_home)?;
-    let after = Work::find(ctx, &m, &reg, &selected, &explicit)?;
+    let mut after = Work::find(ctx, &m, &reg, &selected, &explicit)?;
     if after.plan.steps.is_empty() {
+        at.ask(ctx, out, &reg, None, false)?;
+        o.auto.start = at.start();
+        crate::admin::admin_early(ctx, out, &m, &reg, &selected, &mut o.auto)?;
         migrate::ply_link_retry(ctx, out, &m, &reg)?;
         grant::settle(ctx, out, &m, &reg, &selected, None, true);
         privacy::after_run(ctx, out);
@@ -353,7 +399,17 @@ fn run(ctx: &Ctx, out: &mut dyn Write, o: Opts) -> Result<i32> {
             // install` on a new machine does.
             crate::identity::ensure(ctx, out, &m)?;
         }
-        let code = apply(ctx, out, &m, &reg, &after.plan, verb, &selected)?;
+        let code = apply(
+            ctx,
+            out,
+            &m,
+            &reg,
+            &mut after.plan,
+            verb,
+            &selected,
+            &mut at,
+            &mut o.auto,
+        )?;
         if code != 0 {
             return stop(
                 ctx,
@@ -569,7 +625,17 @@ fn closing_check(
             f.swap.join(" ")
         )
         .map_err(w)?;
-        if apply(ctx, out, m, &reg, &p, o.verb, selected)? == 0 {
+        // Nothing of Earwig's administrator step here: asked and done (or
+        // not) earlier in the run.
+        let mut auto = crate::admin::Auto {
+            start: crate::admin::Start::NotAsked,
+            ..o.auto.clone()
+        };
+        let mut at = crate::admin::AtStart::default();
+        if apply(
+            ctx, out, m, &reg, &mut p, o.verb, selected, &mut at, &mut auto,
+        )? == 0
+        {
             let mut run = ctx.run.borrow_mut();
             for n in &f.swap {
                 if matches!(run.outcome(n), Some(crate::summary::Outcome::Ok(_))) {
@@ -584,11 +650,11 @@ fn closing_check(
     Ok(())
 }
 
-/// The last phase when Earwig is selected and installed (macOS): its shell
-/// integration and packet capture, each when not set up yet
-/// ([`crate::admin::after_install`]). After verify and check: both change
-/// files the snapshot does not expect, and the sudo step is the one that
-/// may ask a password.
+/// The last phase when Earwig is selected and installed (macOS, Linux): its
+/// shell integration and packet capture, each when not set up yet
+/// ([`crate::admin::after_install`]). After verify and check. Packet capture
+/// was usually done right after Earwig's install ([`crate::admin::admin_early`])
+/// and is not repeated; the sudo step never asks a password here.
 fn earwig_step(
     ctx: &Ctx,
     out: &mut dyn Write,
@@ -608,23 +674,51 @@ fn earwig_step(
 /// `klug update`'s install step (and setup's): each step through its
 /// installer, the grants answered on macOS, then Ply's old-folder link
 /// asked about again and the privacy grants checked.
+#[allow(clippy::too_many_arguments)]
 fn apply(
     ctx: &Ctx,
     out: &mut dyn Write,
     m: &Manifest,
     reg: &Registry,
-    p: &Plan,
+    p: &mut Plan,
     verb: &str,
     selected: &[String],
+    at: &mut crate::admin::AtStart,
+    auto: &mut crate::admin::Auto,
 ) -> Result<i32> {
     let tenants: Vec<String> = p.steps.iter().map(|s| s.tenant.clone()).collect();
     let asked = grant::wanted(ctx, m, &tenants);
-    let grants = grant::begin(ctx, out, m, reg, &tenants);
+    // Earwig's administrator password still to ask: with the keychain's.
+    let asking = at.wants();
+    let grants = grant::begin_sharing(ctx, out, m, reg, &tenants, at)?;
+    if asking {
+        auto.start = at.start();
+    }
+    // Earwig's step as soon as Earwig is the build this run wants: first
+    // in the plan and right after it, or now when it is current.
+    if !crate::admin::earwig_first(out, m, p, auto)? {
+        crate::admin::admin_early(ctx, out, m, reg, selected, auto)?;
+    }
     let mut env = installer_env(ctx, m, reg, false)?;
     if let Some(g) = &grants {
         env.extend(g.env());
     }
-    let code = execute(ctx, out, m, reg, p, verb, &env, grants.as_ref())?;
+    let code = execute(
+        ctx,
+        out,
+        m,
+        reg,
+        p,
+        verb,
+        &env,
+        grants.as_ref(),
+        &mut |out: &mut dyn Write, t: &str| {
+            if t == crate::admin::TENANT {
+                crate::admin::admin_early(ctx, out, m, reg, selected, auto)?;
+            }
+            Ok(())
+        },
+    )?;
     // What an earlier run without the password (or a program no installer
     // sent) left owed, with this run's password; asked here only when the
     // installers' step didn't ask it.
