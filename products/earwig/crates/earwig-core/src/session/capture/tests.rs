@@ -207,6 +207,64 @@ fn replayed_loopback_capture_shows_a_short_connection_and_decoded_http() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A request sent to earwig's tap reaches the app over the tap's own
+/// connection, which capture sees too (it ends at the app's listening
+/// port). The tap's row has the real client; capture's would be a second
+/// row for the same call (measured with uvicorn and `earwig stream
+/// --tap`: two rows per request in 0.8.0).
+#[test]
+fn a_request_through_the_tap_is_not_captured_again() {
+    let dir = std::env::temp_dir().join(format!("earwig-replay-tap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("lo0.pcap");
+    let tap_end: SocketAddr = "127.0.0.1:61001".parse().unwrap();
+    let mut t = Tcp {
+        c: tap_end,
+        s: "127.0.0.1:8000".parse().unwrap(),
+        cseq: 7000,
+        sseq: 9000,
+    };
+    let frames: Vec<(u64, Vec<u8>)> = [
+        t.seg(true, SYN, b""),
+        t.seg(false, SYN_ACK, b""),
+        t.seg(true, ACK, b""),
+        t.seg(true, ACK, REQUEST),
+        t.seg(false, ACK, RESPONSE),
+        t.seg(false, FIN, b""),
+        t.seg(true, FIN, b""),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, f)| (1_766_000_000_000 + i as u64, build::null(&f)))
+    .collect();
+    write_pcap(&path, 0, &frames);
+    let hub = hub();
+    hub.tap_clients
+        .lock()
+        .unwrap()
+        .insert(tap_end, (), crate::model::now_ms());
+    let tracker = Arc::new(Mutex::new(Tracker::new(None)));
+    lock(&tracker).update(
+        &[sock("0.0.0.0:8000", "0.0.0.0:0", ConnState::Listen)],
+        1_766_000_000_000 - 100,
+        |_| None,
+        |_| "server".into(),
+    );
+    let events = replay(&path, &hub, &tracker, Box::new(|_| Vec::new()));
+    let flows = events
+        .iter()
+        .filter(|e| matches!(e.event, Event::Flow(_)))
+        .count();
+    assert_eq!(flows, 0, "the tap shows this request: {events:#?}");
+    // The connection itself is still a row of Connections.
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.event, Event::Connection(c) if c.remote == tap_end))
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn replayed_ethernet_capture_names_tls_by_dns_then_sni() {
     let dir = std::env::temp_dir().join(format!("earwig-replay-en-{}", std::process::id()));

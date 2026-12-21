@@ -52,6 +52,8 @@ there would otherwise use (and move into) your real one.
   the reverse-DNS cache (`dns.rs`); the tracker's process names and DNS
   answers (`session/conns.rs`); capture DNS names (`capture/mod.rs`); the
   hub's tap and in-process client addresses; the proxy's refused hosts;
+  the hub's two-readings-of-one-call table (`session/samecall.rs`:
+  20,000 connections and 50,000 row aliases);
   the Traffic details panes (`earwig-ui/src/detail/`: built for the open
   row only, each body cut at 64 KB and a JSON tree at 5,000 values, let
   go when the row closes; the Profile pane too);

@@ -169,6 +169,24 @@ ways to read a session:
 Rows are upserted by id: a `Connection` or `Flow` event with an id seen
 before replaces the earlier row. A consumer does the same.
 
+**One call, one row** (`session/samecall.rs`). Two sources can see the
+same call: packet capture and earwig's interposer in a program earwig
+started. The interposer's reading wins (it knows the process and the
+call's real times), and it takes over the row capture already showed
+rather than adding one: capture decodes a request as soon as its bytes
+arrive, which can be before the app accepts the connection (the
+interposer only registers the connection then). Per connection, in
+order and of the same kind, each in-process call adopts the oldest
+capture row not yet taken; when capture saw the request 50 ms or more
+before the app read it, the row's note says how long it waited. A call
+between two programs earwig started (each with the interposer) is the
+server's row, with the caller as `Flow::peer_pid` / `peer_process`
+(details: "Caller"); the client's outbound copy is not shown. Capture
+leaves out requests that came through the tap (the tap's own row has
+them). Kept only once a session has the interposer: 20 000 connections
+of at most 16 rows, 50 000 row aliases, each let go after a day
+(`aging::AgedMap`).
+
 **`exited` is always the last event.** For a launched process the wait
 thread records the exit and the poll thread finishes: it stops capture
 and the proxy pump, lets a running profile window complete (up to 20 s),
@@ -492,11 +510,18 @@ words.
 | Node.js, inspector closed | no | earwig never opens it (no `SIGUSR1`) |
 | Rust, Go, native | no | `sample` totals only |
 
-"Profile the next calls" (`SessionView::profile_calls`, `:profile on`)
-starts repeat windows where a process has the agent or a reachable
-inspector (`profile::node::find_inspectors`: every node under the
-program, not one that only started another), each on its own thread so
-the windows run together; elsewhere it says why and starts nothing.
+"Profile the next calls" (`SessionView::profile_calls`, `p`,
+`:profile on`) starts repeat windows where a process has the agent or a
+reachable inspector (`profile::node::find_inspectors`: every node under
+the program, not one that only started another), each on its own thread
+so the windows run together; elsewhere it says why and what would make it
+work (`detail::profile::cannot_profile`, by runtime and by whether earwig
+started the program) and starts nothing. A program earwig started waits
+for its Python agent before the first window only while no node's
+inspector is open (a Node program's agent never comes). For an attached
+program the pane offers the restart (`:restart`, or `:restart inspect`:
+`RestartOptions::node_inspect`, `--inspect=127.0.0.1:0` added to the
+program's own `NODE_OPTIONS`).
 earwig's own connections to an inspector are remembered
 (`profile::node::mark_own`, 256 at most, a day unused) so the interposer
 in node does not report them as the app's requests.
@@ -761,6 +786,7 @@ by days.
 | tracker process names / DNS answers (`session/conns.rs`) | 4 096 / 8 192 | yes |
 | capture DNS names (`capture/mod.rs`) | 8 192 | yes |
 | tap and in-process client addresses (hub) | 50 000 each | yes |
+| one call, one row (`session/samecall.rs`, sessions with the interposer only) | 20 000 connections × 16 rows; 50 000 row aliases | yes |
 | proxy: refused hosts | 256 | yes (also from `ProxyStatus.rejected_hosts`) |
 | proxy: CA leaf certificates | 1 024 | yes (remade after 7 days) |
 | log files tailed | 256 | yes: a file the process no longer has open is closed a day later |

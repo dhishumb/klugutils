@@ -65,6 +65,10 @@ pub enum Action {
     Command,
     /// The next page of the hint row.
     HintPage,
+    /// Profile the next calls, or stop (`:profile on|off`).
+    ProfileCalls,
+    /// Close the details or Settings when open, else quit earwig.
+    Quit,
 }
 
 /// What a key did, for the window to say or do.
@@ -363,6 +367,11 @@ pub const TOPICS: &[Topic] = &[
                 "restart the program under earwig (shows the plan and asks first)",
             ),
             said(":restart decrypt", "the same, with HTTPS decryption"),
+            said(
+                ":restart inspect",
+                "the same, with Node's inspector open on 127.0.0.1 so its JavaScript can be \
+                 profiled per call",
+            ),
             said(":proxy on|off", "HTTPS proxy for my shells"),
             said(":export [FILE]", "write the session to one JSON file"),
         ],
@@ -370,11 +379,14 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: TOPIC_PROFILE,
         rows: &[
-            said(
-                ":profile on|off",
-                "profile the next calls: sample window after window until off, so each call's \
-                 Profile pane has data (as the pane's Profile the next calls button)",
+            row(
+                &[("p", A::ProfileCalls, "profile calls")],
+                "profile the next calls, or stop: sample window after window so each call made \
+                 meanwhile has its Profile pane (as the pane's button); where it cannot, says why \
+                 and what would make it work",
+                "",
             ),
+            said(":profile on|off", "the same, from the command line"),
             said("click a frame", "zoom the flame graph to it"),
         ],
     },
@@ -396,6 +408,12 @@ pub const TOPICS: &[Topic] = &[
             row(
                 &[("Tab", A::HintPage, "more")],
                 "the next page of the hint row, when it says ... 1/2",
+                "",
+            ),
+            row(
+                &[("q", A::Quit, "quit")],
+                "quit earwig, as closing the window does (an open row's details or Settings \
+                 close first; asks again when a program started here would stop with it)",
                 "",
             ),
         ],
@@ -725,6 +743,39 @@ mod tests {
         assert_eq!(k.feed(Stroke::Char('g')), Fed::Pending);
         assert_eq!(k.feed(Stroke::Char('q')), Fed::Unbound("gq".into()));
         assert_eq!(k.feed(Stroke::Char('j')), Fed::Action(Action::Down));
+        // q quits and p profiles, each one key, and neither starts a
+        // longer sequence (g then q is still not a key).
+        assert_eq!(k.feed(Stroke::Char('q')), Fed::Action(Action::Quit));
+        assert_eq!(k.feed(Stroke::Char('p')), Fed::Action(Action::ProfileCalls));
+        for (seq, _) in bindings() {
+            for c in ['q', 'p'] {
+                let st = strokes(seq);
+                assert!(
+                    st.len() == 1 || st[0] != Stroke::Char(c),
+                    "{seq} starts with {c}"
+                );
+            }
+        }
+    }
+
+    /// `q` is placed with the window's keys, `p` with profiling, and the
+    /// help says what each does.
+    #[test]
+    fn q_and_p_are_in_their_topics() {
+        let topic_of = |a: Action| {
+            TOPICS
+                .iter()
+                .find(|t| t.rows.iter().any(|r| r.binds.iter().any(|b| b.1 == a)))
+                .map(|t| t.name)
+        };
+        assert_eq!(topic_of(Action::Quit), Some(TOPIC_WINDOW));
+        assert_eq!(topic_of(Action::ProfileCalls), Some(TOPIC_PROFILE));
+        // Wide enough that no row is cut.
+        let text = help().render(320);
+        println!("{text}");
+        assert!(text.contains("quit earwig"), "{text}");
+        assert!(text.contains("profile the next calls, or stop"), "{text}");
+        assert!(text.contains(":restart inspect"), "{text}");
     }
 
     /// The hint rows, pinned at 80 and 120 columns: what the owner reads
@@ -785,6 +836,7 @@ mod tests {
                 "run ",
                 "restart",
                 "restart decrypt",
+                "restart inspect",
                 "proxy on",
                 "proxy off",
                 "export",
@@ -799,7 +851,11 @@ mod tests {
             complete("re"),
             (
                 "restart".into(),
-                vec!["restart".into(), "restart decrypt".into()]
+                vec![
+                    "restart".into(),
+                    "restart decrypt".into(),
+                    "restart inspect".into()
+                ]
             )
         );
         assert_eq!(complete("p").0, "pro");

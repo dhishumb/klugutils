@@ -283,6 +283,8 @@ fn envelopes() -> Vec<Envelope> {
         body_summary: None,
         detail_dropped: false,
         in_process: false,
+        peer_pid: None,
+        peer_process: None,
     };
     let tls_flow = Flow {
         id: 2,
@@ -317,6 +319,8 @@ fn envelopes() -> Vec<Envelope> {
         body_summary: None,
         detail_dropped: false,
         in_process: false,
+        peer_pid: None,
+        peer_process: None,
     };
     let grpc_flow = Flow {
         id: 3,

@@ -136,7 +136,7 @@ impl Sink for HubSink {
         let hub = self.late.hub()?;
         let tracker = self.late.tracker()?;
         {
-            lock(&hub.inproc_tuples).insert((local, remote), (), ts);
+            lock(&hub.inproc_tuples).insert((local, remote), pid, ts);
         }
         let (id, changed) =
             lock(tracker).inprocess_open(pid, local, remote, direction, ts, process_name);
@@ -167,7 +167,7 @@ impl Sink for HubSink {
         }
     }
 
-    fn flow(&self, mut f: Flow) {
+    fn flow(&self, f: Flow) {
         let Some(hub) = self.late.hub() else { return };
         if hub.stopping() {
             return;
@@ -178,11 +178,21 @@ impl Sink for HubSink {
         {
             return;
         }
+        // One call, one row: the server's end of a call between two
+        // watched processes, and a row capture put up first, taken over.
+        let other_end = hub.in_process_end(f.remote, f.local);
+        let Some(mut f) = hub.place_in_process(f, other_end) else {
+            return;
+        };
         if f.process.is_none()
             && let Some(pid) = f.pid
             && pid != hub.pid
         {
             f.process = Some(process_name(pid));
+        }
+        if let Some(peer) = other_end {
+            f.peer_pid = Some(peer);
+            f.peer_process = Some(process_name(peer));
         }
         hub.emit(Event::Flow(Box::new(f)));
     }
@@ -426,6 +436,9 @@ impl Launch {
     /// `exited`.
     pub(crate) fn attach(self, hub: &Arc<Hub>) -> Finisher {
         let _ = self.late.hub.set(Arc::clone(hub));
+        if lock(&self.receiver).is_some() {
+            hub.set_in_process();
+        }
         if let Some(a) = &self.agents {
             *lock(&hub.agents) = Some(Arc::clone(a));
         }
@@ -530,5 +543,230 @@ pub(crate) fn agent_label(a: &AgentHello) -> String {
         "python".into()
     } else {
         exe.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! One call, one Traffic row, when more than one source sees it: the
+    //! interposer and packet capture, or the interposer at both ends of a
+    //! call between two processes of the program (the owner's report of
+    //! 0.8.0: "the http traffic shows two entries for one call").
+
+    use super::*;
+    use crate::model::{FlowKind, HttpMessage, now_ms};
+    use crate::table::Query;
+
+    const SERVER_PID: u32 = 4100;
+    const CLIENT_PID: u32 = 4101;
+
+    fn addr(s: &str) -> SocketAddr {
+        s.parse().unwrap()
+    }
+
+    /// A launched session's hub and tracker, and the interposer's sink
+    /// feeding them.
+    fn setup() -> (Arc<Hub>, Arc<Mutex<Tracker>>, HubSink) {
+        let hub = Arc::new(super::super::hub::tests::hub(SERVER_PID, 100, 100));
+        let tracker = Arc::new(Mutex::new(Tracker::new(None)));
+        let late = Arc::new(Late {
+            hub: OnceLock::new(),
+            tracker: OnceLock::new(),
+            ranges: Arc::new(AwsRanges::embedded()),
+            proxy_addr: None,
+            status: Mutex::new(InProcessStatus::default()),
+            predicted: None,
+            told_traffic: Mutex::new(false),
+        });
+        let _ = late.hub.set(Arc::clone(&hub));
+        late.set_tracker(Arc::clone(&tracker));
+        hub.set_in_process();
+        (hub, tracker, HubSink { late })
+    }
+
+    /// `GET /health` on the connection `local`–`remote`, as one source
+    /// decodes it: the request alone, or with its `200`.
+    fn get_health(
+        id: u64,
+        pid: u32,
+        (local, remote): (SocketAddr, SocketAddr),
+        direction: Direction,
+        done: bool,
+        in_process: bool,
+    ) -> Flow {
+        let request = HttpMessage {
+            is_request: true,
+            method: Some("GET".into()),
+            path: Some("/health".into()),
+            version: "HTTP/1.1".into(),
+            complete: true,
+            ..HttpMessage::default()
+        };
+        let (req_bytes, resp_bytes) = (537, if done { 277 } else { 0 });
+        let (bytes_in, bytes_out) = match direction {
+            Direction::Inbound => (req_bytes, resp_bytes),
+            Direction::Outbound => (resp_bytes, req_bytes),
+        };
+        Flow {
+            id,
+            ts_ms: 1_000,
+            local,
+            remote,
+            direction,
+            kind: FlowKind::Http,
+            pid: Some(pid),
+            http: Some(request),
+            response: done.then(|| HttpMessage {
+                status: Some(200),
+                version: "HTTP/1.1".into(),
+                complete: true,
+                ..HttpMessage::default()
+            }),
+            end_ms: done.then_some(1_002),
+            bytes_in,
+            bytes_out,
+            bytes: bytes_in + bytes_out,
+            in_process,
+            ..Flow::default()
+        }
+    }
+
+    fn rows(hub: &Hub) -> Vec<Flow> {
+        hub.lock().flows.query(&Query::default(), 0)
+    }
+
+    /// The reported case: capture decodes the request before the app
+    /// has accepted the connection (the request waits in the kernel's
+    /// buffer), so its row goes out before the interposer says the
+    /// connection is the app's; capture's answer is then held back and
+    /// the interposer's own row arrives beside it. Two rows: one waiting
+    /// for ever ("…", 0 B out, no duration), one complete.
+    #[cfg(feature = "pcap")]
+    #[test]
+    fn a_request_captured_before_the_app_accepts_it_is_one_row() {
+        use crate::capture::Output;
+        let (hub, tracker, sink) = setup();
+        let (srv, cli) = (addr("127.0.0.1:8000"), addr("127.0.0.1:62672"));
+        let cap = hub.flow_id();
+        let out = |f: Flow| vec![Output::Flow(Box::new(f))];
+        let inbound = Direction::Inbound;
+        super::super::capture::apply(
+            &hub,
+            &tracker,
+            out(get_health(
+                cap,
+                SERVER_PID,
+                (srv, cli),
+                inbound,
+                false,
+                false,
+            )),
+        );
+        // The app accepts: the interposer reports the connection.
+        sink.opened(SERVER_PID, srv, cli, inbound, now_ms());
+        super::super::capture::apply(
+            &hub,
+            &tracker,
+            out(get_health(
+                cap,
+                SERVER_PID,
+                (srv, cli),
+                inbound,
+                true,
+                false,
+            )),
+        );
+        let ip = sink.next_flow_id();
+        sink.flow(get_health(ip, SERVER_PID, (srv, cli), inbound, false, true));
+        sink.flow(get_health(ip, SERVER_PID, (srv, cli), inbound, true, true));
+
+        let rows = rows(&hub);
+        assert_eq!(rows.len(), 1, "one call, one row: {rows:#?}");
+        let f = &rows[0];
+        assert_eq!(f.response.as_ref().and_then(|r| r.status), Some(200));
+        assert!(f.in_process, "the interposer's reading is kept");
+        assert_eq!(f.id, cap, "the row the table already shows is completed");
+    }
+
+    /// A call between two processes earwig watches from inside (a local
+    /// service calling another, both started under earwig): the client's
+    /// interposer and the server's each decode it.
+    #[test]
+    fn a_call_between_two_watched_processes_is_one_row() {
+        let (hub, _tracker, sink) = setup();
+        let (srv, cli) = (addr("127.0.0.1:8000"), addr("127.0.0.1:50001"));
+        let (inbound, outbound) = (Direction::Inbound, Direction::Outbound);
+        sink.opened(CLIENT_PID, cli, srv, outbound, now_ms());
+        let out = sink.next_flow_id();
+        // The client's request goes out before the server accepts.
+        sink.flow(get_health(
+            out,
+            CLIENT_PID,
+            (cli, srv),
+            outbound,
+            false,
+            true,
+        ));
+        sink.opened(SERVER_PID, srv, cli, inbound, now_ms());
+        let inb = sink.next_flow_id();
+        sink.flow(get_health(
+            inb,
+            SERVER_PID,
+            (srv, cli),
+            inbound,
+            false,
+            true,
+        ));
+        sink.flow(get_health(inb, SERVER_PID, (srv, cli), inbound, true, true));
+        sink.flow(get_health(
+            out,
+            CLIENT_PID,
+            (cli, srv),
+            outbound,
+            true,
+            true,
+        ));
+
+        let rows = rows(&hub);
+        assert_eq!(rows.len(), 1, "one call, one row: {rows:#?}");
+        let f = &rows[0];
+        assert_eq!(f.response.as_ref().and_then(|r| r.status), Some(200));
+        assert_eq!(f.direction, inbound, "shown from the server's side");
+        assert_eq!(f.pid, Some(SERVER_PID));
+        assert_eq!(f.peer_pid, Some(CLIENT_PID), "and the caller is named");
+    }
+
+    /// The same, when the server accepts first: the client's row never
+    /// shows.
+    #[test]
+    fn a_call_between_two_watched_processes_accepted_first_is_one_row() {
+        let (hub, _tracker, sink) = setup();
+        let (srv, cli) = (addr("127.0.0.1:8000"), addr("127.0.0.1:50002"));
+        let (inbound, outbound) = (Direction::Inbound, Direction::Outbound);
+        sink.opened(CLIENT_PID, cli, srv, outbound, now_ms());
+        sink.opened(SERVER_PID, srv, cli, inbound, now_ms());
+        let out = sink.next_flow_id();
+        let inb = sink.next_flow_id();
+        sink.flow(get_health(
+            out,
+            CLIENT_PID,
+            (cli, srv),
+            outbound,
+            false,
+            true,
+        ));
+        sink.flow(get_health(inb, SERVER_PID, (srv, cli), inbound, true, true));
+        sink.flow(get_health(
+            out,
+            CLIENT_PID,
+            (cli, srv),
+            outbound,
+            true,
+            true,
+        ));
+        let rows = rows(&hub);
+        assert_eq!(rows.len(), 1, "one call, one row: {rows:#?}");
+        assert_eq!(rows[0].direction, inbound);
+        assert_eq!(rows[0].peer_pid, Some(CLIENT_PID));
     }
 }

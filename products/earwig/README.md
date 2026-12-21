@@ -118,9 +118,10 @@ The keyboard works Ermine's way, with a one-row hint at the bottom:
 `j/k` rows, `gg/G`, `ctrl+d/u`, `Enter`/`o` details, `Esc` back one
 thing, `/` filter, `n/N`, `yy` copy the row (an HTTP request as curl),
 `yu` its URL, `gt/gT` and `1`-`9` views, `J/K` sessions, `xx` hide the
-title bar and tab strips, and `:` for commands (`:run`, `:attach`,
-`:restart`, `:restart decrypt`, `:proxy on|off`, `:export`, `:settings`,
-`:help`). A gear (Settings, `⌘,`) and `?` (Help) sit at the right end of
+title bar and tab strips, `p` profile the next calls, `q` quit, and `:`
+for commands (`:run`, `:attach`, `:restart`, `:restart decrypt`,
+`:restart inspect`, `:proxy on|off`, `:profile on|off`, `:export`,
+`:settings`, `:help`). A gear (Settings, `⌘,`) and `?` (Help) sit at the right end of
 the top strip; there is no menu bar. Settings live in a commented
 `config.toml` in earwig's folder (`earwig config` shows it). See
 [Keys, help and Settings](docs/USER_GUIDE.md#keys-help-and-settings).

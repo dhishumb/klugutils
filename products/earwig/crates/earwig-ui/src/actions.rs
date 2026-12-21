@@ -21,6 +21,8 @@ pub enum SessionAction {
     Restart,
     /// Open the restart dialog with HTTPS decryption ticked.
     RestartDecrypting,
+    /// Open the restart dialog with Node's inspector ticked.
+    RestartInspecting,
     StartTap,
     StopTap,
     /// Open the enable-capture dialog.
@@ -259,6 +261,8 @@ pub enum RestartFlow {
         plan: Box<RestartPlan>,
         decrypt: bool,
         malloc: bool,
+        /// Open Node's inspector in every node process.
+        inspect: bool,
     },
     /// Could not plan (another user's process, a system one, ...).
     Refused(String),
@@ -281,13 +285,15 @@ impl RestartFlow {
         !matches!(self, RestartFlow::Closed)
     }
 
-    /// Plan for `session` and open the dialog.
-    pub fn open(&mut self, session: &Session, decrypt: bool) {
+    /// Plan for `session` and open the dialog, with HTTPS decryption
+    /// and Node's inspector ticked as asked.
+    pub fn open(&mut self, session: &Session, decrypt: bool, inspect: bool) {
         *self = match session.restart_plan() {
             Ok(plan) => RestartFlow::Confirm {
                 plan: Box::new(plan),
                 decrypt,
                 malloc: false,
+                inspect,
             },
             Err(e) => RestartFlow::Refused(e.to_string()),
         };
@@ -299,6 +305,7 @@ impl RestartFlow {
             plan: Box::new(plan),
             decrypt,
             malloc: false,
+            inspect: false,
         };
     }
 
@@ -352,6 +359,7 @@ impl RestartFlow {
                     plan,
                     decrypt,
                     malloc,
+                    inspect,
                 } => {
                     ui.label(format!(
                         "This stops {} and starts it again under earwig, so its output \
@@ -426,6 +434,13 @@ impl RestartFlow {
                         );
                     ui.checkbox(malloc, "Record allocation stacks (slower)")
                         .on_hover_text("start it with MallocStackLogging=1 for the Profile tab's allocation sites");
+                    ui.checkbox(inspect, "Open Node's inspector (profile its JavaScript per call)")
+                        .on_hover_text(
+                            "adds --inspect=127.0.0.1:0 to NODE_OPTIONS for this program only: \
+                             each node process opens V8's inspector on a free loopback port, \
+                             which earwig samples. Other programs on this machine can reach that \
+                             port too while it runs.",
+                        );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         if ui
@@ -437,6 +452,7 @@ impl RestartFlow {
                                 RestartOptions {
                                     proxy: *decrypt,
                                     malloc_stacks: *malloc,
+                                    node_inspect: *inspect,
                                     ..RestartOptions::default()
                                 },
                             ));

@@ -363,6 +363,9 @@ pub struct RestartOptions {
     pub proxy: bool,
     /// Start with MallocStackLogging (allocation stacks; slower).
     pub malloc_stacks: bool,
+    /// Open Node's inspector in every node process
+    /// ([`crate::ProfileOptions::node_inspect`]).
+    pub node_inspect: bool,
     /// After SIGTERM, wait this long before SIGKILL.
     pub term_timeout: std::time::Duration,
     /// Wait at most this long for the listening ports to be free.
@@ -374,6 +377,7 @@ impl Default for RestartOptions {
         RestartOptions {
             proxy: false,
             malloc_stacks: false,
+            node_inspect: false,
             term_timeout: std::time::Duration::from_secs(8),
             port_timeout: std::time::Duration::from_secs(10),
         }

@@ -557,6 +557,7 @@ pub fn restart_process(
         env.push((k.clone(), v.clone()));
     }
     session.profile.malloc_stacks = opts.malloc_stacks;
+    session.profile.node_inspect |= opts.node_inspect;
     if opts.proxy && session.proxy.is_none() {
         session.proxy = Some(crate::proxy::ProxyOptions::default());
     }

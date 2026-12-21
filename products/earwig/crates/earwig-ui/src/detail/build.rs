@@ -669,6 +669,13 @@ impl Built {
             (Some(n), None) => g("Process", n.clone()),
             (None, None) => {}
         }
+        // A call between two watched processes: one row, the server's;
+        // this is who called.
+        match (&f.peer_process, f.peer_pid) {
+            (Some(n), Some(p)) => g("Caller", format!("{n} (pid {p}), also watched")),
+            (None, Some(p)) => g("Caller", format!("pid {p}, also watched")),
+            _ => {}
+        }
         let proto = match (f.kind, req.or(resp), f.stream_id) {
             (_, Some(m), Some(s)) => format!("{} stream {s}", m.version),
             (_, Some(m), None) => m.version.clone(),

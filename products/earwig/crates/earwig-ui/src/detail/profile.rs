@@ -35,32 +35,43 @@ pub const WHAT: &str = "What each process of the app was doing while this call w
      from sampling: not a trace of this request (other work at the same time shows too). Times \
      are samples × the interval between them.";
 pub const SAMPLING_ON: &str = "Profiling is on: earwig samples window after window, so calls \
-     made now get a profile.";
-pub const SAMPLING_OFF: &str = "Profiling is off. Profile the next calls (or :profile on) \
-     samples window after window until you stop it; then make the call again.";
-pub const NO_TIMED_PROFILER: &str = "No process of this program has a profiler that times its \
-     samples, so calls cannot be profiled one by one. Today that is earwig's agent in Python \
-     programs earwig started (restart the program under earwig: :restart), and Node's inspector \
-     (start node with --inspect, or the program with `earwig run --node-inspect`).";
+     made now get a profile. p (or Stop profiling) stops it.";
+pub const SAMPLING_OFF: &str = "Profiling is off, so calls get no samples. Press p (or Profile \
+     the next calls, or :profile on), then make the call again: earwig samples window after \
+     window until you press p again.";
+/// The start of what the pane (and `p`) says when no process can be
+/// profiled call by call; [`cannot_profile`] adds why and what would
+/// make it work.
+pub const NO_TIMED_PROFILER: &str = "This call cannot be profiled:";
 pub const NOT_RUNNING: &str = "The program is not running: this shows what was recorded.";
 /// Python, with the agent.
 pub const PYTHON_CAN: &str = "Python functions from earwig's agent. Time in a C call (a socket \
      read, a C extension) counts toward the Python function that made it; the interpreter's \
      native frames are a separate view (Profile tab, native) and are not mixed in here.";
-pub const PYTHON_NO_AGENT: &str = "earwig's agent is not in this process, so its Python \
-     functions cannot be sampled per call (only its interpreter's C frames, for a whole window). \
-     Restart the program under earwig (:restart) to load the agent.";
+/// Python earwig did not start: no agent.
+pub const PYTHON_NO_AGENT: &str = "earwig's agent is not in this process (earwig did not start \
+     it), so its Python functions cannot be sampled per call; earwig cannot load the agent into \
+     a running process. Restart under earwig (:restart) starts it again the same way, with the \
+     agent.";
+/// Python earwig started, whose agent did not connect.
+pub const PYTHON_AGENT_MISSING: &str = "earwig's agent did not connect from this process, so \
+     its Python functions cannot be sampled per call (the agent needs Python 3.8 or later, and a \
+     Python that lets earwig load its helper).";
 /// Node, its inspector open.
 pub const NODE_CAN: &str = "JavaScript functions from Node's inspector (V8's sampler; the main \
      thread, not worker threads). (idle) is the event loop waiting, (program) V8's own native \
      code, (garbage collector) the GC. A function V8 optimized into its caller can show as the \
      caller. Each sample's time is V8's clock, placed on earwig's by timing when each window \
      started and stopped.";
-/// Node, its inspector closed.
+/// Node earwig did not start, its inspector closed.
 pub const NODE_NO_INSPECTOR: &str = "Node's inspector is not open in this process, so its \
-     JavaScript cannot be sampled (earwig does not open it in a running process). Start node \
-     with --inspect, or the program with `earwig run --node-inspect`, then profile the next \
-     calls.";
+     JavaScript cannot be sampled; earwig does not open it in a running process. :restart \
+     inspect starts the program again under earwig with the inspector open (or start node with \
+     --inspect yourself).";
+/// Node earwig started, its inspector closed.
+pub const NODE_STARTED_NO_INSPECTOR: &str = "Node's inspector is not open in this process, so \
+     its JavaScript cannot be sampled. Start the program again with \
+     `earwig run --node-inspect COMMAND`, or node with --inspect.";
 #[cfg(not(target_os = "linux"))]
 pub const NATIVE_CAN: &str = "Native code is sampled with macOS `sample`, which reports totals \
      for a whole window and no time for each sample, so earwig cannot cut it to one call. A \
@@ -183,7 +194,59 @@ pub struct CallContext<'a> {
     /// A process has a profiler that times its samples (the agent, or
     /// a node with its inspector open).
     pub timed: bool,
+    /// earwig started the program (else it attached to it).
+    pub launched: bool,
     pub now_ms: Millis,
+}
+
+/// Why no call of this program can be profiled, and what would make it
+/// work, for the runtimes it has (the pane's line, and what `p` says).
+pub fn cannot_profile(processes: &[AppProcess], launched: bool) -> String {
+    let python = processes.iter().any(|p| p.runtime == RuntimeKind::Python);
+    let node = processes
+        .iter()
+        .any(|p| p.runtime == RuntimeKind::Node && !p.inspector);
+    let mut out = NO_TIMED_PROFILER.to_string();
+    if !launched {
+        out.push_str(
+            " earwig did not start this program (it attached to it), and earwig cannot add a \
+             profiler to a running process.",
+        );
+        if python {
+            out.push_str(
+                " Its Python needs earwig's agent, which loads when earwig starts the program: \
+                 Restart under earwig (or :restart) stops it and starts it again the same way, \
+                 with the agent.",
+            );
+        }
+        if node {
+            out.push_str(
+                " Its Node needs the inspector open: :restart inspect starts it again under \
+                 earwig with it (or start node with --inspect yourself).",
+            );
+        }
+    } else {
+        out.push_str(" no process of this program has a profiler that times its samples.");
+        if python {
+            out.push(' ');
+            out.push_str(PYTHON_AGENT_MISSING);
+        }
+        if node {
+            out.push_str(
+                " Its Node runs without the inspector: start the program again with \
+                 `earwig run --node-inspect COMMAND`, or node with --inspect.",
+            );
+        }
+    }
+    if python || node {
+        out.push_str(" Then press p and make the call again.");
+    } else {
+        out.push_str(
+            " Call by call, earwig profiles Python (its agent, in programs earwig starts) and \
+             Node (its inspector); this program is neither.",
+        );
+    }
+    out
 }
 
 /// What a click in the pane asks the session to do.
@@ -191,6 +254,9 @@ pub struct CallContext<'a> {
 pub enum CallAsk {
     /// Profile the next calls (true) or stop (false).
     ProfileCalls(bool),
+    /// Open the restart dialog (`:restart`), with Node's inspector
+    /// ticked when `inspect` (`:restart inspect`).
+    Restart { inspect: bool },
 }
 
 /// One process's block.
@@ -304,15 +370,14 @@ impl CallBuilt {
             }
         );
         let state = if !cx.live {
-            NOT_RUNNING
+            NOT_RUNNING.to_string()
         } else if cx.sampling {
-            SAMPLING_ON
+            SAMPLING_ON.to_string()
         } else if cx.timed {
-            SAMPLING_OFF
+            SAMPLING_OFF.to_string()
         } else {
-            NO_TIMED_PROFILER
-        }
-        .to_string();
+            cannot_profile(&cx.processes, cx.launched)
+        };
         let read: Vec<u64> = cx
             .profiles
             .iter()
@@ -600,6 +665,7 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                 lines.push(not_sampled());
                 PYTHON_CAN.to_string()
             }
+            RuntimeKind::Python if cx.launched => PYTHON_AGENT_MISSING.to_string(),
             RuntimeKind::Python => PYTHON_NO_AGENT.to_string(),
             RuntimeKind::Node if p.inspector || node_profiled => {
                 if !unplaced {
@@ -607,6 +673,7 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                 }
                 NODE_CAN.to_string()
             }
+            RuntimeKind::Node if cx.launched => NODE_STARTED_NO_INSPECTOR.to_string(),
             RuntimeKind::Node => NODE_NO_INSPECTOR.to_string(),
             RuntimeKind::Rust | RuntimeKind::Go | RuntimeKind::Native | RuntimeKind::Unknown => {
                 NATIVE_CAN.to_string()
@@ -646,6 +713,25 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
 
 // ------------------------------------------------------------- the drawing
 
+/// The restart the pane offers when no call can be profiled: only for a
+/// running program earwig attached to with Python or Node in it (a
+/// program earwig started is not restarted from here: `:restart` refuses
+/// it). With Node's inspector when a node runs without it.
+pub fn restart_ask(cx: &CallContext) -> Option<CallAsk> {
+    if !cx.live || cx.timed || cx.launched {
+        return None;
+    }
+    let python = cx
+        .processes
+        .iter()
+        .any(|p| p.runtime == RuntimeKind::Python);
+    let node = cx
+        .processes
+        .iter()
+        .any(|p| p.runtime == RuntimeKind::Node && !p.inspector);
+    (python || node).then_some(CallAsk::Restart { inspect: node })
+}
+
 /// Draw the pane. Returns what a click asked for.
 pub fn show(ui: &mut Ui, b: &mut CallBuilt, cx: &CallContext) -> Option<CallAsk> {
     let mut ask = None;
@@ -656,17 +742,31 @@ pub fn show(ui: &mut Ui, b: &mut CallBuilt, cx: &CallContext) -> Option<CallAsk>
             if cx.sampling {
                 if ui
                     .button("Stop profiling")
-                    .on_hover_text(":profile off")
+                    .on_hover_text("p, or :profile off")
                     .clicked()
                 {
                     ask = Some(CallAsk::ProfileCalls(false));
                 }
             } else if ui
                 .button("Profile the next calls")
-                .on_hover_text(":profile on: sample window after window until stopped")
+                .on_hover_text("p, or :profile on: sample window after window until stopped")
                 .clicked()
             {
                 ask = Some(CallAsk::ProfileCalls(true));
+            }
+        } else if let Some(a) = restart_ask(cx) {
+            let (label, hover) = match a {
+                CallAsk::Restart { inspect: true } => (
+                    "Restart under earwig with Node's inspector",
+                    ":restart inspect: shows the plan and asks first",
+                ),
+                _ => (
+                    "Restart under earwig",
+                    ":restart: shows the plan and asks first",
+                ),
+            };
+            if ui.button(label).on_hover_text(hover).clicked() {
+                ask = Some(a);
             }
         }
     });

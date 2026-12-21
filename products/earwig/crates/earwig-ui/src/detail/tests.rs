@@ -645,3 +645,34 @@ fn panes_go_round_and_small_helpers_read_right() {
     assert_eq!(visible(&tree, |i, _| i != 1), [0, 1, 4]);
     assert_eq!(visible(&tree, |_, _| false), [0]);
 }
+
+/// A call between two watched processes is one row, the server's; its
+/// General section names the caller after the process that served it.
+#[test]
+fn a_call_between_two_watched_processes_names_its_caller() {
+    let mut f = json_call();
+    f.pid = Some(4242);
+    f.process = Some("uvicorn".into());
+    f.peer_pid = Some(4343);
+    f.peer_process = Some("python3.13".into());
+    let g = Built::new(&f).general;
+    let at = |k: &str| g.iter().position(|(n, _)| n == k);
+    assert_eq!(
+        g[at("Caller").expect("a Caller line")].1,
+        "python3.13 (pid 4343), also watched"
+    );
+    assert_eq!(at("Caller"), at("Process").map(|i| i + 1));
+    f.peer_process = None;
+    let g = Built::new(&f).general;
+    assert!(
+        g.iter()
+            .any(|(n, v)| n == "Caller" && v == "pid 4343, also watched")
+    );
+    // An ordinary row has none.
+    assert!(
+        Built::new(&json_call())
+            .general
+            .iter()
+            .all(|(n, _)| n != "Caller")
+    );
+}

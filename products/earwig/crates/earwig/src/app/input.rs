@@ -129,6 +129,9 @@ impl EarwigApp {
                     if a != Action::HintPage {
                         self.hint_page = 0;
                     }
+                    if a != Action::Quit {
+                        self.quit_armed = None;
+                    }
                     self.act_key(a, ctx);
                 }
                 Fed::Pending => self.hint_page = 0,
@@ -169,6 +172,14 @@ impl EarwigApp {
                 );
             }
             Action::Back => self.escape(),
+            Action::Quit => self.quit_key(ctx),
+            Action::ProfileCalls => match self.sessions.get_mut(self.active) {
+                Some(s) => match s.toggle_profile_calls() {
+                    Ok(m) => self.say(Said::Good, m),
+                    Err(e) => self.say(Said::Bad, e),
+                },
+                None => self.say(Said::Note, "no session to profile: open one first"),
+            },
             Action::NextSession | Action::PrevSession => {
                 let n = self.sessions.len();
                 if n == 0 {
@@ -219,6 +230,47 @@ impl EarwigApp {
         }
     }
 
+    /// `q`: Settings, a dialog or an open row's details close first; from
+    /// the table it quits as closing the window does (`on_exit` stops the
+    /// shells' proxy, dropping the sessions stops what they started).
+    /// While a program started here runs (it stops with earwig), the
+    /// first `q` says so and a second, next, quits.
+    pub(crate) fn quit_key(&mut self, ctx: &Context) {
+        if self.settings.is_some() {
+            self.settings = None;
+            return;
+        }
+        if let Some(s) = self.sessions.get_mut(self.active) {
+            if s.dialog_open() {
+                self.say(Said::Note, "a dialog is open: its buttons or Esc close it");
+                return;
+            }
+            if s.close_details() {
+                return;
+            }
+        }
+        let started: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|s| s.session().info().launched && s.session().is_running())
+            .map(|s| s.title().to_string())
+            .collect();
+        if !started.is_empty() && self.quit_armed.is_none() {
+            self.quit_armed = Some(Instant::now());
+            self.say(
+                Said::Note,
+                format!(
+                    "q again to quit: {} started here stop{} with earwig",
+                    started.join(", "),
+                    if started.len() == 1 { "s" } else { "" }
+                ),
+            );
+            return;
+        }
+        self.quitting = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     /// Esc: the newest of Settings and the table's details or filter.
     pub(crate) fn escape(&mut self) {
         let table_at = self
@@ -255,11 +307,11 @@ impl EarwigApp {
             ("run", cmd) => self.handle(PickerAction::Launch(cmd.to_string())),
             ("attach", "") => self.say(Said::Note, "usage: :attach PID or :attach NAME"),
             ("attach", what) => self.attach_named(what),
-            ("restart", "" | "decrypt") => match session {
-                Some(s) => s.run_action(if arg.is_empty() {
-                    SessionAction::Restart
-                } else {
-                    SessionAction::RestartDecrypting
+            ("restart", "" | "decrypt" | "inspect") => match session {
+                Some(s) => s.run_action(match arg {
+                    "decrypt" => SessionAction::RestartDecrypting,
+                    "inspect" => SessionAction::RestartInspecting,
+                    _ => SessionAction::Restart,
                 }),
                 None => self.say(Said::Note, "no session to restart: open one first"),
             },

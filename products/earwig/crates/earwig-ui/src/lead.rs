@@ -48,6 +48,7 @@ pub fn button_label(a: SessionAction) -> &'static str {
     match a {
         SessionAction::Restart => "Restart under earwig",
         SessionAction::RestartDecrypting => "Restart under earwig with HTTPS decryption",
+        SessionAction::RestartInspecting => "Restart under earwig with Node's inspector",
         SessionAction::EnableCapture => "Enable full capture",
         SessionAction::StartTap => "Tap incoming requests",
         SessionAction::StopTap => "Stop tap",
@@ -60,6 +61,7 @@ pub fn command_for(a: SessionAction) -> Option<&'static str> {
     match a {
         SessionAction::Restart => Some(":restart"),
         SessionAction::RestartDecrypting => Some(":restart decrypt"),
+        SessionAction::RestartInspecting => Some(":restart inspect"),
         _ => None,
     }
 }
@@ -79,6 +81,11 @@ pub fn button_hover(a: SessionAction) -> &'static str {
             "Restarts the app under earwig (same command, folder and environment) with earwig's \
              HTTPS proxy, so the HTTPS calls it makes are decrypted too. Shows the plan and asks \
              first."
+        }
+        SessionAction::RestartInspecting => {
+            "Restarts the app under earwig (same command, folder and environment) with Node's \
+             inspector open in every node process (--inspect=127.0.0.1:0 in NODE_OPTIONS), so \
+             its JavaScript can be profiled call by call. Shows the plan and asks first."
         }
         SessionAction::Restart => {
             "Restarts the app: stops it and starts it again with the same command, folder and \

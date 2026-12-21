@@ -120,7 +120,15 @@ pub(crate) fn apply(hub: &Hub, tracker: &Mutex<Tracker>, outputs: Vec<Output>) {
         match out {
             // Decoded in-process already (programs earwig started).
             Output::Flow(f) if hub.is_in_process(f.local, f.remote) => {}
-            Output::Flow(f) => hub.emit(Event::Flow(f)),
+            // The tap's own connection to the app: the tap shows the
+            // request, with the real client.
+            Output::Flow(f)
+                if f.direction == crate::model::Direction::Inbound
+                    && hub.is_tap_client(f.remote) => {}
+            Output::Flow(f) => {
+                hub.captured_flow(&f);
+                hub.emit(Event::Flow(f));
+            }
             Output::DnsName { ip, name } => {
                 let changed = lock(tracker).set_dns_name(ip, &name, crate::model::now_ms());
                 emit_conns(hub, changed);

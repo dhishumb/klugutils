@@ -78,6 +78,26 @@ impl<K: Eq + Hash + Clone, V> AgedMap<K, V> {
         self.get(k, now).is_some()
     }
 
+    /// The value to change, marking it used; `None` (and gone) once
+    /// unused for a day.
+    pub(crate) fn get_mut<Q>(&mut self, k: &Q, now: Millis) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.get(k, now)?;
+        self.map.get_mut(k).map(|(v, _)| v)
+    }
+
+    /// Take `k` out.
+    pub(crate) fn remove<Q>(&mut self, k: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.remove(k).map(|(v, _)| v)
+    }
+
     /// The value without marking it used (for readers that only hold
     /// `&self`). A stale entry still answers until the next sweep.
     pub(crate) fn peek<Q>(&self, k: &Q) -> Option<&V>

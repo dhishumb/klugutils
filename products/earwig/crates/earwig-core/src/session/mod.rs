@@ -15,6 +15,7 @@ pub(crate) mod logs;
 mod profile;
 #[cfg(feature = "proxy")]
 mod proxy;
+mod samecall;
 mod ux;
 
 use std::ffi::OsStr;
@@ -320,7 +321,8 @@ impl Session {
             cmd.env("MallocStackLogging", "1");
         }
         if opts.profile.node_inspect {
-            let mut node_opts = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            // The program's own (a restart carries its environment).
+            let mut node_opts = spec_var(&spec, "NODE_OPTIONS").unwrap_or_default();
             if !node_opts.is_empty() {
                 node_opts.push(' ');
             }

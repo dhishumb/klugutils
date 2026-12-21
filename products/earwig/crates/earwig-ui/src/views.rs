@@ -299,6 +299,7 @@ fn call_context<'a>(
         processes,
         sampling: status.sampling,
         live: session.is_running() && !recorded,
+        launched: session.info().launched,
         now_ms: earwig_core::now_ms(),
     }
 }
@@ -865,6 +866,7 @@ impl SessionView {
             sampling: false,
             live: false,
             timed: false,
+            launched: false,
             now_ms: 0,
         };
         self.traffic.show_with(
@@ -880,10 +882,39 @@ impl SessionView {
             self.profile
                 .mark_timelines_read(&read, earwig_core::now_ms());
         }
-        if let Some(crate::detail::profile::CallAsk::ProfileCalls(on)) = ask {
-            self.action_error = self.profile_calls(on).err();
+        match ask {
+            Some(crate::detail::profile::CallAsk::ProfileCalls(on)) => {
+                self.action_error = self.profile_calls(on).err();
+            }
+            Some(crate::detail::profile::CallAsk::Restart { inspect }) => {
+                self.act(if inspect {
+                    SessionAction::RestartInspecting
+                } else {
+                    SessionAction::Restart
+                });
+            }
+            None => {}
         }
         self.release_detail();
+    }
+
+    /// The Profile pane of the Traffic row `f`, as text (tests, and the
+    /// owner's report): what the window would draw for it now.
+    #[doc(hidden)]
+    pub fn call_pane_text(&self, f: &Flow) -> String {
+        let main_name = self
+            .seen_app
+            .as_ref()
+            .map(|a| a.0.clone())
+            .unwrap_or_else(|| self.title.clone());
+        let cx = call_context(
+            &self.session,
+            &self.profile,
+            self.in_process.as_ref(),
+            &main_name,
+            self.recorded.is_some(),
+        );
+        crate::detail::profile::CallBuilt::new(f, &cx).text()
     }
 
     /// Profile the next calls (`:profile on`, the Profile pane's button):
@@ -903,23 +934,22 @@ impl SessionView {
         let python = self.in_process.as_ref().is_some_and(|s| {
             s.python.active() || s.python.state == earwig_core::ProbeState::Waiting
         });
-        let timed = python || {
-            let main_name = self
-                .seen_app
-                .as_ref()
-                .map(|a| a.0.clone())
-                .unwrap_or_else(|| self.title.clone());
-            crate::detail::profile::app_processes(
-                (self.session.pid(), &main_name),
-                self.session.overview().as_ref(),
-                &[],
-                self.session.profile_status().node_inspect,
-            )
-            .iter()
-            .any(|p| p.inspector)
-        };
-        if !timed {
-            return Err(crate::detail::profile::NO_TIMED_PROFILER.into());
+        let main_name = self
+            .seen_app
+            .as_ref()
+            .map(|a| a.0.clone())
+            .unwrap_or_else(|| self.title.clone());
+        let processes = crate::detail::profile::app_processes(
+            (self.session.pid(), &main_name),
+            self.session.overview().as_ref(),
+            &[],
+            self.session.profile_status().node_inspect,
+        );
+        if !python && !processes.iter().any(|p| p.inspector) {
+            return Err(crate::detail::profile::cannot_profile(
+                &processes,
+                self.session.info().launched,
+            ));
         }
         let req = earwig_core::ProfileRequest {
             duration: std::time::Duration::from_secs(self.profile.default_secs().into()),
@@ -929,7 +959,8 @@ impl SessionView {
         };
         self.session.start_profile(req).map_err(|e| e.to_string())?;
         Ok(format!(
-            "profiling the next calls: windows of {} s, one after another, until :profile off",
+            "profiling the next calls: windows of {} s, one after another, until p again (or \
+             :profile off)",
             self.profile.default_secs()
         ))
     }
@@ -1163,6 +1194,17 @@ impl SessionView {
         self.key_table()?.back()
     }
 
+    /// `q` in the table: close the row's details when they are open.
+    pub fn close_details(&mut self) -> bool {
+        self.key_table().is_some_and(|t| t.close_details())
+    }
+
+    /// `p`: profile the next calls, or stop when it runs.
+    pub fn toggle_profile_calls(&mut self) -> Result<String, String> {
+        let on = !self.session.profile_status().sampling;
+        self.profile_calls(on)
+    }
+
     /// A table key (`j`, `gg`, `Enter`, `/`, `n`, `yy`, ...) on the table
     /// the tab shows.
     pub fn table_key(&mut self, a: Action) -> Outcome {
@@ -1265,6 +1307,12 @@ impl SessionView {
 
     pub fn session(&self) -> &Session {
         &self.session
+    }
+
+    /// What earwig's helpers inside a program it started report, as last
+    /// read.
+    pub fn in_process(&self) -> Option<&earwig_core::InProcessStatus> {
+        self.in_process.as_ref()
     }
 
     pub fn title(&self) -> &str {
@@ -1569,8 +1617,9 @@ impl SessionView {
     fn act(&mut self, a: SessionAction) {
         self.action_error = None;
         match a {
-            SessionAction::Restart => self.restart.open(&self.session, false),
-            SessionAction::RestartDecrypting => self.restart.open(&self.session, true),
+            SessionAction::Restart => self.restart.open(&self.session, false, false),
+            SessionAction::RestartDecrypting => self.restart.open(&self.session, true, false),
+            SessionAction::RestartInspecting => self.restart.open(&self.session, false, true),
             SessionAction::StartTap => {
                 // Several ports (podman's gvproxy, an app with an admin
                 // port): ask which one first.

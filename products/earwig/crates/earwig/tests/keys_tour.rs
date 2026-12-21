@@ -651,3 +651,84 @@ fn the_command_line_completes_and_runs() {
     assert!(file.exists(), "{:?}", h.state().message());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+// ------------------------------------------------------------------ q
+
+/// `q`: Settings, then an open row's details close first; from the table
+/// it quits. In any text box (the filter, the `:` line, the help's
+/// search) it is a q.
+#[test]
+fn q_closes_what_is_open_then_quits_and_is_a_q_in_text() {
+    let mut h = harness(
+        shell(vec![view(support::api_session())], None),
+        Vec2::new(1400.0, 900.0),
+        false,
+    );
+    // In the table's search box: typed, not a key.
+    typ(&mut h, "/");
+    typ(&mut h, "q");
+    assert_eq!(traffic(&h).query().search, "q", "q went to the filter box");
+    assert!(!h.state().quitting());
+    press(&mut h, Key::Enter);
+    press(&mut h, Key::Escape);
+    assert!(!traffic(&h).has_filter());
+    // In the command line: typed.
+    typ(&mut h, ":");
+    typ(&mut h, "q");
+    assert_eq!(h.state().command_line(), Some("q"));
+    assert!(!h.state().quitting());
+    press(&mut h, Key::Escape);
+    // In the help: its search.
+    typ(&mut h, "?");
+    typ(&mut h, "q");
+    assert_eq!(h.state().help().unwrap().filter(), "q");
+    assert!(!h.state().quitting());
+    press(&mut h, Key::Escape);
+    press(&mut h, Key::Escape);
+    assert!(h.state().help().is_none());
+    // An open row's details close first, the row stays selected.
+    typ(&mut h, "j");
+    press(&mut h, Key::Enter);
+    assert!(traffic(&h).details_open());
+    typ(&mut h, "q");
+    assert!(!traffic(&h).details_open(), "q closed the details");
+    assert!(selected_id(&h).is_some(), "and kept the row");
+    assert!(!h.state().quitting());
+    // Settings close first.
+    press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
+    assert!(h.state().settings_open());
+    typ(&mut h, "q");
+    assert!(!h.state().settings_open(), "q closed Settings");
+    assert!(!h.state().quitting());
+    // From the table: quit (nothing started here runs: a recording).
+    typ(&mut h, "q");
+    assert!(h.state().quitting(), "q from the table quits");
+}
+
+/// With a program started here running (it stops with earwig), the first
+/// `q` says so; another key in between starts over; a second `q` quits.
+#[test]
+fn q_asks_again_when_a_program_started_here_would_stop() {
+    let opts = earwig_core::SessionOptions {
+        capture: false,
+        ..Default::default()
+    };
+    let s = Session::launch_with(&["/bin/sleep".to_string(), "60".to_string()], opts)
+        .expect("launch sleep");
+    let mut h = harness(
+        shell(vec![SessionView::new(s)], None),
+        Vec2::new(1400.0, 900.0),
+        false,
+    );
+    typ(&mut h, "q");
+    assert!(!h.state().quitting());
+    let said = h.state().message().unwrap_or_default().to_string();
+    assert!(said.starts_with("q again to quit: "), "{said}");
+    assert!(said.contains("stops with earwig"), "{said}");
+    typ(&mut h, "j");
+    typ(&mut h, "q");
+    assert!(!h.state().quitting(), "a key in between starts over");
+    typ(&mut h, "q");
+    assert!(h.state().quitting(), "q, q quits");
+    h.state().sessions()[0].session().stop();
+}

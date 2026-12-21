@@ -206,12 +206,23 @@ pub(crate) fn start_sampling(hub: &Arc<Hub>, req: ProfileRequest) -> Result<(), 
             {}
         }
         // Likewise a Python program earwig started: its agent connects
-        // once the interpreter is up (after `uv run` resolves, say).
+        // once the interpreter is up (after `uv run` resolves, say). Not
+        // when a node's inspector is open already: in a Node program the
+        // agent never comes, and the wait would last its whole grace
+        // (8 s) with no window.
         if req.runtime != profile::Runtime::Native {
+            let mut looked: Option<Instant> = None;
             while python_pending(&h)
                 && python_agents(&h).is_none()
                 && wait(&h, &guard, Duration::from_millis(100))
-            {}
+            {
+                if looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                    looked = Some(Instant::now());
+                    if !node::find_inspectors(h.pid, &hint_ports(&h), &[]).is_empty() {
+                        break;
+                    }
+                }
+            }
         }
         let mut known: Vec<node::Inspector> = Vec::new();
         let mut failed: Vec<u32> = Vec::new();

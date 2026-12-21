@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::aging::AgedSet;
+use crate::aging::{AgedMap, AgedSet};
 use crate::event::{
     Envelope, Event, ExitInfo, Notice, NoticeLevel, ProxyStatus, SCHEMA_VERSION, SessionInfo,
     TapStatus,
@@ -239,9 +239,15 @@ pub(crate) struct Hub {
     pub(crate) demo: AtomicBool,
     /// The Python agents' server (launched sessions).
     pub(crate) agents: Mutex<Option<Arc<crate::inproc::agent::AgentServer>>>,
-    /// Connections decoded in-process, as (local, remote). Bounded, and
-    /// each goes a day after it was last asked about.
-    pub(crate) inproc_tuples: Mutex<AgedSet<(SocketAddr, SocketAddr)>>,
+    /// Connections decoded in-process, as (local, remote), with the
+    /// process whose end it is. Bounded, and each goes a day after it was
+    /// last asked about.
+    pub(crate) inproc_tuples: Mutex<AgedMap<(SocketAddr, SocketAddr), u32>>,
+    /// The session has earwig's interposer (a launched program): rows
+    /// other readings put up are remembered for it to take over.
+    in_process_on: AtomicBool,
+    /// One call, one row ([`super::samecall`]).
+    same_call: Mutex<super::samecall::SameCall>,
     /// When [`Hub::sweep`] last ran (ms).
     swept: AtomicU64,
 }
@@ -313,7 +319,9 @@ impl Hub {
             reveal: AtomicBool::new(false),
             demo: AtomicBool::new(false),
             agents: Mutex::new(None),
-            inproc_tuples: Mutex::new(AgedSet::new(MAX_ADDRS)),
+            inproc_tuples: Mutex::new(AgedMap::new(MAX_ADDRS)),
+            in_process_on: AtomicBool::new(false),
+            same_call: Mutex::new(super::samecall::SameCall::default()),
         }
     }
 
@@ -325,14 +333,48 @@ impl Hub {
             .clone()
     }
 
-    /// Is this connection (as the process sees it) decoded in-process?
-    /// Then packet capture does not show it again.
+    /// Is this connection decoded in-process, at either end (capture
+    /// may have attributed it to the server while the interposer reports
+    /// the client's end)? Then packet capture does not show it again.
     #[cfg_attr(not(feature = "pcap"), allow(dead_code))]
     pub(crate) fn is_in_process(&self, local: SocketAddr, remote: SocketAddr) -> bool {
+        let now = now_ms();
+        let mut t = self.inproc_tuples.lock().unwrap_or_else(|e| e.into_inner());
+        t.contains(&(local, remote), now) || t.contains(&(remote, local), now)
+    }
+
+    /// The process whose end of a connection is `local` (as it sees it),
+    /// when the interposer reported it.
+    pub(crate) fn in_process_end(&self, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
         self.inproc_tuples
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&(local, remote), now_ms())
+            .get(&(local, remote), now_ms())
+            .copied()
+    }
+
+    /// The session has earwig's interposer (a launched program).
+    pub(crate) fn set_in_process(&self) {
+        self.in_process_on.store(true, Ordering::Relaxed);
+    }
+
+    fn same_call(&self) -> MutexGuard<'_, super::samecall::SameCall> {
+        self.same_call.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Packet capture is showing `f`: remembered, where the interposer
+    /// runs, so its reading of the same exchange takes the row over.
+    #[cfg_attr(not(feature = "pcap"), allow(dead_code))]
+    pub(crate) fn captured_flow(&self, f: &Flow) {
+        if self.in_process_on.load(Ordering::Relaxed) {
+            self.same_call().captured(f, now_ms());
+        }
+    }
+
+    /// The interposer's flow `f`, placed on its row ([`super::samecall`]):
+    /// `None` when another row shows the call.
+    pub(crate) fn place_in_process(&self, f: Flow, other_end: Option<u32>) -> Option<Flow> {
+        self.same_call().in_process(f, other_end, now_ms())
     }
 
     /// Run `f` when the session stops (now, if it already has).
@@ -734,6 +776,7 @@ impl Hub {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .sweep(now);
+        self.same_call().sweep(now);
         // Per-sample times of a profile window: the hub's copy is for
         // exports and new subscribers and is never read again, so a day
         // after the window it goes (the totals stay).

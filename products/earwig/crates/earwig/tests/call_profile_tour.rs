@@ -229,15 +229,17 @@ fn the_profile_pane_of_real_calls_pictured() {
         "api_crunch_for_earwig",
         "service_crunch_for_earwig",
         profile::PYTHON_CAN,
-        // That recording's node ran without its inspector.
-        profile::NODE_NO_INSPECTOR,
+        // That recording's node ran without its inspector, in a program
+        // earwig started (`earwig run`): how to start it with one.
+        profile::NODE_STARTED_NO_INSPECTOR,
         profile::NATIVE_CAN,
     ] {
         assert!(has(&h, want), "{want}");
     }
     assert!(!has(&h, SECRET));
-    // No button to profile a recording.
+    // No button to profile a recording, nor to restart one.
     assert!(!has(&h, "Profile the next calls"));
+    assert!(!has(&h, "Restart under earwig"));
     shot(&mut h, "call-profile-01-api-call");
 
     // The same call, the API's flame graph open.
@@ -300,6 +302,8 @@ struct Pane {
     sampling: bool,
     live: bool,
     timed: bool,
+    /// earwig started the program.
+    launched: bool,
     asked: Option<CallAsk>,
 }
 
@@ -312,6 +316,7 @@ impl Pane {
             sampling: self.sampling,
             live: self.live,
             timed: self.timed,
+            launched: self.launched,
             now_ms: earwig_core::now_ms(),
         }
     }
@@ -338,6 +343,7 @@ fn pane(p: Pane) -> Harness<'static, Pane> {
                         sampling: p.sampling,
                         live: p.live,
                         timed: p.timed,
+                        launched: p.launched,
                         now_ms: earwig_core::now_ms(),
                     };
                     if let Some(a) = profile::show(ui, &mut p.built, &cx) {
@@ -385,6 +391,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         sampling: false,
         live: true,
         timed: true,
+        launched: false,
         asked: None,
     };
     p.built = CallBuilt::new(&f, &p.cx());
@@ -435,6 +442,7 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
         sampling: false,
         live: true,
         timed: false,
+        launched: false,
         asked: None,
     };
     p.built = CallBuilt::new(&g, &p.cx());
@@ -450,6 +458,35 @@ fn the_pane_before_profiling_and_without_a_timed_profiler() {
     let mut h = pane(p);
     assert!(!has(&h, "Profile the next calls"));
     shot(&mut h, "call-profile-05-no-timed-profiler");
+    // Attached (earwig did not start it): why, and the restart that
+    // makes it work, as a button (the Node needs its inspector).
+    assert!(text.contains("earwig did not start this program"), "{text}");
+    assert!(text.contains(":restart inspect"), "{text}");
+    h.get_by_label("Restart under earwig with Node's inspector")
+        .click();
+    settle(&mut h);
+    assert_eq!(h.state().asked, Some(CallAsk::Restart { inspect: true }));
+
+    // The same program started by earwig: no restart offered (`:restart`
+    // refuses one), and the command that would work instead.
+    let mut p = Pane {
+        built: CallBuilt::new(&g, &empty_cx()),
+        profiles: Vec::new(),
+        processes: h.state().processes.clone(),
+        sampling: false,
+        live: true,
+        timed: false,
+        launched: true,
+        asked: None,
+    };
+    p.built = CallBuilt::new(&g, &p.cx());
+    let text = p.built.text();
+    println!("--- no timed profiler, started by earwig ---\n{text}");
+    assert!(text.contains(profile::NODE_STARTED_NO_INSPECTOR), "{text}");
+    assert!(text.contains("earwig run --node-inspect"), "{text}");
+    assert!(!text.contains("did not start"), "{text}");
+    let h = pane(p);
+    assert!(!has(&h, "Restart under earwig"));
 }
 
 fn empty_cx() -> CallContext<'static> {
@@ -460,6 +497,7 @@ fn empty_cx() -> CallContext<'static> {
         sampling: false,
         live: false,
         timed: false,
+        launched: false,
         now_ms: 0,
     }
 }
@@ -476,6 +514,7 @@ fn the_recorded_panes_as_text() {
         sampling: false,
         live: false,
         timed: true,
+        launched: false,
         now_ms: earwig_core::now_ms(),
     };
     let api = e.info.process.pid;
@@ -557,6 +596,7 @@ fn recorded_cx<'a>(
         sampling: false,
         live: false,
         timed: true,
+        launched: false,
         now_ms: earwig_core::now_ms(),
     }
 }
@@ -666,6 +706,7 @@ fn node_blocks_say_why_they_have_no_samples() {
         sampling: false,
         live: false,
         timed: true,
+        launched: false,
         asked: None,
     });
     assert!(has(&h, "are not placed on calls"));
@@ -690,6 +731,7 @@ fn node_blocks_say_why_they_have_no_samples() {
         sampling: false,
         live: true,
         timed: true,
+        launched: false,
         asked: None,
     };
     p.built = CallBuilt::new(&g, &p.cx());
@@ -714,6 +756,7 @@ fn node_blocks_say_why_they_have_no_samples() {
         sampling: false,
         live: true,
         timed: false,
+        launched: false,
         asked: None,
     };
     p.built = CallBuilt::new(&g, &p.cx());
@@ -724,5 +767,6 @@ fn node_blocks_say_why_they_have_no_samples() {
     assert!(!text.contains(profile::NOT_SAMPLED_OFF));
     let mut h = pane(p);
     assert!(!has(&h, "Profile the next calls"));
+    assert!(has(&h, "Restart under earwig with Node's inspector"));
     shot(&mut h, "call-profile-11-node-inspector-closed");
 }

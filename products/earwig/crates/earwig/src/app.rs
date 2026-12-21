@@ -72,6 +72,11 @@ struct EarwigApp {
     titlebar: titlebar::Sync,
     /// Apply the config on the next frame (it was read without a context).
     pending_apply: bool,
+    /// When `q` last asked to be pressed again (a program started here
+    /// would stop).
+    quit_armed: Option<Instant>,
+    /// `q` asked the window to close.
+    quitting: bool,
 }
 
 impl EarwigApp {
@@ -102,6 +107,8 @@ impl EarwigApp {
             settings: None,
             titlebar: titlebar::Sync::default(),
             pending_apply: false,
+            quit_armed: None,
+            quitting: false,
         }
     }
 

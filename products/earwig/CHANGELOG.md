@@ -10,6 +10,21 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-21
+
+### Added
+
+- **`q` quits.** From the Traffic table `q` quits earwig, as closing the window does. An open row's details or Settings close first, and in a filter box, the `:` line or any other text field it types a q. When a program started here would stop with earwig, the first `q` says so and the second quits.
+- **`p` profiles the next calls**, or stops: the same as the Profile pane's button and `:profile on|off`. Where a call's program cannot be profiled, `p` says why and what would make it work.
+- **The Profile pane says why not, and offers the way.** For a program earwig attached to, the pane says earwig cannot add a profiler to a running process and offers "Restart under earwig"; for Node without its inspector, "Restart under earwig with Node's inspector" (`:restart inspect`, and a checkbox in the restart dialog). For a Node program earwig started without the inspector it gives the command.
+- A call between two programs earwig started shows its **Caller** in the details. Flows gained `peer_pid` and `peer_process` (added fields).
+
+### Fixed
+
+- **One call is one row.** A request that packet capture decoded before the app accepted the connection stayed as a pending row ("…", 0 B out) beside the finished one. The in-process reading now takes over capture's row; when the request waited 50 ms or more for the app, the row says how long. A call between two programs earwig started showed three rows and shows one, the server's. A request through the tap is no longer captured a second time.
+- A Node program earwig started is sampled within a second of turning profiling on; the first window used to start about 8 s late.
+- A restart that opens Node's inspector keeps the program's own `NODE_OPTIONS`.
+
 ## [0.8.0] - 2026-12-20
 
 ### Added

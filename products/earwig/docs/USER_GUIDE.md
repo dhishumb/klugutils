@@ -241,6 +241,8 @@ left for a few seconds.
 | `1`-`9` | view 1-9, as the strip lists them |
 | `J` / `K` | next / previous session |
 | `xx` | hide / show the title bar and the tab strips (remembered; on Linux the title bar is the window manager's, so the tab strips only) |
+| `p` | profile the next calls, or stop (as the Profile pane's button and `:profile on`, `:profile off`); where no call can be profiled it says why and what would make it work |
+| `q` | quit earwig, as closing the window does: Settings or an open row's details close first; while a program started here runs (it stops with earwig) a second `q` is needed |
 | `⌘,` (Linux: `ctrl+,`) | Settings |
 | `?` | the help |
 | `:` | the command line |
@@ -258,8 +260,9 @@ runs, Esc leaves.
 | `:attach PID` or `:attach NAME` | watch a running app: its pid, or a name the list shows (part of it will do; when several match, earwig lists them) |
 | `:restart` | restart the program under earwig (shows the plan and asks first) |
 | `:restart decrypt` | the same, with HTTPS decryption |
+| `:restart inspect` | the same, with Node's inspector open in every node process (`--inspect=127.0.0.1:0` in `NODE_OPTIONS`, for this program only), so its JavaScript can be profiled per call |
 | `:proxy on`, `:proxy off` | "HTTPS proxy for my shells" |
-| `:profile on`, `:profile off` | profile the next calls (the Profile pane's button): sample window after window until off |
+| `:profile on`, `:profile off` | profile the next calls (`p`, the Profile pane's button): sample window after window until off |
 | `:export [FILE]` | write the session to one JSON file |
 
 The "earwig did not start this app" lines name the command beside their
@@ -461,10 +464,20 @@ match them closely (the computer slept, the inspector answered slowly),
 the block says so and places none of that window's samples on calls. A
 function V8 optimized into its caller can show as the caller.
 
-Sampling is off until asked: **Profile the next calls** in the pane, or
-`:profile on`, samples window after window (the Profile tab's "Sample
-for" length, a sample every 5 ms) until **Stop profiling** or
-`:profile off`. Then make the call again. A sample is a code location
+Sampling is off until asked: `p`, **Profile the next calls** in the
+pane, or `:profile on`, samples window after window (the Profile tab's
+"Sample for" length, a sample every 5 ms) until `p` again, **Stop
+profiling** or `:profile off`. Then make the call again: the first
+window starts within a second.
+
+**An app earwig did not start** (attached, the usual case for a service
+started in a terminal): earwig cannot add a profiler to a running
+process, so its calls cannot be profiled one by one. The pane says so,
+and `p` says the same instead of starting anything. Its button
+**Restart under earwig** (`:restart`; **Restart under earwig with
+Node's inspector**, `:restart inspect`, when the app runs node) shows
+the plan, asks, and starts the app again the same way under earwig; then
+`p`. A sample is a code location
 (function, module, `file:line`): never an argument or a value, so a
 secret in a request does not reach a profile.
 
@@ -473,8 +486,10 @@ for its runtime and what would make a per-call profile possible:
 
 | Runtime | What the block says |
 | --- | --- |
-| Python without the agent (attached, not started by earwig) | its Python functions cannot be sampled per call; `:restart` loads the agent |
-| Node.js, inspector closed | its JavaScript cannot be sampled, and earwig does not open the inspector in a running process; start node with `--inspect`, or the program with `earwig run --node-inspect` |
+| Python without the agent (attached, not started by earwig) | its Python functions cannot be sampled per call; `:restart` starts it again with the agent |
+| Python started by earwig whose agent did not connect | the agent needs Python 3.8 or later, and a Python that lets earwig load its helper |
+| Node.js, inspector closed, attached | its JavaScript cannot be sampled, and earwig does not open the inspector in a running process; `:restart inspect`, or start node with `--inspect` |
+| Node.js, inspector closed, started by earwig | start the program again with `earwig run --node-inspect`, or node with `--inspect` |
 | Rust, Go, native | macOS `sample` reports totals for a whole window and no time per sample, so earwig cannot cut it to one call |
 
 A launcher (a shell, `uv`, `npm`) that only started the others is named in

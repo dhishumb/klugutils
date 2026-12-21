@@ -67,6 +67,11 @@ impl Shell {
         self.0.settings.is_some()
     }
 
+    /// `q` asked the window to close.
+    pub fn quitting(&self) -> bool {
+        self.0.quitting
+    }
+
     /// The help, when open.
     pub fn help(&self) -> Option<&earwig_ui::helpview::HelpView> {
         self.0.help.as_ref()

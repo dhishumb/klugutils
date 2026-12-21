@@ -663,6 +663,14 @@ pub struct Flow {
     /// connections on its real ports, no capture or proxy involved.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_process: bool,
+    /// The process at the other end of the call, when earwig watches it
+    /// too: a call between two processes of the program is one row, seen
+    /// from the server's side ([`Flow::pid`]), and this is the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_pid: Option<u32>,
+    /// Name of [`Flow::peer_pid`]'s process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_process: Option<String>,
     /// The AWS API call this flow is, when it is one: service, operation,
     /// region, resources, request id, error, throttling, retry attempt
     /// ([`crate::aws::analyze`], filled in by the session for every flow).
@@ -715,6 +723,8 @@ impl Default for Flow {
             process: None,
             tapped: false,
             in_process: false,
+            peer_pid: None,
+            peer_process: None,
             aws: None,
             body_summary: None,
             detail_dropped: false,

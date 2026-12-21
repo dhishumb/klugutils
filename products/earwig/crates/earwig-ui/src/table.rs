@@ -63,6 +63,8 @@ pub trait KeyTable {
     fn focus_search(&mut self);
     fn has_filter(&self) -> bool;
     fn back(&mut self) -> Option<&'static str>;
+    /// Close the selected row's details, when open (`q`).
+    fn close_details(&mut self) -> bool;
     fn newest_undo(&self) -> u64;
     /// The selected row as its details pane shows it.
     fn selected_details(&self) -> Option<String>;
@@ -89,6 +91,9 @@ impl<T: Tabular> KeyTable for TableView<T> {
     }
     fn back(&mut self) -> Option<&'static str> {
         TableView::back(self)
+    }
+    fn close_details(&mut self) -> bool {
+        TableView::close_details(self)
     }
     fn newest_undo(&self) -> u64 {
         TableView::newest_undo(self)
@@ -391,6 +396,14 @@ impl<T: Tabular> TableView<T> {
             self.query.set_filter(c, String::new());
         }
         self.filters.clear();
+    }
+
+    /// Close the selected row's details, when they are open (the
+    /// selection and the filter stay).
+    pub fn close_details(&mut self) -> bool {
+        let open = self.details_open();
+        self.details_open = false;
+        open
     }
 
     /// Esc: close the details or clear the filter, whichever was done
