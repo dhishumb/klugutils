@@ -1482,6 +1482,20 @@ preset = "tatami"
                 }][..]
             )
         );
+        // One press: the window alone on a workspace named after its app
+        // (alt+w is the workspaces mode; shift does it at once, as
+        // alt+shift+m beside alt+m).
+        assert_eq!(
+            km.lookup_direct(&c("alt+shift+w")),
+            Some(&[Action::MoveNodeToOwnWorkspace][..])
+        );
+        // Bound once only, so no other chord is shadowed or doubled.
+        let own = km
+            .direct()
+            .iter()
+            .filter(|(_, a)| a.contains(&Action::MoveNodeToOwnWorkspace))
+            .count();
+        assert_eq!(own, 1);
         assert_eq!(
             km.lookup_mode("workspaces", &c("s")),
             Some(&[Action::SpreadWorkspaces, Action::Normal][..])
@@ -1845,6 +1859,7 @@ preset = "tatami"
             "focus-monitor next",
             "profile save",
             "swap dfs-next",
+            "move-node-to-own-workspace",
             "exec-and-forget open -a Terminal",
         ] {
             assert_eq!(describe(&Action::parse_chain(line).unwrap()), line);

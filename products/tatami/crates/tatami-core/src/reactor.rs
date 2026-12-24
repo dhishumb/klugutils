@@ -1350,8 +1350,9 @@ impl<P: Platform> Reactor<P> {
             return self.prompt_key(keycode, mods, now);
         }
         // Ctrl and cmd chords go on as usual over the overview, but for
-        // its own ctrl+n / ctrl+r / ctrl+d (workspaces and monitors) and
-        // ctrl+p (always open this app here).
+        // its own ctrl+n / ctrl+r / ctrl+d (workspaces and monitors),
+        // ctrl+p (always open this app here) and ctrl+o (the window alone
+        // on a workspace of its own).
         if self.overview
             && let RawKeyEvent::Down { keycode, mods, .. } = raw
             && !mods.cmd
@@ -1360,7 +1361,7 @@ impl<P: Platform> Reactor<P> {
                     && !mods.shift
                     && matches!(
                         self.p.keyname(keycode),
-                        Some(KeyName::Char('n' | 'r' | 'd' | 'p'))
+                        Some(KeyName::Char('n' | 'r' | 'd' | 'p' | 'o'))
                     )))
         {
             return self.overview_key(keycode, mods, now);
@@ -2184,6 +2185,22 @@ impl<P: Platform> Reactor<P> {
                 self.overview_pin(current);
                 KeyDisposition::Swallow
             }
+            // ctrl+o: the highlighted window alone on a workspace of its
+            // app's name, as alt+shift+w does for the focused one; the
+            // list stays, the highlight on the window where it went.
+            OverviewAct::OwnWorkspace => {
+                let said = match current {
+                    Some(OverviewItem::Window(w)) if self.wins.contains_key(w) => {
+                        self.move_to_own_ws(w, false).err()
+                    }
+                    _ => Some("ctrl+o: highlight a window first".to_string()),
+                };
+                if let Some(msg) = said {
+                    self.flash = Some((msg, self.now + FLASH_FOR));
+                    self.status_dirty = true;
+                }
+                KeyDisposition::Swallow
+            }
             OverviewAct::Expand => {
                 let m = match current {
                     Some(OverviewItem::Monitor(m)) => Some(m),
@@ -2711,6 +2728,12 @@ impl<P: Platform> Reactor<P> {
         if let Err(e) = self.move_node(w, to, false) {
             tracing::info!("overview: move failed: {e}");
         }
+        self.overview_moved(w);
+    }
+
+    /// The list after `w` was sent somewhere: that monitor expanded, the
+    /// highlight on the window.
+    fn overview_moved(&mut self, w: WindowId) {
         if let Some(m) = self.wins.get(w).map(|m| self.ws_monitor(m.ws))
             && !self.overview_open.contains(&m)
         {
@@ -3915,6 +3938,86 @@ impl<P: Platform> Reactor<P> {
                 None
             }
         }
+    }
+
+    /// `move-node-to-own-workspace` (`alt+shift+w`, `ctrl+o` on the
+    /// overview): `id` alone on a workspace of its own, found exactly as
+    /// `new_window = "own-workspace"` finds one for a new window
+    /// (`own_workspace`): an empty workspace called the app's name
+    /// (`chrome`, one you made included) wherever it is, else a new one
+    /// on the window's monitor (`chrome`, then `chrome-2`), hidden until
+    /// shown and not kept, so it goes with the window. `follow` (the
+    /// chord) shows it on its monitor with the window focused; the
+    /// overview sends it as `⇧←`/`⇧→` do and keeps the list, the
+    /// highlight on the window. The workspace left is laid out again; one
+    /// it leaves empty goes as any other (`move_node`). A move that fails
+    /// (a native fullscreen window that will not leave it) leaves no new
+    /// workspace behind.
+    ///
+    /// The point is a window seen whole, so a float is tiled on the way
+    /// (the user's call: its own word no longer counts, as `alt+t`), and
+    /// a float already alone is tiled where it is. Any other window
+    /// already alone where it is (no other window in sight there) is left
+    /// be and that is said, as is one out of sight (minimised, hidden): it
+    /// has no tile to move, and `attach` would give it one. Our fullscreen
+    /// becomes the workspace's one tile, a native fullscreen one is asked
+    /// out of it and joins as a tile, as `move-node-to-workspace` takes
+    /// them. Returns what to say.
+    pub(super) fn move_to_own_ws(&mut self, id: WindowId, follow: bool) -> Result<String, String> {
+        let m = &self.wins[id];
+        let (from, app, kind) = (m.ws, m.w.app_name.clone(), m.w.kind);
+        let shown = if app.is_empty() { "the window" } else { &app }.to_string();
+        if m.w.away() {
+            return Err(format!("{shown} is minimised or hidden: nothing to move"));
+        }
+        if kind == WindowKind::Unmanaged {
+            return Err(format!("{shown} is not a window Tatami lays out"));
+        }
+        let alone = !self
+            .wins
+            .iter()
+            .any(|(o, x)| o != id && x.ws == from && !x.w.away());
+        if kind == WindowKind::Floating {
+            self.apply_layout_arg(id, tatami_protocol::LayoutArg::Tiling);
+            self.relayout(from);
+            self.dirty = true;
+        }
+        if alone {
+            let msg = if kind == WindowKind::Floating {
+                format!("{shown} tiled: alone on {} already", self.ws_name(from))
+            } else {
+                format!("{shown} is already alone on {}", self.ws_name(from))
+            };
+            self.flash = Some((msg.clone(), self.now + FLASH_FOR));
+            self.status_dirty = true;
+            return Ok(msg);
+        }
+        let mon = self.ws_monitor(from);
+        let (to, how) = self
+            .own_workspace(mon, &app, true, &[id])
+            .ok_or_else(|| format!("no workspace could be made for {shown}"))?;
+        let name = self.ws_name(to).to_string();
+        let at = self.ws_monitor(to);
+        tracing::info!(app = %self.wins[id].w.app_label(), workspace = %name, monitor = %self.mon_uuid(at), how, "a window to a workspace of its own");
+        if follow {
+            // Shown on its own monitor, wherever the pointer is.
+            self.focused_monitor = at;
+        }
+        if let Err(e) = self.move_node(id, to, follow) {
+            // A workspace made for it, still empty, goes.
+            self.gc();
+            if !follow {
+                self.overview_rebuild(None);
+            }
+            return Err(e);
+        }
+        if !follow {
+            self.overview_moved(id);
+        }
+        Ok(format!(
+            "{shown} to workspace {name} on {}",
+            self.mon_label(at)
+        ))
     }
 
     /// One window each on `m`: every workspace not made or named by hand

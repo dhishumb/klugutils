@@ -10250,3 +10250,435 @@ fn minimums_that_cannot_fit_overlap_at_fixed_places_and_stay_put() {
         assert_eq!((t.frame(aw), t.frame(bw)), (fa, fb), "{layout:?}");
     }
 }
+
+// ---- move-node-to-own-workspace (alt+shift+w) ---------------------------------
+
+/// Never hose the desk: every window is on exactly one live workspace,
+/// a tile in exactly one tree and a float on exactly one list.
+fn assert_each_window_once(t: &T) {
+    for (id, m) in t.r.wins.iter() {
+        let title = &m.w.title;
+        assert!(
+            t.r.workspaces.contains_key(m.ws) && t.r.model.name_of(m.ws).is_some(),
+            "{title}: on no workspace"
+        );
+        let in_trees =
+            t.r.workspaces
+                .values()
+                .filter(|w| {
+                    t.r.tree
+                        .leaves(w.root)
+                        .into_iter()
+                        .any(|l| t.r.tree.window_of(l) == Some(id))
+                })
+                .count();
+        let in_floats =
+            t.r.workspaces
+                .values()
+                .filter(|w| w.floating.contains(&id))
+                .count();
+        let want = match m.w.kind {
+            _ if m.w.away() => (0, 0),
+            WindowKind::Tiled | WindowKind::Fullscreen => (1, 0),
+            WindowKind::Floating => (0, 1),
+            _ => (0, 0),
+        };
+        assert_eq!((in_trees, in_floats), want, "{title}: {:?}", m.w.kind);
+    }
+}
+
+/// `h` is on screen, not parked, and has the focus.
+fn assert_shown_and_focused(t: &mut T, h: WindowHandle, mons: &[Rect]) {
+    assert_eq!(t.focused(), Some(h), "focused");
+    let f = t.frame(h);
+    assert!(!is_parked(&f, mons), "parked at {f:?}");
+}
+
+fn alt_shift(code: u16) -> RawKeyEvent {
+    down(
+        code,
+        Mods {
+            alt: true,
+            shift: true,
+            ..Mods::default()
+        },
+    )
+}
+
+const K_O: u16 = 0x1F;
+
+#[test]
+fn alt_shift_w_puts_the_window_alone_on_a_workspace_named_after_its_app() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.chrome", "page", 400.0)],
+    );
+    t.focus(h[1]);
+    let one = t.ws_of(h[0]);
+    assert_eq!(t.ws_of(h[1]), one, "side by side to start with");
+    let count = t.r.model.workspaces_on(t.mon_id("m1")).len();
+    // The chord, as pressed.
+    assert_eq!(t.key(alt_shift(K_W)), KeyDisposition::Swallow);
+    t.drain();
+    t.settle();
+    let chrome = t.r.model.find("chrome").expect("named after the app");
+    assert_eq!(t.r.ws_monitor(chrome), t.mon_id("m1"), "on its monitor");
+    assert!(
+        !t.r.model.is_kept(chrome),
+        "not kept: it goes with the window"
+    );
+    assert_eq!(t.visible_name("m1"), "chrome", "shown at once");
+    assert_eq!(t.tiles_in(chrome), [h[1]], "alone there");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H), "full-size");
+    assert_shown_and_focused(&mut t, h[1], &[r(0.0, 0.0, W, H)]);
+    // The workspace it left keeps the other, laid out to the full width.
+    assert_eq!(t.ws_of(h[0]), one);
+    assert_eq!(t.tiles_in(one), [h[0]]);
+    assert_eq!(
+        t.r.model.workspaces_on(t.mon_id("m1")).len(),
+        count + 1,
+        "one workspace more, nothing else"
+    );
+    assert_each_window_once(&t);
+    let name = t.r.ws_name(one).to_string();
+    t.ok(&format!("workspace {name}"));
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "the other fills its own");
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn own_workspace_is_made_on_the_windows_monitor_and_the_other_is_left_be() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.chrome", "page", 400.0),
+            win("com.c", "c", W + 10.0),
+        ],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[1]);
+    let m2_shows = t.visible_name("m2");
+    let c_frame = t.frame(h[2]);
+    let resp = t.run("move-node-to-own-workspace");
+    assert!(resp.ok, "{}", resp.error);
+    let chrome = t.r.model.find("chrome").unwrap();
+    assert_eq!(t.r.ws_monitor(chrome), t.mon_id("m1"));
+    assert_eq!(t.visible_name("m1"), "chrome");
+    assert_eq!(
+        t.visible_name("m2"),
+        m2_shows,
+        "the other monitor unchanged"
+    );
+    assert_eq!(t.frame(h[2]), c_frame, "and its window unmoved");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H));
+    assert_shown_and_focused(&mut t, h[1], &[r(0.0, 0.0, W, H), r(W, 0.0, W, H)]);
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn a_second_window_of_the_same_app_gets_app_2() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.chrome", "page", 300.0),
+            win("com.chrome", "docs", 600.0),
+        ],
+    );
+    let one = t.ws_of(h[0]);
+    let name = t.r.ws_name(one).to_string();
+    t.focus(h[1]);
+    t.ok("move-node-to-own-workspace");
+    assert_eq!(ws_name_of(&t, h[1]), "chrome");
+    t.ok(&format!("workspace {name}"));
+    t.focus(h[2]);
+    t.ok("move-node-to-own-workspace");
+    assert_eq!(ws_name_of(&t, h[2]), "chrome-2");
+    assert_eq!(t.visible_name("m1"), "chrome-2");
+    assert_eq!(t.tiles_in(one), [h[0]], "a is left alone on its own");
+    assert_eq!(ws_name_of(&t, h[1]), "chrome", "the first stays put");
+    assert_shown_and_focused(&mut t, h[2], &[r(0.0, 0.0, W, H)]);
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn a_window_already_alone_stays_and_that_is_said() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.chrome", "page", 0.0)]);
+    t.focus(h[0]);
+    let ws = t.ws_of(h[0]);
+    let names = |t: &T| -> Vec<String> {
+        t.r.model
+            .workspaces_on(t.mon_id("m1"))
+            .into_iter()
+            .map(|w| t.r.ws_name(w).to_string())
+            .collect()
+    };
+    let before = names(&t);
+    t.calls();
+    let resp = t.run("move-node-to-own-workspace");
+    assert!(resp.ok, "not an error: {}", resp.error);
+    assert!(resp.stdout.contains("already alone"), "{}", resp.stdout);
+    let flash = t.r.flash.as_ref().map(|f| f.0.clone()).unwrap_or_default();
+    assert!(
+        flash.contains("already alone"),
+        "said in the status: {flash}"
+    );
+    assert_eq!(t.ws_of(h[0]), ws, "not moved");
+    assert_eq!(names(&t), before, "no workspace made");
+    assert!(
+        !t.calls()
+            .iter()
+            .any(|c| matches!(c, FakeCall::SetFrame { .. })),
+        "nothing moved on screen"
+    );
+    // A minimised neighbour does not count: it is out of sight.
+    let b = open_app(&mut t, "com.b", "b", "b");
+    t.fake().set_minimized(b, true).unwrap();
+    t.settle();
+    t.focus(h[0]);
+    let resp = t.run("move-node-to-own-workspace");
+    assert!(resp.stdout.contains("already alone"), "{}", resp.stdout);
+    assert!(t.r.model.find("chrome").is_none());
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn closing_the_moved_window_lets_its_workspace_go() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.chrome", "page", 400.0)],
+    );
+    let one = t.ws_of(h[0]);
+    let name = t.r.ws_name(one).to_string();
+    t.focus(h[1]);
+    t.ok("move-node-to-own-workspace");
+    assert!(t.r.model.find("chrome").is_some());
+    t.fake().remove_window(h[1]);
+    t.settle();
+    assert!(t.r.model.find("chrome").is_none(), "not kept: it went");
+    assert_eq!(t.visible_name("m1"), name, "back to the one before");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H));
+    assert_shown_and_focused(&mut t, h[0], &[r(0.0, 0.0, W, H)]);
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn a_float_is_tiled_on_the_way_and_a_fullscreen_tile_lands_as_a_tile() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.chrome", "page", 300.0),
+            win("com.code", "src", 600.0),
+        ],
+    );
+    t.focus(h[1]);
+    t.ok("layout floating");
+    let page = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[page].w.kind, WindowKind::Floating);
+    t.ok("move-node-to-own-workspace");
+    let chrome = t.r.model.find("chrome").unwrap();
+    // The point is the window seen whole: a float fills its new one.
+    assert_eq!(t.r.wins[page].w.kind, WindowKind::Tiled);
+    assert!(t.r.workspaces[chrome].floating.is_empty());
+    assert_eq!(t.tiles_in(chrome), [h[1]]);
+    assert_eq!(t.visible_name("m1"), "chrome");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H), "full-size");
+    assert_shown_and_focused(&mut t, h[1], &[r(0.0, 0.0, W, H)]);
+    assert_each_window_once(&t);
+    // Our fullscreen: the one tile of its new workspace.
+    let one = t.ws_of(h[0]);
+    let name = t.r.ws_name(one).to_string();
+    t.ok(&format!("workspace {name}"));
+    t.focus(h[2]);
+    t.ok("fullscreen");
+    t.ok("move-node-to-own-workspace");
+    let code = t.r.model.find("code").unwrap();
+    let src = t.r.by_handle[&h[2]];
+    assert_eq!(t.r.wins[src].w.kind, WindowKind::Tiled);
+    assert_eq!(t.tiles_in(code), [h[2]]);
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, W, H));
+    assert_shown_and_focused(&mut t, h[2], &[r(0.0, 0.0, W, H)]);
+    assert_eq!(t.tiles_in(one), [h[0]]);
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn a_float_already_alone_is_tiled_where_it_is() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.chrome", "page", 0.0)]);
+    t.focus(h[0]);
+    t.ok("layout floating");
+    let ws = t.ws_of(h[0]);
+    let n = t.r.workspaces.len();
+    let resp = t.run("move-node-to-own-workspace");
+    assert!(resp.ok && resp.stdout.contains("tiled"), "{resp:?}");
+    let page = t.r.by_handle[&h[0]];
+    assert_eq!(t.r.wins[page].w.kind, WindowKind::Tiled);
+    assert_eq!(t.ws_of(h[0]), ws, "not moved");
+    assert_eq!(t.r.workspaces.len(), n, "no workspace made");
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, W, H), "fills its workspace");
+    assert_shown_and_focused(&mut t, h[0], &[r(0.0, 0.0, W, H)]);
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn an_empty_workspace_of_the_apps_name_is_used_as_own_workspace_uses_it() {
+    // One rule with `new_window = "own-workspace"`: the `chrome` you made
+    // (kept, empty) takes the window, wherever it is, and is shown there.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.chrome", "page", 400.0),
+            win("com.c", "c", W + 10.0),
+        ],
+    );
+    let m2 = t.mon_id("m2");
+    t.fake().set_mouse(tatami_protocol::Point {
+        x: W + 100.0,
+        y: 100.0,
+    });
+    t.ok("workspace-new chrome");
+    let chrome = t.r.model.find("chrome").unwrap();
+    assert_eq!(t.r.ws_monitor(chrome), m2);
+    t.ok("workspace-back-and-forth");
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[1]);
+    let one = t.ws_of(h[0]);
+    t.ok("move-node-to-own-workspace");
+    assert_eq!(t.ws_of(h[1]), chrome, "the empty chrome took it");
+    assert!(t.r.model.find("chrome-2").is_none(), "no second one made");
+    assert_eq!(t.visible_name("m2"), "chrome", "shown on its monitor");
+    assert_eq!(t.r.ws_monitor(t.ws_of(h[0])), t.mon_id("m1"));
+    assert_eq!(t.tiles_in(one), [h[0]]);
+    assert_eq!(t.frame(h[1]), r(W, 0.0, W, H));
+    assert_shown_and_focused(&mut t, h[1], &[r(0.0, 0.0, W, H), r(W, 0.0, W, H)]);
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn a_failed_move_from_the_overview_leaves_no_workspace_behind() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.chrome", "page", 400.0)],
+    );
+    t.fake()
+        .set_native_fullscreen(h[1], true, r(0.0, 0.0, W, H));
+    t.settle();
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    t.ok("overview");
+    let page = t.r.by_handle[&h[1]];
+    let ws = t.r.wins[page].ws;
+    // It will not leave fullscreen.
+    t.fake().set_behaviour(
+        h[1],
+        Behaviour {
+            invalid: 1,
+            ..Behaviour::default()
+        },
+    );
+    let n = t.r.workspaces.len();
+    // What ctrl+o runs for the highlighted window (the overview does not
+    // list a window on a fullscreen Space of its own).
+    let err = t.r.move_to_own_ws(page, false).unwrap_err();
+    assert!(err.contains("fullscreen"), "said: {err}");
+    assert!(t.r.model.find("chrome").is_none(), "nothing left behind");
+    assert_eq!(t.r.workspaces.len(), n);
+    assert_eq!(t.r.wins[page].ws, ws, "still where it was");
+    assert!(t.r.overview, "the list stays");
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn a_native_fullscreen_window_is_asked_out_and_lands_alone() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.chrome", "page", 400.0)],
+    );
+    t.fake()
+        .set_native_fullscreen(h[1], true, r(0.0, 0.0, W, H));
+    t.settle();
+    t.focus(h[1]);
+    t.calls();
+    t.ok("move-node-to-own-workspace");
+    assert!(t.calls().contains(&FakeCall::SetFullscreen(h[1], false)));
+    t.settle();
+    let chrome = t.r.model.find("chrome").unwrap();
+    let page = t.r.by_handle[&h[1]];
+    assert_eq!(t.r.wins[page].w.kind, WindowKind::Tiled);
+    assert_eq!(t.tiles_in(chrome), [h[1]]);
+    assert_eq!(t.visible_name("m1"), "chrome");
+    assert_eq!(t.frame(h[1]), r(0.0, 0.0, W, H));
+    assert_shown_and_focused(&mut t, h[1], &[r(0.0, 0.0, W, H)]);
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn a_minimised_window_or_no_focus_moves_nothing() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.chrome", "page", 400.0)],
+    );
+    t.fake().set_minimized(h[1], true).unwrap();
+    t.settle();
+    let page = t.r.by_handle[&h[1]];
+    let ws = t.r.wins[page].ws;
+    // Focus never rests on a minimised window; asked all the same, it is
+    // refused rather than given a tile.
+    let err = t.r.move_to_own_ws(page, true).unwrap_err();
+    assert!(err.contains("minimised"), "{err}");
+    assert_eq!(t.r.wins[page].ws, ws);
+    assert!(t.r.wins[page].leaf.is_none());
+    assert!(t.r.model.find("chrome").is_none());
+    // No focused window: nothing happens.
+    t.r.focused = None;
+    let resp = t.run("move-node-to-own-workspace");
+    assert!(
+        !resp.ok && resp.error.contains("no focused window"),
+        "{resp:?}"
+    );
+    assert!(t.r.model.find("chrome").is_none());
+    assert_each_window_once(&t);
+}
+
+#[test]
+fn ctrl_o_on_the_overview_sends_the_highlighted_window_to_its_own() {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.chrome", "page", 400.0)],
+    );
+    t.fake()
+        .set_mouse(tatami_protocol::Point { x: 100.0, y: 100.0 });
+    t.focus(h[0]);
+    t.ok("overview");
+    let page = t.r.by_handle[&h[1]];
+    t.r.overview_sel =
+        t.r.overview_items
+            .iter()
+            .position(|&i| i == OverviewItem::Window(page))
+            .expect("listed");
+    assert_eq!(t.key(down(K_O, ctrl())), KeyDisposition::Swallow);
+    t.settle();
+    let chrome = t.r.model.find("chrome").expect("made");
+    assert_eq!(t.r.wins[page].ws, chrome);
+    assert_eq!(t.tiles_in(chrome), [h[1]]);
+    assert!(t.r.overview, "the list stays");
+    assert_eq!(
+        t.r.overview_items.get(t.r.overview_sel),
+        Some(&OverviewItem::Window(page)),
+        "the highlight follows the window"
+    );
+    assert_each_window_once(&t);
+    // Not on a window: said, nothing made.
+    t.r.overview_sel = 0;
+    let n = t.r.workspaces.len();
+    t.key(down(K_O, ctrl()));
+    assert_eq!(t.r.workspaces.len(), n);
+    let flash = t.r.flash.as_ref().map(|f| f.0.clone()).unwrap_or_default();
+    assert!(flash.contains("highlight a window"), "{flash}");
+}

@@ -23,7 +23,7 @@ pub enum KeyPat {
 }
 
 /// Which modifiers a trigger answers. Cmd never reaches the overview,
-/// and ctrl only as ctrl alone with `n`, `r`, `d` or `p`.
+/// and ctrl only as ctrl alone with `n`, `r`, `d`, `p` or `o`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModsPat {
     Any,
@@ -66,6 +66,9 @@ pub enum OverviewAct {
     SendMonitor,
     /// Move the highlighted window to a workspace, by name.
     MoveToWorkspace,
+    /// The highlighted window alone on a workspace named after its app
+    /// (`move-node-to-own-workspace`).
+    OwnWorkspace,
     NewWorkspace,
     Rename,
     Delete,
@@ -204,6 +207,12 @@ pub const OVERVIEW_TRIGGERS: &[Trigger<OverviewAct>] = &[
         OverviewAct::Pin,
     ),
     t(
+        K::Key(KeyName::Char('o')),
+        M::Ctrl,
+        W::Always,
+        OverviewAct::OwnWorkspace,
+    ),
+    t(
         K::Key(KeyName::Char('-')),
         M::Any,
         W::Listing,
@@ -307,6 +316,11 @@ pub const OVERVIEW_WORDS: &[(OverviewAct, &str, &str)] = &[
     (
         OverviewAct::MoveToWorkspace,
         "move the window to a workspace, by name",
+        "",
+    ),
+    (
+        OverviewAct::OwnWorkspace,
+        "the window alone on a workspace of its app's name",
         "",
     ),
     (

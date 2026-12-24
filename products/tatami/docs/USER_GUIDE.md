@@ -259,6 +259,7 @@ until `Esc` or `Enter`; the others leave after one.
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: a tall master on the left with the rest stacked beside it / a wide master on top with the rest in a row; `alt+shift+e` goes back to tiles |
 | `alt+shift+n` | a new workspace on the monitor under the pointer, shown at once; the sheet asks its name (see [Workspaces and monitors](#workspaces-and-monitors)) |
 | `alt+shift+m` | move this window to a workspace by name and go with it: the sheet lists the workspaces as you type, `Enter` on a name no workspace has makes it (kept, on the window's monitor), `Esc` cancels |
+| `alt+shift+w` | this window alone on a workspace named after its app, found as `new_window = "own-workspace"` finds one (an empty `chrome` you made, else a new `chrome`, then `chrome-2`, on the monitor it is on), shown at once with the window focused and filling it, a float tiled; a new one is not kept and goes when the window does. Already alone where it is: nothing moves, and the menu bar says so (see [Workspaces and monitors](#workspaces-and-monitors)) |
 | `alt+tab` | the previous workspace |
 | `alt+/` | every key, by topic, opened on the one you are in; `←`/`→` switch topic, typing filters all of them (see [The key sheet](#the-key-sheet)) |
 | `alt+i` | the output of the command under `[info]` in the config, on the sheet: a clock, the load, the network, whatever it prints as `label<TAB>value` lines, with bars for shares on Linux (see [The info sheet](#the-info-sheet)); refreshed while open, closed by any key |
@@ -327,6 +328,13 @@ This is the default (from 2.0.0; with its chooser, `new_window =
 - **Tiling is a move.** `alt+shift+m` and a workspace's name moves the
   focused window in beside the windows there (or `⇧Enter` on it in
   `alt+o`): it tiles as a split, and you go with it.
+- **And out again, one key.** `alt+shift+w` takes the focused window
+  out of the workspace it is in and gives it one of its own, named
+  after its app exactly as a program's first window gets one (an empty
+  `chrome` you made, else `chrome`, or `chrome-2` when `chrome` is
+  taken, on the monitor it is on), shown with the window filling it; a
+  float is tiled on the way. No name to type. The windows it left are
+  laid out again without it.
 - **Empty workspaces go.** When a workspace's last window closes,
   moves away, is minimised or is put away by its app (Teams' close
   button), its monitor shows another (where the window went, else
@@ -558,6 +566,28 @@ outline. From a shell or a binding: `move-node-to-workspace --create
 [--focus-follows-window] [name]` (no name asks on the sheet), or
 AeroSpace's `move-node-to-workspace web`, which makes a `web` that goes
 again when left empty.
+
+**Or to one of its own, no name asked.** `alt+shift+w`
+(`move-node-to-own-workspace`) puts the focused window alone on a
+workspace named after its app, found exactly as `new_window =
+"own-workspace"` finds one for a program's first window: an empty
+workspace called `chrome` (one you made, on any monitor) takes it;
+else a new `chrome`, then `chrome-2` for a second Chrome window sent
+the same way, made on the monitor the window is on (not the one under
+the pointer). The workspace is shown on its monitor at once with the
+window focused and filling it, and the workspace it left is laid out
+again; if that one is left empty it goes as any emptied workspace does.
+A new workspace is not kept: when the window closes it goes and the
+monitor shows the one before. A floating window is tiled on the way,
+since the point is to see it whole (`alt+t` floats it again); one
+already alone on its workspace is tiled where it is. Any other window
+already alone on its workspace stays where it is, and the menu bar says
+so. A window in Tatami's fullscreen becomes the workspace's one tile,
+and one in the app's own fullscreen is asked out of it and lands there
+as a tile, as `move-node-to-workspace` takes them; if it will not leave
+fullscreen, nothing moves and no workspace is left behind. In `alt+o`,
+`ctrl+o` does the same for the highlighted window without following
+it.
 
 **Tie an app to a workspace.** A rule sends every new window of an app
 to a workspace by name, without taking you there:
@@ -924,7 +954,8 @@ d        Google Chrome — Docs
   a name no workspace has makes one on the window's monitor (`Esc` goes
   back). The window is not followed: the list stays open, the monitor it
   went to expanded, the highlight on the window in its new place, and the
-  peek shows it there.
+  peek shows it there. `ctrl+o` sends the highlighted window alone to a
+  workspace named after its app (`alt+shift+w`'s), the same way.
 - `Enter` on a window focuses it; **or press a window's letter**. Either
   way the window is focused wherever it is: its workspace is switched to
   and the pointer moves to its monitor.

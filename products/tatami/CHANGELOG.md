@@ -6,6 +6,37 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.3.0] — 2026-12-23
+
+### Added
+
+- **One key gives a window a workspace of its own.** "sometimes a new
+  window will open and it for some reason does not open in a full view
+  ... then i want to push it to its own screen it requires a lot of key
+  presses. there should be something that i can press that will push it
+  to its own workspace. name should not be needed as our default
+  approach is app name." Before, it was `alt+shift+m`, typing a name and
+  Enter. `alt+shift+w` (`tatami move-node-to-own-workspace`) now takes
+  the focused window out of the workspace it is in and puts it alone on
+  a workspace named after its app, found by the same rule as `new_window
+  = "own-workspace"`: an empty `chrome` you made takes it, else a new
+  `chrome`, then `chrome-2`, on the monitor the window is on. That
+  workspace is shown at once with the window focused and filling it; a
+  floating window (the "does not open in a full view" case) is tiled on
+  the way, and one already alone is tiled where it is. The workspace it
+  left is laid out again without it; a new one is not kept, so it goes
+  when the window closes and the monitor shows the one before. Any
+  other window already alone on its workspace stays put and the menu
+  bar says so. Tatami's fullscreen becomes the one tile, and the app's
+  own fullscreen is asked out and lands as a tile, as
+  `move-node-to-workspace` takes them; a window that will not leave
+  fullscreen stays and leaves no empty workspace behind. A minimised
+  window is refused rather than given a tile. In `alt+o`,
+  `ctrl+o` does the same for the highlighted window and the list stays
+  open on it. The key help lists it under windows beside "move to a
+  workspace" and in the own-workspace topic. `alt+shift+w` is a new
+  binding of the preset: a config that binds it itself keeps its own.
+
 ## [3.2.0] — 2026-12-19
 
 ### Fixed

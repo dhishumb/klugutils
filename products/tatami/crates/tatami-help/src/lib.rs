@@ -501,32 +501,38 @@ fn plain(km: &Keymap<Action>, actions: &[Action]) -> Plain {
             "move to a workspace (a new name makes one)",
             "to workspace",
         ),
+        [Action::MoveNodeToOwnWorkspace] => p(
+            H::Windows,
+            8,
+            "move alone to a workspace of its app's name",
+            "own workspace",
+        ),
         [Action::MoveNodeToWorkspace { target, .. }] => match target {
             WorkspaceTarget::Name(n) => match digit(n) {
                 Some(d) => f(
                     H::Windows,
-                    8,
+                    9,
                     "move to workspace {}",
                     "to {}",
                     (d, n.clone()),
                 ),
                 None => p(
                     H::Windows,
-                    8,
+                    9,
                     &format!("move to workspace {n}"),
                     &format!("to {n}"),
                 ),
             },
             WorkspaceTarget::Next => f(
                 H::Windows,
-                9,
+                10,
                 "move to the {} workspace",
                 "to {}",
                 next_part(true),
             ),
             WorkspaceTarget::Prev => f(
                 H::Windows,
-                9,
+                10,
                 "move to the {} workspace",
                 "to {}",
                 next_part(false),
@@ -535,46 +541,46 @@ fn plain(km: &Keymap<Action>, actions: &[Action]) -> Plain {
         [Action::MoveNodeToMonitor { target, .. }] => match target {
             MonitorTarget::Dir(d) => f(
                 H::Windows,
-                10,
+                11,
                 "move to the monitor {}",
                 "to monitor",
                 dir_part(d),
             ),
             MonitorTarget::Next => f(
                 H::Windows,
-                11,
+                12,
                 "move to the {} monitor",
                 "to {} monitor",
                 next_part(true),
             ),
             MonitorTarget::Prev => f(
                 H::Windows,
-                11,
+                12,
                 "move to the {} monitor",
                 "to {} monitor",
                 next_part(false),
             ),
-            _ => p(H::Windows, 11, &described(), "to monitor"),
+            _ => p(H::Windows, 12, &described(), "to monitor"),
         },
         [Action::Swap { dir, .. }] => f(
             H::Windows,
-            12,
+            13,
             "swap with the one {}",
             "swap",
             dir_part(dir),
         ),
         [Action::SwapDfs { next }] => f(
             H::Windows,
-            13,
+            14,
             "swap with the {} window",
             "swap {}",
             next_part(*next),
         ),
-        [Action::FocusBackAndForth] => p(H::Windows, 14, "focus the window before", "last window"),
-        [Action::JoinWith(d)] => f(H::Windows, 15, "join the one {}", "join", dir_part(d)),
-        [Action::Close] => p(H::Windows, 16, "close", "close"),
+        [Action::FocusBackAndForth] => p(H::Windows, 15, "focus the window before", "last window"),
+        [Action::JoinWith(d)] => f(H::Windows, 16, "join the one {}", "join", dir_part(d)),
+        [Action::Close] => p(H::Windows, 17, "close", "close"),
         [Action::CloseAllWindowsButCurrent] => {
-            p(H::Windows, 17, "close all but this one", "close others")
+            p(H::Windows, 18, "close all but this one", "close others")
         }
         [Action::Split(SplitArg::Horizontal)] => p(
             H::Layout,
@@ -786,8 +792,8 @@ fn digit(n: &str) -> Option<u8> {
 
 /// The rows under [`topic::OWN_WORKSPACE`]: what it does, how to turn it
 /// off, how to pin an app, and the keys of this keymap that move a window
-/// to another workspace and a workspace to another monitor (`tatami …`
-/// when no key does).
+/// to another workspace, out to one of its own, and a workspace to
+/// another monitor (`tatami …` when no key does).
 fn own_workspace(km: &Keymap<Action>) -> Vec<(String, String)> {
     let window = km
         .direct()
@@ -795,6 +801,14 @@ fn own_workspace(km: &Keymap<Action>) -> Vec<(String, String)> {
         .find(|(_, a)| matches!(a, [Action::MoveNodeToWorkspaceCreate { .. }, ..]))
         .map_or_else(
             || "tatami move-node-to-workspace <name>".to_string(),
+            |(c, _)| c.to_string(),
+        );
+    let own = km
+        .direct()
+        .iter()
+        .find(|(_, a)| matches!(a, [Action::MoveNodeToOwnWorkspace, ..]))
+        .map_or_else(
+            || "tatami move-node-to-own-workspace".to_string(),
             |(c, _)| c.to_string(),
         );
     let to_monitor = km
@@ -864,6 +878,7 @@ fn own_workspace(km: &Keymap<Action>) -> Vec<(String, String)> {
             window,
             "move the window in beside others, as a split".into(),
         ),
+        (own, "and out again: alone on its own, chrome-2".into()),
         (
             to_monitor,
             "move the workspace to the monitor that way".into(),

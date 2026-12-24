@@ -148,6 +148,10 @@ impl<P: Platform> Reactor<P> {
                     String::new()
                 }))
             }
+            Action::MoveNodeToOwnWorkspace => {
+                let id = self.focused_win()?;
+                Ok(Reply::text(self.move_to_own_ws(id, true)?))
+            }
             Action::SpreadWorkspaces => {
                 let m = self.focused_monitor;
                 let n = self.spread_one_each(m);

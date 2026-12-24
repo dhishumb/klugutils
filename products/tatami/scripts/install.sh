@@ -1455,7 +1455,9 @@ Next steps:
   - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+o the
                      workspaces by name (Enter switches), alt+shift+n a new
                      one, alt+shift+m this window to one by name (a new
-                     name makes it), alt+f fullscreen, alt+t float, alt+i info.
+                     name makes it), alt+shift+w this window alone on one
+                     named after its app, alt+f fullscreen, alt+t float,
+                     alt+i info.
                      Hold Alt for the key sheet. Alt and the left button
                      drag a window, Alt and the right button resize it.
   - All keys:        tatami keymap
@@ -1521,7 +1523,8 @@ Next steps:
   - Try the keys:    alt+h/j/k/l focus, alt+shift+h/j/k/l move, alt+o the
                      workspaces by name (Enter switches), alt+shift+n a new
                      one, alt+shift+m this window to one by name (a new
-                     name makes it), alt+f fullscreen, alt+t float. Hold Alt for the
+                     name makes it), alt+shift+w this window alone on one
+                     named after its app, alt+f fullscreen, alt+t float. Hold Alt for the
                      key sheet. Everything acts on the monitor under the
                      mouse.
   - All keys:        tatami keymap

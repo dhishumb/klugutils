@@ -470,6 +470,7 @@ pub fn command_words(a: &Action) -> String {
         Action::MoveNodeToWorkspaceCreate { name: Some(n), .. } => {
             format!("move-node-to-workspace --create {n}")
         }
+        Action::MoveNodeToOwnWorkspace => "move-node-to-own-workspace".into(),
         Action::SpreadWorkspaces => "spread-workspaces".into(),
         Action::SummonWorkspace(n) => format!("summon-workspace {n}"),
         Action::WorkspaceNew(None) => "workspace-new".into(),

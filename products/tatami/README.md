@@ -25,7 +25,8 @@ What it does differently from AeroSpace:
   on another monitor; `Esc`, any other key or six seconds keeps it);
   the program's later windows join it without asking, and notifications
   are left alone (`alt+shift+m` moves a window in beside another, where
-  it tiles; a workspace left empty goes). `new_window = "own-workspace"`
+  it tiles; `alt+shift+w` takes one out again, alone on a workspace of
+  its app's name; a workspace left empty goes). `new_window = "own-workspace"`
   drops the question (each window its own: `chrome`, `chrome-2`);
   `new_window = "tile"` tiles new windows into the visible workspace
   instead. AeroSpace's shared pool is one config line
@@ -129,6 +130,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+v` / `alt+b` | split: the next window opens below / beside the focused one |
 | `alt+shift+n` | a new workspace on this monitor, shown at once; the sheet asks its name |
 | `alt+shift+m` | move this window to a workspace by name and go with it; a name no workspace has makes it |
+| `alt+shift+w` | this window alone on a workspace named after its app, shown at once and filling it (a float is tiled): an empty `chrome` you made, else a new `chrome`, then `chrome-2`, on its monitor, which goes when the window does. Already alone: nothing moves |
 | `alt+tab` | workspace back and forth |
 | `alt+f` | fullscreen toggle |
 | `alt+t` | floating / tiling toggle |
@@ -138,7 +140,7 @@ Quit Rectangle, yabai or AeroSpace first; two managers fight.
 | `alt+d` / `alt+shift+d` | master and stack, as in dwm: tall master on the left / wide master on top |
 | `alt+/` | every key, by topic, opened on where you are (a mode, the overview); `←`/`→` switch topic, typing searches every key, `Esc` closes |
 | `alt+i` | info: the output of `[info] command` on the sheet (clock, load, network…), until any key |
-| `alt+o` | overview on the main monitor, every monitor's workspaces by name: `↑↓` move (resting on a workspace or window shows it), `→`/`←` show or hide a monitor's windows; `Enter` shows the workspace or focuses the window, a letter focuses that window; `ctrl+n` new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete (empty) (`+` `=` `-` too); `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧Enter` to a workspace picked by name, `ctrl+p` always opens its app on this workspace (writes a rule); `/` searches windows, workspaces and keys (`Enter` on a key runs it), `?` lists the keys |
+| `alt+o` | overview on the main monitor, every monitor's workspaces by name: `↑↓` move (resting on a workspace or window shows it), `→`/`←` show or hide a monitor's windows; `Enter` shows the workspace or focuses the window, a letter focuses that window; `ctrl+n` new workspace, `ctrl+r` rename the highlighted workspace or monitor, `ctrl+d` delete (empty) (`+` `=` `-` too); `q` closes the highlighted window, `⇧←→` sends it to the monitor beside, `⇧Enter` to a workspace picked by name, `ctrl+o` alone to one of its app's name, `ctrl+p` always opens its app on this workspace (writes a rule); `/` searches windows, workspaces and keys (`Enter` on a key runs it), `?` lists the keys |
 | `alt+w` | **workspaces**: `h`/`l` prev/next on this monitor, `n`/`p` next/prev monitor, `m` move workspace to next monitor, `←↓↑→` move it to the monitor that way, `c` new, `r` rename, `d` delete (empty), `s` spread: each window its own workspace |
 | `alt+m` | **move** (sticky): `hjkl` move, `HJKL` move to monitor, `n` swap next |
 | `alt+r` | **resize** (sticky): `h`/`l` width, `j`/`k` height, `-`/`+` smart, `=` balance |
@@ -232,6 +234,10 @@ Any command you can bind, you can run: `tatami focus left`,
 `tatami list-windows --json`, `tatami reload-config`, `tatami quit`.
 Names follow AeroSpace. Plus:
 
+- `tatami move-node-to-own-workspace`: the focused window alone on a
+  workspace named after its app, as `new_window = "own-workspace"` finds
+  one, shown and tiled to fill it (`alt+shift+w`;
+  `ctrl+o` on the overview for the highlighted window)
 - `tatami workspace-new [name]`, `rename-workspace [[old] new]`,
   `delete-workspace [name]` (an empty one); `list-workspaces --all`
   shows each with its monitor and `kept` for the ones you made or named

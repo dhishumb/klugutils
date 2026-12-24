@@ -406,7 +406,9 @@ usage: tatami <command> [args...]      send a command to the running daemon
        tatami --version
 
 Commands are the same words you bind in config.toml: focus left, move right,
-workspace web, move-node-to-workspace web, list-workspaces --all,
+workspace web, move-node-to-workspace web, move-node-to-own-workspace (the
+focused window alone on a workspace named after its app),
+list-workspaces --all,
 workspace-new [name] (a workspace on the monitor under the pointer; no name
 asks for one on the sheet), rename-workspace [[old] new], delete-workspace
 [name] (an empty one), layout tiles horizontal vertical,

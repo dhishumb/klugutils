@@ -310,6 +310,13 @@ pub enum Action {
         name: Option<String>,
         focus_follows: bool,
     },
+    /// `move-node-to-own-workspace`: the focused window alone on a
+    /// workspace named after its app, found as `new_window =
+    /// "own-workspace"` finds one (an empty `chrome`, else a new `chrome`,
+    /// then `chrome-2`, on its monitor), shown with the window focused
+    /// and tiled to fill it. A new one is not kept: it goes with its
+    /// last window.
+    MoveNodeToOwnWorkspace,
     /// `spread-workspaces`: each tiled window on the focused monitor gets
     /// a workspace of its own, named after its app; workspaces made or
     /// named by hand are left as they are.
@@ -662,6 +669,13 @@ impl Action {
                 focus_follows: f.focus_follows,
                 wrap: f.wrap,
             },
+            "move-node-to-own-workspace" if pos.is_empty() => Action::MoveNodeToOwnWorkspace,
+            "move-node-to-own-workspace" => {
+                return Err(usage(
+                    cmd,
+                    "usage: move-node-to-own-workspace (the name is the app's)",
+                ));
+            }
             "move-node-to-monitor" => Action::MoveNodeToMonitor {
                 target: MonitorTarget::parse(one(cmd, &pos, "monitor")?),
                 focus_follows: f.focus_follows,
@@ -1080,6 +1094,12 @@ mod tests {
         assert_eq!(p("spread-workspaces"), Action::SpreadWorkspaces);
         assert!(Action::parse(&["spread-workspaces", "x"]).is_err());
         assert_eq!(
+            p("move-node-to-own-workspace"),
+            Action::MoveNodeToOwnWorkspace
+        );
+        // The name is the app's: none is taken.
+        assert!(Action::parse(&["move-node-to-own-workspace", "web"]).is_err());
+        assert_eq!(
             p("move-node-to-workspace --create --focus-follows-window"),
             Action::MoveNodeToWorkspaceCreate {
                 name: None,
@@ -1275,6 +1295,9 @@ mod tests {
             focus_follows: true,
             wrap: false,
         };
+        let s = serde_json::to_string(&a).unwrap();
+        assert_eq!(serde_json::from_str::<Action>(&s).unwrap(), a);
+        let a = Action::MoveNodeToOwnWorkspace;
         let s = serde_json::to_string(&a).unwrap();
         assert_eq!(serde_json::from_str::<Action>(&s).unwrap(), a);
     }

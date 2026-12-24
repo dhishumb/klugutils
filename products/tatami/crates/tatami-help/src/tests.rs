@@ -271,6 +271,30 @@ fn one_action_per_row_in_plain_words() {
 }
 
 #[test]
+fn own_workspace_sits_beside_the_window_moves_not_at_the_end() {
+    let h = help();
+    let rows: Vec<(String, String)> = h
+        .topic_rows(topic::WINDOWS)
+        .iter()
+        .map(|r| (r.keys.clone(), r.what.clone()))
+        .collect();
+    let at = |k: &str| rows.iter().position(|r| r.0 == k).unwrap_or(usize::MAX);
+    assert_eq!(
+        rows[at("alt+shift+w")].1,
+        "move alone to a workspace of its app's name"
+    );
+    assert_eq!(
+        at("alt+shift+w"),
+        at("alt+shift+m") + 1,
+        "right after move to a workspace: {rows:?}"
+    );
+    // The overview lists ctrl+o beside ⇧Enter.
+    let ov = tables::overview_rows();
+    let o = ov.iter().position(|r| r.0 == "ctrl+o").expect("listed");
+    assert_eq!(ov[o - 1].0, "⇧Enter", "{ov:?}");
+}
+
+#[test]
 fn typing_own_lists_how_each_program_gets_its_own_workspace() {
     let h = help();
     let rows: Vec<(String, String)> = h
@@ -290,6 +314,7 @@ fn typing_own_lists_how_each_program_gets_its_own_workspace() {
             "new_window = \"tile\"",
             "tatami rule add <app>",
             "alt+shift+m",
+            "alt+shift+w",
             "alt+w then arrows",
         ],
         "{rows:?}"
@@ -300,7 +325,7 @@ fn typing_own_lists_how_each_program_gets_its_own_workspace() {
             .iter()
             .filter(|r| r.group == topic::OWN_WORKSPACE)
             .count()
-            >= 9,
+            >= 10,
         "typing own lists it all"
     );
 }

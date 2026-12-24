@@ -54,8 +54,9 @@ persistent = []              # names kept when empty even if tatami made them
 # With "ask" and "own-workspace", an empty workspace you already called
 # chrome takes Chrome's window instead, on whichever monitor it is.
 # Notifications and windows kept on top are left alone. alt+shift+m and
-# a workspace's name moves a window in beside another; alt+w then an
-# arrow carries the workspace shown to the monitor that way. A workspace
+# a workspace's name moves a window in beside another, alt+shift+w takes
+# it out again onto one of its own; alt+w then an arrow carries the
+# workspace shown to the monitor that way. A workspace
 # left empty goes, unless you made or named it or it is the monitor's
 # last. A rule wins: `tatami rule add <app>` (or app_workspaces below)
 # pins an app to one.

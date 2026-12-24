@@ -79,6 +79,12 @@
 # Move the focused window to a workspace by name and go with it: the sheet
 # lists the workspaces as you type; a name none has makes that workspace.
 "alt+shift+m" = "move-node-to-workspace --create --focus-follows-window"
+# The focused window alone on a workspace named after its app, found
+# as new_window = "own-workspace" finds one (an empty chrome you made,
+# else a new chrome, then chrome-2, on its monitor), shown at once and
+# tiled to fill it (a float too); a new one goes when the window does.
+# Already alone: nothing moves (a float is tiled where it is).
+"alt+shift+w" = "move-node-to-own-workspace"
 
 # ---- The four mode chords. Press one, then a single key; Esc backs out.
 # Pause after the chord and the sheet lists the keys, so the modes are
