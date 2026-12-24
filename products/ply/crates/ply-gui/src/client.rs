@@ -311,10 +311,103 @@ pub fn preflight(host: &Host) -> std::result::Result<(), String> {
 }
 
 fn our_hello() -> ClientMsg {
+    hello_as(env!("CARGO_PKG_VERSION"))
+}
+
+/// A `Hello` from release `version`: ours, or in a test another's.
+fn hello_as(version: &str) -> ClientMsg {
     ClientMsg::Hello(Hello {
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: version.into(),
         protocol_version: PROTOCOL_VERSION,
     })
+}
+
+/// How long ⌘o waits on each `[remote] hosts` entry for its sessions.
+pub const REMOTE_LIST_WITHIN: Duration = Duration::from_secs(2);
+
+/// What one host said to ⌘o within its bound.
+#[derive(Debug)]
+pub enum Listing {
+    Sessions(Vec<ply_protocol::SessionInfo>),
+    /// It said why not (ssh refused, no plyd there, another protocol).
+    Unreachable(String),
+    /// Nothing within the bound.
+    Silent,
+}
+
+/// The sessions of `ssh`'s plyd for ⌘o: one ssh through the bridge (the
+/// same gate as a remote window's, so that plyd is never asked to
+/// restart, step aside or exit), one `ListSessions`, all within
+/// `within`. Whatever happens, ssh is then stopped and reaped (bounded,
+/// `SshChild::end`): nothing is left running behind a picker.
+pub async fn list_within(ssh: &Ssh, within: Duration) -> Listing {
+    list_within_as(ssh, within, env!("CARGO_PKG_VERSION")).await
+}
+
+/// [`list_within`] on a thread of its own, its answer handed to `told`:
+/// the picker is up at once and its rows arrive when they do. The thread
+/// ends within `within` plus ssh's reaping (`SshChild::end`, 2 s), the
+/// answer given or not.
+pub fn spawn_list(
+    ssh: Ssh,
+    within: Duration,
+    told: impl FnOnce(Listing) + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("ply-remote-ls".into())
+        .spawn(move || {
+            let listing = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(list_within(&ssh, within)),
+                Err(e) => Listing::Unreachable(format!("can't start: {e}")),
+            };
+            told(listing);
+        })
+}
+
+pub(crate) async fn list_within_as(ssh: &Ssh, within: Duration, version: &str) -> Listing {
+    let mut conn = match open_ssh(ssh) {
+        Ok(c) => c,
+        Err(why) => return Listing::Unreachable(why),
+    };
+    let dest = ssh.host.dest.clone();
+    let deadline = tokio::time::Instant::now() + within;
+    let said = tokio::time::timeout_at(deadline, async {
+        write_frame(&mut conn.writer, &hello_as(version)).await?;
+        let listing = match read_frame::<_, ServerMsg>(&mut conn.reader).await? {
+            ServerMsg::Hello(_) => match conn.ask(&ClientMsg::ListSessions).await? {
+                ServerMsg::Sessions(list) => Listing::Sessions(list),
+                ServerMsg::Error(e) => Listing::Unreachable(e),
+                _ => Listing::Unreachable(format!("{dest} answered something other than sessions")),
+            },
+            ServerMsg::Error(e) => Listing::Unreachable(e),
+            ServerMsg::VersionMismatch { daemon, client } => {
+                Listing::Unreachable(format!("its plyd {daemon} refused ply {client}"))
+            }
+            _ => Listing::Unreachable(format!("{dest} answered something other than Hello")),
+        };
+        Ok::<_, ply_protocol::ProtocolError>(listing)
+    })
+    .await;
+    let listing = match said {
+        Ok(Ok(l)) => l,
+        // The link ended before plyd answered: ssh says why, if it does
+        // so within the bound.
+        Ok(Err(_)) => match conn.ssh.as_mut() {
+            Some(child) => {
+                match tokio::time::timeout_at(deadline, child.failure(&ssh.host)).await {
+                    Ok(Refused::Final(why) | Refused::Retry(why)) => Listing::Unreachable(why),
+                    Err(_) => Listing::Silent,
+                }
+            }
+            None => Listing::Unreachable(format!("ssh {dest} ended")),
+        },
+        Err(_) => Listing::Silent,
+    };
+    conn.close().await;
+    listing
 }
 
 /// plyd's socket: `$XDG_RUNTIME_DIR/ply/sock`, else `run/sock` in ply's
@@ -1778,5 +1871,125 @@ mod tests {
             .await
             .unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
         assert!(d.alive(), "{}", d.log());
+    }
+
+    /// ⌘o's listing of a `[remote] hosts` entry: one ssh through the
+    /// bridge, its sessions back, ssh reaped. Asked by a ply of another
+    /// release, the remote plyd keeps its pid and goes on serving: the
+    /// bridge, not plyd, meets the version, so no listing ever makes it
+    /// restart, step aside or exit.
+    #[tokio::test]
+    async fn a_hosts_sessions_are_listed_and_its_plyd_stays() {
+        let mut d = crate::scratch::Daemon::start("ls").await;
+        let mut c = d.client().await;
+        c.send(&ClientMsg::Attach {
+            session: "work".into(),
+            cols: 80,
+            rows: 24,
+        })
+        .await;
+        c.attached().await;
+        let pid = d.pid();
+        let at = Scratch::new("l1");
+        let ssh = fake_ssh(&at, &d.dir);
+        for version in ["0.0.1", env!("CARGO_PKG_VERSION"), "999.0.0"] {
+            let listing = list_within_as(&ssh, Duration::from_secs(15), version).await;
+            let Listing::Sessions(list) = listing else {
+                panic!("{version}: {listing:?}; log:\n{}", d.log());
+            };
+            assert_eq!(
+                list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+                ["work"]
+            );
+            assert!(reaped(at.ssh_pid()), "ssh left behind after {version}");
+            assert!(d.alive(), "plyd went after {version}: {}", d.log());
+            assert_eq!(d.pid(), pid);
+        }
+        assert_eq!(at.count(), 3, "one ssh per listing");
+        // Still serving the window that was on it.
+        c.send(&ClientMsg::ListSessions).await;
+        loop {
+            if let ServerMsg::Sessions(l) = c.next().await {
+                assert_eq!(l.len(), 1);
+                break;
+            }
+        }
+    }
+
+    /// A host that never answers: the picker is up at once (the ask is
+    /// on its own thread), the ask is given up at its 2 s bound with
+    /// nothing to show, ssh is killed and reaped (not even a zombie
+    /// left), and the thread has ended.
+    #[test]
+    fn a_host_that_never_answers_is_given_up_at_the_bound() {
+        use std::os::unix::fs::PermissionsExt;
+        let at = Scratch::new("l2");
+        let script = at.0.join("ssh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}/ssh.pid'\nexec sleep 30\n",
+                at.0.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut ssh = Ssh::new(Host {
+            label: "slow".into(),
+            dest: "slow".into(),
+            ply: "ply".into(),
+        });
+        ssh.program = script.into_os_string();
+        let start = std::time::Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let thread = spawn_list(ssh, REMOTE_LIST_WITHIN, move |l| {
+            let _ = tx.send(l);
+        })
+        .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(300),
+            "the picker waited on the host: {:?}",
+            start.elapsed()
+        );
+        let listing = rx.recv_timeout(Duration::from_secs(10)).expect("no word");
+        let took = start.elapsed();
+        assert!(matches!(listing, Listing::Silent), "{listing:?}");
+        assert!(
+            took >= REMOTE_LIST_WITHIN && took < REMOTE_LIST_WITHIN + Duration::from_secs(3),
+            "{took:?}"
+        );
+        thread.join().unwrap();
+        assert!(
+            start.elapsed() < REMOTE_LIST_WITHIN + Duration::from_secs(3),
+            "the thread outlived its bound: {:?}",
+            start.elapsed()
+        );
+        assert!(reaped(at.ssh_pid()), "ssh left behind");
+    }
+
+    /// A host that says no within the bound: its reason, at once, for the
+    /// picker's one dim row; ssh reaped.
+    #[tokio::test]
+    async fn a_host_that_refuses_says_why() {
+        let at = Scratch::new("l3");
+        std::fs::write(
+            at.0.join("says"),
+            "me@box: Permission denied (publickey).\n",
+        )
+        .unwrap();
+        let ssh = fake_ssh(&at, &at.0);
+        let start = std::time::Instant::now();
+        let listing = list_within(&ssh, REMOTE_LIST_WITHIN).await;
+        let Listing::Unreachable(why) = listing else {
+            panic!("{listing:?}");
+        };
+        assert!(why.contains("Permission denied (publickey)"), "{why}");
+        assert!(
+            start.elapsed() < REMOTE_LIST_WITHIN,
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(reaped(at.ssh_pid()), "ssh left behind");
+        assert_eq!(at.count(), 1);
     }
 }

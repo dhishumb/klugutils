@@ -41,8 +41,13 @@ use ply_protocol::{Notice, NoticeKind};
 const RUN_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IN_FLIGHT: usize = 2;
 const MAX_PER_MINUTE: usize = 6;
-/// A command line longer than this is cut with `…`.
+/// A command line longer than this is cut with `…` on a desktop banner,
+/// which shows a line or two of body.
 const CMD_MAX: usize = 60;
+/// The same in the window's toast, whose body wraps over four lines of
+/// about fifty: most of a long command line shows, and the toast cuts
+/// the rest itself.
+const TOAST_CMD_MAX: usize = 200;
 
 /// Runs the notifier program. The real one spawns it; tests record.
 pub trait Runner: Send + Sync {
@@ -169,8 +174,19 @@ fn cut(s: &str, max: usize) -> String {
 /// finished" / "build failed (exit 1)" / "build wants attention";
 /// where: "work · build · pane 1" ("tab 2" and "pane 1" without names);
 /// and what: "cargo test · ran 3m 12s", "claude · ran 4m 12s", or the
-/// program's own title and text.
+/// program's own title and text. For a desktop banner: the command line
+/// cut at `CMD_MAX`.
 pub fn text(n: &Notice) -> Text {
+    text_cut(n, CMD_MAX)
+}
+
+/// The same for the window's own toast, which has room for more of a
+/// command line (`TOAST_CMD_MAX`).
+pub fn toast_text(n: &Notice) -> Text {
+    text_cut(n, TOAST_CMD_MAX)
+}
+
+fn text_cut(n: &Notice, cmd_max: usize) -> Text {
     let tab_num = (n.tab + 1).to_string();
     let tab = if n.tab_name.is_empty() || n.tab_name == tab_num {
         format!("tab {tab_num}")
@@ -190,7 +206,7 @@ pub fn text(n: &Notice) -> Text {
         let took = format!("ran {}", duration(secs));
         match what.trim() {
             "" => took,
-            w => format!("{} · {took}", cut(w, CMD_MAX)),
+            w => format!("{} · {took}", cut(w, cmd_max)),
         }
     };
     let (title, body) = match &n.kind {
@@ -883,6 +899,21 @@ mod tests {
         assert_eq!(t.title, "build finished");
         assert_eq!(t.place, "work · build · server");
         assert_eq!(t.body, format!("{}… · ran 1h 1m", "x".repeat(59)));
+        // The window's toast wraps its body over four lines: the same
+        // command line is whole there, and only a far longer one is cut.
+        assert_eq!(
+            toast_text(&n).body,
+            format!("{} · ran 1h 1m", "x".repeat(100))
+        );
+        let mut huge = done(0, 3700, &"y".repeat(500));
+        huge.tab_name = "build".into();
+        assert_eq!(
+            toast_text(&huge).body,
+            format!("{}… · ran 1h 1m", "y".repeat(TOAST_CMD_MAX - 1))
+        );
+        // Everything but the command line is the same as the banner's.
+        let (a, b) = (text(&huge), toast_text(&huge));
+        assert_eq!((a.title, a.place), (b.title, b.place));
     }
 
     /// The text rides as arguments to a fixed script: quotes, backslashes

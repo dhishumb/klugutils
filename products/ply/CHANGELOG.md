@@ -6,6 +6,20 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.33.0] — 2026-12-23
+
+### Added
+
+- **A remote window from inside a window.** Opening a window on the mini meant going to a terminal for `ply attach --host mini`, or knowing the palette's `attach mini:work`; ⌘o showed only this computer's sessions. The palette's `remote mini` now opens a new window on `mini` (`remote mini work` on its session `work`), the same `ply attach --host` as from a terminal, each word its own argument and no shell; a host or session that would reach ssh or the new window as an option (`-o…`) or as two words is refused in the window you typed it in, with the reason, before anything starts. `remote` alone opens a picker of hosts: the `[remote] hosts` names first, then the plain `Host` names in `~/.ssh/config` (patterns and `Include` left alone, at most 200 names from the first 256 KiB; the file is only read, no host in it is contacted); type to narrow, and a name in neither list is offered as `connect to <name>`. ⌘o now lists each `[remote] hosts` entry under this computer's sessions, its sessions under its name: asked over ssh through the same bridge a remote window uses (so the remote plyd never restarts or steps aside for it, whatever this ply's release; a test asks a scratch plyd as three releases and checks its pid), each host given 2 seconds, on threads of their own so the picker is up at once and the rows arrive when they do. A host that says it can't be reached shows one dim row (`mini · not reachable`; Enter says why), one that says nothing in time shows nothing, and its ssh is killed and reaped either way. Enter on a remote session opens a window on it. What the hosts said goes when the picker closes; nothing polls. A window opened this way that can't connect stays open and says why, as before. `attach` still works.
+
+### Changed
+
+- **A toast reads like a desktop banner.** The toast was the theme's own colours on its glass, the title in the theme's red or yellow (on GitHub Light a dark yellow nobody could read), and a Claude Code question was cut at 60 characters, so it was more glance than message. It is now a solid card in the theme's blue, darkened until white text on it reads at 7:1 or better (dunst's #285577 where the theme's blue isn't blue), the title bold, the program's words under it and where it came from dimmer below. The title wraps over up to two lines and the words over up to four (200 characters of a command, up from 60), so a message like Claude Code's shows whole, and only past that is it cut with `…`. What happened is a stripe down the toast's left edge, green finished, red failed, yellow wants you, each made to stand out against the card in every built-in theme (a test checks all of them). A toast is at most 52 columns wide; with taller toasts, as many of the newest three show as fit the window, and the line under them counts the rest.
+
+### Fixed
+
+- **A toast's lines no longer run together.** The line breaks between a toast's title, place and command were in no styled span, and the text engine dropped them, so the three lines were drawn as one cut-off row (`claude wants attentionwork · claude · pe`). Every byte of the toast is now in a span, line breaks included, and a test checks that.
+
 ## [3.32.0] — 2026-12-19
 
 ### Added

@@ -717,10 +717,43 @@ ply attach --host mini            # the session `default` on mini
 ply attach --host me@mac-mini work
 ```
 
-or `attach mini:work` in the palette. `<host>` is a name from
-`[remote] hosts` in your config, or else an ssh destination as you would
-give it to `ssh` (`mini`, `me@mac-mini`, a `~/.ssh/config` alias, a
-Tailscale name).
+`<host>` is a name from `[remote] hosts` in your config, or else an ssh
+destination as you would give it to `ssh` (`mini`, `me@mac-mini`, a
+`~/.ssh/config` alias, a Tailscale name).
+
+From inside a window, without a terminal:
+
+- **`remote mini`** in the palette (⌘:) opens a new window on `mini`;
+  `remote mini work` on its session `work` (`attach mini:work`, the
+  older spelling, still works). The window you typed it in stays as it
+  is. A host or session that would reach ssh or the new window as an
+  option (`-o…`) or as two words is refused there, with the reason,
+  before anything starts.
+- **`remote`** alone opens a picker of hosts: your `[remote] hosts`
+  names first, then the `Host` names in `~/.ssh/config` (plain names
+  only: patterns like `*` or `!` are left out, and `Include` isn't
+  followed). The file is only read; no host in it is contacted. Type to
+  narrow it; a name that is in neither list is offered as `connect to
+  <name>`. Enter opens the window.
+- **⌘o** lists, under this computer's sessions, each `[remote] hosts`
+  entry with its sessions under its name, asked over ssh as the
+  picker opens. The picker is up at once and the remote rows appear
+  when they answer; each host gets 2 seconds. One that says it can't be
+  reached in that time shows one dim row (`mini · not reachable`, and
+  Enter on it says why); one that says nothing in that time shows
+  nothing. Enter on a remote session opens a new window on it; on the
+  host's own row, a window on its default session. Remote rows can't be
+  closed, renamed or moved from here: do that in a window on that
+  computer. Hosts that are only in `~/.ssh/config` are never asked: list
+  a host in `[remote] hosts` for ⌘o to show it. What the hosts said is
+  dropped when the picker closes, and asked again the next time it
+  opens; nothing polls.
+
+A window opened this way that can't connect stays open and says why
+(the same words `ply attach --host` says in a terminal), so it never
+just vanishes. A host that wants a password can't be answered from a
+window (ssh runs with `BatchMode=yes`): the window says `Permission
+denied`; use an ssh key in your agent.
 
 What it needs:
 
@@ -994,12 +1027,19 @@ in front of you never gets one.
   open there is only the mark. Nothing about the tab you are on goes
   up, not even about a pane of it hidden behind a zoom or in a stack.
 - **Toasts.** With Ply's window in front, the notice is a toast Ply
-  draws itself, top right over the panes: its three lines in the
-  theme's colours, the title red for a failure and yellow for a
-  program that wants you, and `Esc dismiss` under the stack. The
-  newest three show, newest on top, and the line under them counts
-  the rest ("+2 more · Esc dismiss"); a newer notice from a pane
-  replaces its toast. A toast stays until you press **Esc** (one
+  draws itself, top right over the panes, read like a desktop banner:
+  a solid blue card (the theme's blue made dark enough for white text,
+  else the blue of dunst's banners), the title in bold, the program's
+  words or the command under it, then where it came from (`work ·
+  build · pane 1`) dimmer, and `Esc dismiss` under the stack. A stripe
+  down a toast's left edge says what happened: green finished, red
+  failed, yellow wants you. The title wraps over up to two lines and
+  the words over up to four, so a message like Claude Code's shows
+  whole; only past that is it cut with `…`. A toast is at most about
+  50 columns wide. The newest three show, newest on top, as many as
+  fit the window's height, and the line under them counts the rest
+  ("+2 more · Esc dismiss"); a newer notice from a pane replaces its
+  toast. A toast stays until you press **Esc** (one
   press takes the newest, and that Esc never reaches the pane: Claude
   Code, say, won't be interrupted by it), go to its tab, or click it,
   which goes to its pane; clicking the `Esc dismiss` line takes them

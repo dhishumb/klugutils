@@ -284,6 +284,130 @@ pub fn attach_target(target: &str) -> (String, Option<String>) {
     }
 }
 
+/// The palette's `remote <host> [<session>]`: the first word is the host
+/// (`host:session` as `attach` takes it is read too), the rest the
+/// session.
+pub fn remote_target(target: &str) -> (String, Option<String>) {
+    let target = target.trim();
+    let (host, rest) = match target.split_once(char::is_whitespace) {
+        Some((h, r)) => (h, r.trim()),
+        None => (target, ""),
+    };
+    if rest.is_empty() {
+        return attach_target(host);
+    }
+    (host.to_string(), Some(rest.to_string()))
+}
+
+/// A session name the window is handed as its own argument: never one
+/// that reads as an option, never one with control characters.
+pub fn check_session(session: &str) -> Result<(), String> {
+    if session.trim().is_empty() {
+        return Err("an empty session name".into());
+    }
+    if session.starts_with('-') {
+        return Err(format!(
+            "`{session}` is not a session name: it starts with `-`"
+        ));
+    }
+    if session.chars().any(char::is_control) {
+        return Err(format!(
+            "`{session}` is not a session name: it has control characters"
+        ));
+    }
+    Ok(())
+}
+
+/// What a new remote window is started with: `ply attach --host <name>
+/// [<session>]`, each its own argument, no shell anywhere. The host goes
+/// through [`resolve`] first (so through [`check_dest`]) and the session
+/// through [`check_session`], here, before any window opens: a refusal
+/// is said in the window that asked, not in one that opens and vanishes.
+pub fn window_args(
+    name: &str,
+    session: Option<&str>,
+    cfg: &ply_config::Remote,
+) -> Result<(Host, Vec<String>), String> {
+    let host = resolve(name, cfg)?;
+    let mut args = vec!["attach".to_string(), "--host".into(), host.label.clone()];
+    if let Some(s) = session {
+        check_session(s)?;
+        args.push(s.trim().to_string());
+    }
+    Ok((host, args))
+}
+
+/// The most `Host` names read from `~/.ssh/config` for the `remote`
+/// picker, and the most of the file read: a picker, not a parser.
+pub const SSH_CONFIG_HOSTS: usize = 200;
+pub const SSH_CONFIG_READ: u64 = 256 * 1024;
+
+/// `~/.ssh/config`.
+pub fn ssh_config_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".ssh").join("config"))
+}
+
+/// The plain `Host` names in an ssh config file, in file order, each
+/// once: no patterns (`*`, `?`, `!`), no `Match` blocks, no `Include`
+/// followed. The file is only read — no host in it is ever contacted to
+/// find out anything. A missing or unreadable file is no names; past
+/// [`SSH_CONFIG_READ`] bytes or [`SSH_CONFIG_HOSTS`] names the rest is
+/// left.
+pub fn ssh_config_hosts(path: &std::path::Path) -> Vec<String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.take(SSH_CONFIG_READ).read_to_end(&mut bytes);
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        // `Host a b`, `Host=a b`, `host  a`; the keyword in any case.
+        let Some(word) = line.get(..4) else { continue };
+        if !word.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        let rest = &line[4..];
+        let Some(rest) = rest
+            .strip_prefix(|c: char| c.is_whitespace() || c == '=')
+            .map(|r| r.trim_start_matches(|c: char| c.is_whitespace() || c == '='))
+        else {
+            continue;
+        };
+        for name in rest.split_whitespace() {
+            let name = name.trim_matches('"');
+            if name.starts_with('#') {
+                break;
+            }
+            if name.is_empty()
+                || name.contains(['*', '?', '!'])
+                || check_dest(name).is_err()
+                || names.iter().any(|n| n == name)
+            {
+                continue;
+            }
+            names.push(name.to_string());
+            if names.len() >= SSH_CONFIG_HOSTS {
+                return names;
+            }
+        }
+    }
+    names
+}
+
+/// The `remote` picker's hosts: the `[remote] hosts` names first, then
+/// the ssh config's names that aren't one of them.
+pub fn picker_hosts(cfg: &ply_config::Remote, ssh_config: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = cfg.hosts.keys().cloned().collect();
+    for n in ssh_config {
+        if !names.contains(n) {
+            names.push(n.clone());
+        }
+    }
+    names
+}
+
 /// What a remote window on `host` refuses to do, in one line, or `None`
 /// for an action it does as a local window would. Restarting or
 /// upgrading the daemon is for a window on that machine; anything that
@@ -613,8 +737,132 @@ mod tests {
             Action::History,
             Action::ClearAllSessions,
             Action::Attach("other".into()),
+            // From a remote window, `remote` opens another window from
+            // this computer, over this computer's ssh, as anywhere.
+            Action::Remote(None),
+            Action::Remote(Some("other".into())),
         ] {
             assert_eq!(refusal(&a, "work"), None, "{a:?} refused");
         }
+    }
+
+    /// `remote megabox` starts `ply attach --host megabox`, each word its
+    /// own argument (`launch_window` runs it with no shell); a session
+    /// after the host, or `host:session`, is one more argument.
+    #[test]
+    fn remote_megabox_is_ply_attach_with_plain_arguments() {
+        let c = cfg("[remote]\nhosts = { megabox = \"me@megabox.lan\" }\n");
+        let args = |name: &str, session: Option<&str>| window_args(name, session, &c).map(|x| x.1);
+        assert_eq!(
+            args("megabox", None).unwrap(),
+            ["attach", "--host", "megabox"]
+        );
+        let (host, _) = window_args("megabox", None, &c).unwrap();
+        assert_eq!(host.dest, "me@megabox.lan");
+        assert_eq!(
+            args("megabox", Some("work")).unwrap(),
+            ["attach", "--host", "megabox", "work"]
+        );
+        // Not in the table: the destination as typed.
+        assert_eq!(
+            args("me@other", None).unwrap(),
+            ["attach", "--host", "me@other"]
+        );
+        assert_eq!(remote_target("megabox"), ("megabox".into(), None));
+        assert_eq!(
+            remote_target(" megabox  my work "),
+            ("megabox".into(), Some("my work".into()))
+        );
+        assert_eq!(
+            remote_target("megabox:work"),
+            ("megabox".into(), Some("work".into()))
+        );
+    }
+
+    /// What would reach ssh or the new window as an option, or as two
+    /// words, is refused here, with the reason, before any window opens.
+    #[test]
+    fn a_destination_or_session_that_reads_as_an_option_is_refused() {
+        let c = cfg("[remote]\nhosts = { spaced = \"me box\", dashed = \"-oProxyCommand=x\" }\n");
+        for (name, says) in [
+            ("-oProxyCommand=touch /tmp/x", "starts with `-`"),
+            ("dashed", "starts with `-`"),
+            ("spaced", "has spaces"),
+            ("", "--host needs a host"),
+        ] {
+            let why = window_args(name, None, &c).unwrap_err();
+            assert!(why.contains(says), "{name:?}: {why}");
+        }
+        for (session, says) in [
+            ("--host=evil", "starts with `-`"),
+            ("-x", "starts with `-`"),
+            ("a\u{7}b", "control characters"),
+        ] {
+            let why = window_args("box", Some(session), &c).unwrap_err();
+            assert!(why.contains(says), "{session:?}: {why}");
+        }
+    }
+
+    /// A short scratch file of the test's own.
+    fn scratch_file(tag: &str, text: &[u8]) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("ply-sshcfg-{}-{tag}", std::process::id()));
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    /// `~/.ssh/config`'s plain `Host` names, in file order, once each;
+    /// patterns, negations and what can't be a destination are left out,
+    /// and nothing is followed (`Include`) or connected to.
+    #[test]
+    fn the_ssh_config_gives_its_plain_host_names() {
+        let p = scratch_file(
+            "plain",
+            b"# my hosts\n\
+              Host megabox mini\n  HostName 10.0.0.2\n  User me\n\
+              Host *\n  ServerAliveInterval 30\n\
+              host web-? !bad db1 # db2\n\
+              HOST=\"quoted\"\n\
+              Host = spaced-eq\n\
+              Hostname not-a-host\n\
+              Match host foo\n\
+              Include ~/.ssh/other\n\
+              Host mini -dash\n",
+        );
+        assert_eq!(
+            ssh_config_hosts(&p),
+            ["megabox", "mini", "db1", "quoted", "spaced-eq"]
+        );
+        let _ = std::fs::remove_file(&p);
+        // No file: no names, no error.
+        assert!(ssh_config_hosts(std::path::Path::new("/nonexistent/ply/ssh_config")).is_empty());
+    }
+
+    /// At most [`SSH_CONFIG_HOSTS`] names, and nothing past the first
+    /// [`SSH_CONFIG_READ`] bytes of a file however big.
+    #[test]
+    fn the_ssh_config_reader_is_bounded() {
+        let many: String = (0..500).map(|i| format!("Host h{i}\n")).collect();
+        let p = scratch_file("many", many.as_bytes());
+        let names = ssh_config_hosts(&p);
+        assert_eq!(names.len(), SSH_CONFIG_HOSTS);
+        assert_eq!(names.last().unwrap(), &format!("h{}", SSH_CONFIG_HOSTS - 1));
+        let _ = std::fs::remove_file(&p);
+
+        // A megabyte of comment, then a host: never reached.
+        let mut huge = b"Host first\n".to_vec();
+        huge.extend(std::iter::repeat_n(b'#', 1 << 20));
+        huge.extend_from_slice(b"\nHost after\n");
+        let p = scratch_file("huge", &huge);
+        assert_eq!(ssh_config_hosts(&p), ["first"]);
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// The picker: the `[remote] hosts` names first (the config's order),
+    /// then the ssh config's that aren't one of them.
+    #[test]
+    fn the_picker_lists_config_hosts_then_ssh_config_hosts() {
+        let c = cfg("[remote]\nhosts = { work = \"w\", megabox = \"m\" }\n");
+        let ssh = ["mini".to_string(), "megabox".to_string(), "pi".to_string()];
+        assert_eq!(picker_hosts(&c, &ssh), ["megabox", "work", "mini", "pi"]);
     }
 }

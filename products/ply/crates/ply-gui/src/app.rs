@@ -201,6 +201,13 @@ pub enum UserEvent {
     /// A remote window's host answered, with no plyd serving there (it is
     /// restarting, most likely), and why; it waits for one a while.
     RemoteWaiting(String),
+    /// What one `[remote] hosts` entry said to the ⌘o opening numbered
+    /// `opening` (`RemoteListing`), within its bound.
+    RemoteListed {
+        opening: u64,
+        host: String,
+        heard: crate::sidebar::Heard,
+    },
     /// The daemon answered a reconnect as release `version` (after a
     /// hot-swap, most often). `lost`: it wouldn't serve this window, and
     /// why. Either way the window may follow it (`follow`).
@@ -456,6 +463,10 @@ enum FinderKind {
     History,
     /// Directories by frecency; Enter `cd`s the focused pane there.
     Dirs,
+    /// Hosts to open a remote window on (`remote`): `keys` are the names,
+    /// `items` the same plus one last row, "connect to <typed>", shown
+    /// while what is typed names none of them.
+    Remote,
 }
 
 /// One row of a sessions ▸ tabs tree (the sidebar, the move-pane
@@ -487,6 +498,7 @@ impl FinderKind {
             FinderKind::Fonts => "font",
             FinderKind::History => "history",
             FinderKind::Dirs => "dirs",
+            FinderKind::Remote => "remote",
         }
     }
 }
@@ -599,6 +611,27 @@ impl FinderState {
         }
     }
 
+    /// The `remote` host picker: `hosts` in the order given, then a slot
+    /// for "connect to <typed>".
+    fn new_remote(hosts: Vec<String>) -> Self {
+        let mut items = hosts.clone();
+        items.push(String::new());
+        Self {
+            keys: hosts,
+            ..Self::new_list(FinderKind::Remote, items)
+        }
+    }
+
+    /// The host the `remote` picker's highlighted row names: one of its
+    /// hosts, or what is typed on the "connect to" row.
+    fn remote_pick(&self) -> Option<String> {
+        let idx = self.matches.get(self.selected)?.index;
+        match self.keys.get(idx) {
+            Some(h) => Some(h.clone()),
+            None => Some(self.input.trim().to_string()).filter(|t| !t.is_empty()),
+        }
+    }
+
     /// The history or directory picker, waiting for the daemon's rows.
     fn new_history(kind: FinderKind) -> Self {
         Self {
@@ -657,6 +690,20 @@ impl FinderState {
             FinderKind::MovePane => {
                 (self.matches, self.selected) =
                     session_matches(&self.rows, &self.keys, &self.input, finder);
+            }
+            // The order given (`[remote] hosts` first), narrowed; a typed
+            // name that is none of them is offered last, as typed.
+            FinderKind::Remote => {
+                self.matches = finder.rank_in_order(&self.keys, &self.input);
+                let typed = self.input.trim();
+                let slot = self.keys.len();
+                if !typed.is_empty() && !self.keys.iter().any(|k| k == typed) {
+                    Arc::make_mut(&mut self.items)[slot] = format!("connect to {typed}");
+                    self.matches.push(RankedMatch {
+                        index: slot,
+                        score: 0,
+                    });
+                }
             }
             FinderKind::Ripgrep => {
                 // Synchronous part: re-rank existing hits against any fuzzy
@@ -730,9 +777,11 @@ impl FinderState {
             }),
             FinderKind::History => self.history.get(idx).map(history_preview),
             // The whole window previews the theme / font; no side column.
-            FinderKind::MovePane | FinderKind::Themes | FinderKind::Fonts | FinderKind::Dirs => {
-                None
-            }
+            FinderKind::MovePane
+            | FinderKind::Themes
+            | FinderKind::Fonts
+            | FinderKind::Dirs
+            | FinderKind::Remote => None,
         };
         self.preview = text.map(|t| (idx, t));
     }
@@ -997,6 +1046,12 @@ struct State {
     sidebar_pinned: bool,
     /// Start the sidebar's search when `sync_sidebar` next has one up.
     sidebar_search: bool,
+    /// ⌘o's remote rows: what each `[remote] hosts` entry said to this
+    /// opening. Held only while that sidebar is up; dropped with it.
+    remote_listing: Option<crate::sidebar::RemoteListing>,
+    /// Numbers ⌘o's openings, so a late answer to a closed one is
+    /// dropped.
+    remote_openings: u64,
     /// A tab action asked the sidebar a question, opened its edit field
     /// or closed a tab: the rest of the key's binding (its "normal") waits.
     sidebar_hold: bool,
@@ -1544,6 +1599,8 @@ impl ApplicationHandler<UserEvent> for App {
             sidebar: None,
             sidebar_pinned: false,
             sidebar_search: false,
+            remote_listing: None,
+            remote_openings: 0,
             sidebar_hold: false,
             sidebar_polled: None,
             fullscreen: self.config.window.fullscreen,
@@ -2258,6 +2315,16 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(host) = &state.remote {
                     state.remote_down = true;
                     state.notice = Some((crate::remote::waiting(host, &why), None));
+                    state.window.request_redraw();
+                }
+            }
+            UserEvent::RemoteListed {
+                opening,
+                host,
+                heard,
+            } => {
+                if state.remote_heard(opening, &host, heard) {
+                    state.sync_sidebar();
                     state.window.request_redraw();
                 }
             }
@@ -3338,6 +3405,9 @@ impl State {
                         Some("Enter type it at the prompt · ⇧Enter run it · Esc close")
                     }
                     FinderKind::Dirs => Some("Enter cd the pane there · Esc close"),
+                    FinderKind::Remote => {
+                        Some("Enter open a window on it, over ssh · type a host · Esc close")
+                    }
                 };
                 let kind_hint = match fs.kind {
                     FinderKind::Files => FinderKindHint::Files,
@@ -3347,6 +3417,8 @@ impl State {
                     FinderKind::Fonts => FinderKindHint::Fonts,
                     FinderKind::History => FinderKindHint::History,
                     FinderKind::Dirs => FinderKindHint::Dirs,
+                    // Plain names, as the theme and font pickers show them.
+                    FinderKind::Remote => FinderKindHint::Themes,
                 };
                 Some(FinderOverlay {
                     kind: kind_hint,
@@ -3356,7 +3428,11 @@ impl State {
                     visible,
                     selected_visible,
                     total_matches: fs.matches.len(),
-                    total_items: fs.items.len(),
+                    // The host picker's last item is the "connect to" slot.
+                    total_items: match fs.kind {
+                        FinderKind::Remote => fs.keys.len(),
+                        _ => fs.items.len(),
+                    },
                     rename_kind: None,
                     footer,
                     pending: fs.pending,
@@ -3405,6 +3481,7 @@ impl State {
                         running: r.running,
                         edit: edit.filter(|_| i == selected),
                         marks: &r.marks,
+                        remote: r.remote.is_some(),
                     })
                     .collect();
                 sb_foot = {
@@ -3802,17 +3879,25 @@ impl State {
         match action {
             Action::Attach(target) => {
                 let (name, session) = crate::remote::attach_target(&target);
+                return Some(self.open_remote("attach", &name, session.as_deref()));
+            }
+            Action::Remote(Some(target)) => {
+                let (name, session) = crate::remote::remote_target(&target);
+                return Some(self.open_remote("remote", &name, session.as_deref()));
+            }
+            // The hosts this window knows of, to pick one: `[remote] hosts`
+            // first, then `~/.ssh/config`'s (read, never connected to).
+            // A name typed that is in neither is offered as it is.
+            Action::Remote(None) => {
                 let cfg = ply_config::load(&self.config_path);
-                let host = match crate::remote::resolve(&name, &cfg.remote) {
-                    Ok(h) => h,
-                    Err(e) => return Some(format!("attach: {e}")),
-                };
-                let mut args = vec!["attach".to_string(), "--host".into(), name];
-                args.extend(session);
-                return Some(match crate::launch_window(&args) {
-                    Ok(()) => format!("opening a window on {}…", host.label),
-                    Err(e) => format!("attach: {e:#}"),
-                });
+                let ssh = crate::remote::ssh_config_path()
+                    .map(|p| crate::remote::ssh_config_hosts(&p))
+                    .unwrap_or_default();
+                let hosts = crate::remote::picker_hosts(&cfg.remote, &ssh);
+                let mut fs = FinderState::new_remote(hosts);
+                fs.rerank(&mut self.finder_matcher);
+                self.mode = Mode::Finder(fs);
+                self.blink_anchor = Instant::now();
             }
             Action::SplitRight | Action::SplitDown => {
                 let from = match need_pane(pane) {
@@ -5634,8 +5719,19 @@ impl State {
             self.sidebar = None;
             self.sidebar_pinned = false;
             self.sidebar_search = false;
+            // What the hosts said goes with the picker; an answer still
+            // on its way is dropped when it lands (another opening).
+            self.remote_listing = None;
             return;
         };
+        // ⌘o asks each `[remote] hosts` entry once per opening; ⌘s and
+        // ⌘t, which open the same tree as a list of this plyd's, don't.
+        if self.sidebar.as_ref().is_none_or(|sb| sb.group() != group) {
+            self.remote_listing = None;
+        }
+        if self.sidebar_search && self.remote_listing.is_none() {
+            self.start_remote_listing();
+        }
         let names: Vec<String> = self.windows.iter().map(|w| w.name.clone()).collect();
         let mut rows = crate::sidebar::build_rows(
             &self.sessions,
@@ -5653,6 +5749,9 @@ impl State {
                 &self.marks,
             );
         }
+        if let Some(l) = &self.remote_listing {
+            rows.extend(l.rows());
+        }
         let sb = match self.sidebar.as_mut() {
             Some(sb) if sb.group() == group => {
                 sb.set_rows(rows, &mut self.finder_matcher);
@@ -5667,6 +5766,52 @@ impl State {
         if std::mem::take(&mut self.sidebar_search) {
             sb.search(&mut self.finder_matcher);
         }
+    }
+
+    /// ⌘o just opened: ask each `[remote] hosts` entry for its sessions,
+    /// each on a thread of its own within `REMOTE_LIST_WITHIN`, through
+    /// the bridge. Only the config's hosts — never `~/.ssh/config`'s,
+    /// which would be an ssh to every machine the user ever named. No
+    /// hosts, no threads.
+    fn start_remote_listing(&mut self) {
+        let cfg = ply_config::load(&self.config_path);
+        if cfg.remote.hosts.is_empty() {
+            return;
+        }
+        self.remote_openings += 1;
+        let opening = self.remote_openings;
+        let listing = crate::sidebar::RemoteListing::new(opening, cfg.remote.hosts.keys().cloned());
+        for name in listing.names() {
+            let host = name.to_string();
+            let proxy = self.proxy.clone();
+            let told = move |heard| {
+                let _ = proxy.send_event(UserEvent::RemoteListed {
+                    opening,
+                    host,
+                    heard,
+                });
+            };
+            match crate::remote::resolve(name, &cfg.remote) {
+                Ok(h) => {
+                    let ssh = crate::client::Ssh::new(h);
+                    let within = crate::client::REMOTE_LIST_WITHIN;
+                    let told = move |l| told(crate::sidebar::Heard::of(l));
+                    if let Err(e) = crate::client::spawn_list(ssh, within, told) {
+                        tracing::warn!(%e, "can't ask a remote host for its sessions");
+                    }
+                }
+                Err(why) => told(crate::sidebar::Heard::Unreachable(why)),
+            }
+        }
+        self.remote_listing = Some(listing);
+    }
+
+    /// A host answered ⌘o: kept if it is this opening's. Whether the
+    /// rows changed.
+    fn remote_heard(&mut self, opening: u64, host: &str, heard: crate::sidebar::Heard) -> bool {
+        self.remote_listing
+            .as_mut()
+            .is_some_and(|l| l.heard(opening, host, heard))
     }
 
     /// Give a key to the open sidebar first. Returns whether it took it;
@@ -5769,6 +5914,15 @@ impl State {
                 if let Some(index) = t.tab.filter(|&i| !mine || i != self.active_window) {
                     let _ = self.commands.send(ClientMsg::FocusWindow { index });
                 }
+                self.key_mode = None;
+                self.window.request_redraw();
+                true
+            }
+            // Another computer's session: a new window on it, and this
+            // one leaves the picker as a jump would.
+            Outcome::OpenRemote { host, session } => {
+                let said = self.open_remote("remote", &host, session.as_deref());
+                self.notice = Some((said, Some(Instant::now() + NOTICE_TTL)));
                 self.key_mode = None;
                 self.window.request_redraw();
                 true
@@ -6366,6 +6520,12 @@ impl State {
                                 self.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
                             }
                             self.mode = Mode::Terminal;
+                        } else if fs.kind == FinderKind::Remote {
+                            if let Some(host) = fs.remote_pick() {
+                                let said = self.open_remote("remote", &host, None);
+                                self.notice = Some((said, Some(Instant::now() + NOTICE_TTL)));
+                            }
+                            self.mode = Mode::Terminal;
                         } else {
                             self.dispatch_finder_selection(&fs);
                             match fs.kind {
@@ -6580,6 +6740,26 @@ impl State {
         None
     }
 
+    /// A new window attached to `name`'s plyd over ssh (`ply attach
+    /// --host`), on `session` if given: the palette's `remote` and
+    /// `attach`, the host picker, ⌘o's remote rows. Everything that can be
+    /// refused is refused here, said in this window; the new one says
+    /// itself why it couldn't connect (`remote::lost`).
+    fn open_remote(&self, word: &str, name: &str, session: Option<&str>) -> String {
+        let cfg = ply_config::load(&self.config_path);
+        let (host, args) = match crate::remote::window_args(name, session, &cfg.remote) {
+            Ok(x) => x,
+            Err(e) => return format!("{word}: {e}"),
+        };
+        match crate::launch_window(&args) {
+            Ok(()) => match session {
+                Some(s) => format!("opening a window on {} · {}…", host.label, s.trim()),
+                None => format!("opening a window on {}…", host.label),
+            },
+            Err(e) => format!("{word}: {e:#}"),
+        }
+    }
+
     fn dispatch_finder_selection(&self, fs: &FinderState) {
         let Some(idx) = fs.matches.get(fs.selected).map(|m| m.index) else {
             return;
@@ -6587,7 +6767,12 @@ impl State {
         match fs.kind {
             // Already applied live by the preview; Enter just keeps it.
             // History and Dirs type into a pane (`type_history_pick`).
-            FinderKind::Themes | FinderKind::Fonts | FinderKind::History | FinderKind::Dirs => {}
+            // The host picker opens its window on Enter (`open_remote`).
+            FinderKind::Themes
+            | FinderKind::Fonts
+            | FinderKind::History
+            | FinderKind::Dirs
+            | FinderKind::Remote => {}
             FinderKind::Files => {
                 if let Some(path) = fs.items.get(idx) {
                     self.open_via_editor(path);
@@ -7827,7 +8012,9 @@ fn sidebar_msg(outcome: &crate::sidebar::Outcome) -> Option<ClientMsg> {
             index: Some(index),
             delta: delta as i32,
         },
-        Outcome::Pass | Outcome::Handled | Outcome::Jump(_) => return None,
+        Outcome::Pass | Outcome::Handled | Outcome::Jump(_) | Outcome::OpenRemote { .. } => {
+            return None;
+        }
     })
 }
 
@@ -9865,5 +10052,41 @@ mod tests {
             t.feed(out.as_bytes());
             assert_eq!(t.scrollback_len() as usize, ply_term::SCROLLBACK_ROWS);
         }
+    }
+
+    /// `remote` alone: the hosts in the order given, narrowed by what is
+    /// typed; a name that is none of them is offered last as typed, and
+    /// Enter on it picks exactly that.
+    #[test]
+    fn the_remote_picker_narrows_and_offers_what_is_typed() {
+        let mut f = Finder::new();
+        let mut fs = FinderState::new_remote(vec!["megabox".into(), "work".into(), "mini".into()]);
+        fs.rerank(&mut f);
+        let shown = |fs: &FinderState| -> Vec<String> {
+            fs.matches
+                .iter()
+                .map(|m| fs.items[m.index].clone())
+                .collect()
+        };
+        assert_eq!(shown(&fs), ["megabox", "work", "mini"], "no slot shown");
+        assert_eq!(fs.remote_pick().as_deref(), Some("megabox"));
+        fs.input = "mi".into();
+        fs.rerank(&mut f);
+        assert_eq!(shown(&fs)[0], "mini");
+        assert_eq!(shown(&fs).last().unwrap(), "connect to mi");
+        assert_eq!(fs.remote_pick().as_deref(), Some("mini"));
+        fs.input = "me@box.lan".into();
+        fs.rerank(&mut f);
+        fs.selected = fs.matches.len() - 1;
+        assert_eq!(shown(&fs).last().unwrap(), "connect to me@box.lan");
+        assert_eq!(fs.remote_pick().as_deref(), Some("me@box.lan"));
+        // Typed exactly: no second row for the same host.
+        fs.input = "work".into();
+        fs.rerank(&mut f);
+        assert_eq!(shown(&fs), ["work"]);
+        // Nothing at all: nothing to pick.
+        let mut empty = FinderState::new_remote(Vec::new());
+        empty.rerank(&mut f);
+        assert!(empty.matches.is_empty() && empty.remote_pick().is_none());
     }
 }

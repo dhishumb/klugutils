@@ -112,6 +112,157 @@ pub struct Row {
     /// What happened while nobody looked (`marks`): a tab's one mark, a
     /// session's count. Empty for none; filled by `mark_rows`.
     pub marks: Vec<(String, ply_protocol::Mark)>,
+    /// A row of another computer's (`remote_rows`): not this plyd's, so
+    /// nothing here closes, renames, moves or marks it; Enter opens a
+    /// new window on it.
+    pub remote: Option<RemoteRef>,
+}
+
+/// What a remote row stands for: a `[remote] hosts` entry, or one of its
+/// sessions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRef {
+    pub host: String,
+    /// The remote session; `None` on the host's own row.
+    pub session: Option<String>,
+    /// The host's row when it answered within the bound that it can't
+    /// be reached: why.
+    pub unreachable: Option<String>,
+}
+
+/// What ⌘o has heard from one `[remote] hosts` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Heard {
+    /// Nothing yet, or nothing within the bound: no rows.
+    Nothing,
+    /// Its sessions' names, in its plyd's order.
+    Sessions(Vec<String>),
+    /// It said, within the bound, why it can't be reached.
+    Unreachable(String),
+}
+
+/// The most `[remote] hosts` entries one ⌘o asks (one ssh each), and the
+/// most sessions kept of each one's answer: a picker, not a mirror.
+pub const REMOTE_HOSTS_ASKED: usize = 16;
+pub const REMOTE_SESSIONS_KEPT: usize = 200;
+
+impl Heard {
+    /// What a host's answer comes to in the picker: its sessions' names
+    /// (at most [`REMOTE_SESSIONS_KEPT`]), why it can't be reached, or
+    /// nothing at all for silence.
+    pub fn of(listing: crate::client::Listing) -> Self {
+        use crate::client::Listing;
+        match listing {
+            Listing::Sessions(list) => Heard::Sessions(
+                list.into_iter()
+                    .take(REMOTE_SESSIONS_KEPT)
+                    .map(|s| s.name)
+                    .collect(),
+            ),
+            Listing::Unreachable(why) => {
+                Heard::Unreachable(crate::render::truncate_chars(why.trim(), 200).into_owned())
+            }
+            Listing::Silent => Heard::Nothing,
+        }
+    }
+}
+
+/// ⌘o's remote rows for one opening: each `[remote] hosts` entry asked
+/// (in the config's order) and what it has said. The app holds one only
+/// while that sidebar is up; an answer to another opening is dropped.
+#[derive(Debug)]
+pub struct RemoteListing {
+    opening: u64,
+    hosts: Vec<(String, Heard)>,
+}
+
+impl RemoteListing {
+    /// Opening number `opening`, asking `names` (the first
+    /// [`REMOTE_HOSTS_ASKED`]).
+    pub fn new(opening: u64, names: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            opening,
+            hosts: names
+                .into_iter()
+                .take(REMOTE_HOSTS_ASKED)
+                .map(|n| (n, Heard::Nothing))
+                .collect(),
+        }
+    }
+
+    /// The hosts asked, in order.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.hosts.iter().map(|(n, _)| n.as_str())
+    }
+
+    /// `host` answered opening `opening`: kept if that is this one and
+    /// it asked that host. Whether anything changed.
+    pub fn heard(&mut self, opening: u64, host: &str, heard: Heard) -> bool {
+        if opening != self.opening {
+            return false;
+        }
+        match self.hosts.iter_mut().find(|(n, _)| n == host) {
+            Some((_, h)) if *h != heard => {
+                *h = heard;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn rows(&self) -> Vec<Row> {
+        remote_rows(&self.hosts)
+    }
+}
+
+/// The rows ⌘o puts under the local tree for the `[remote] hosts`
+/// entries, in the order given: each host that answered, its sessions
+/// under it; one dim row for a host that said it can't be reached; none
+/// for one that hasn't answered.
+pub fn remote_rows(hosts: &[(String, Heard)]) -> Vec<Row> {
+    let row = |host: &str, tab: Option<usize>, name: String, remote: RemoteRef| Row {
+        session: host.to_string(),
+        tab,
+        name,
+        current: false,
+        shells: 0,
+        running: remote.unreachable.is_none(),
+        clients: 0,
+        mine: false,
+        process: String::new(),
+        busy: None,
+        synced: true,
+        marks: Vec::new(),
+        remote: Some(remote),
+    };
+    let mut rows = Vec::new();
+    for (host, heard) in hosts {
+        match heard {
+            Heard::Nothing => {}
+            Heard::Unreachable(why) => rows.push(row(
+                host,
+                None,
+                format!("{host} · not reachable"),
+                RemoteRef {
+                    host: host.clone(),
+                    session: None,
+                    unreachable: Some(why.clone()),
+                },
+            )),
+            Heard::Sessions(names) => {
+                let at = |session: Option<String>| RemoteRef {
+                    host: host.clone(),
+                    session,
+                    unreachable: None,
+                };
+                rows.push(row(host, None, host.clone(), at(None)));
+                for (i, s) in names.iter().enumerate() {
+                    rows.push(row(host, Some(i), s.clone(), at(Some(s.clone()))));
+                }
+            }
+        }
+    }
+    rows
 }
 
 /// A tab of some session, for the actions that reach it.
@@ -169,6 +320,12 @@ pub enum Outcome {
     RenameSession { old: String, new: String },
     /// Move this window's tab `index` by `delta` places.
     Move { index: usize, delta: isize },
+    /// Enter on a remote row: a new window on `host`, on `session` if
+    /// it was a session's row (`ply attach --host`).
+    OpenRemote {
+        host: String,
+        session: Option<String>,
+    },
 }
 
 /// What a sidebar action is waiting on from plyd: a refusal (an `Error`
@@ -276,6 +433,7 @@ pub fn build_rows(
             busy: None,
             synced,
             marks: Vec::new(),
+            remote: None,
         });
         for (i, (tab, on)) in tabs.into_iter().enumerate() {
             let unnamed = tab.is_empty() || tab == (i + 1).to_string();
@@ -303,6 +461,7 @@ pub fn build_rows(
                 busy,
                 synced,
                 marks: Vec::new(),
+                remote: None,
             });
         }
     }
@@ -365,7 +524,8 @@ pub fn mark_rows(
             .map(|s| s.panes.iter().map(|p| p.id).collect())
             .unwrap_or_default()
     };
-    for r in rows.iter_mut() {
+    // Another computer's panes are not this plyd's to mark.
+    for r in rows.iter_mut().filter(|r| r.remote.is_none()) {
         r.marks = match r.tab {
             Some(t) => worst(&tab_panes(&r.session, t), marks)
                 .map(|m| vec![(symbol(m).to_string(), m)])
@@ -607,9 +767,22 @@ impl Sidebar {
         if let Some(r) = row {
             out.push(FootLine::Text(describe(r)));
         }
+        // Another computer's row: Enter is all that works on it.
+        let enter = match row.and_then(|r| r.remote.as_ref()) {
+            Some(r) if r.unreachable.is_some() => chip("Enter", "why"),
+            Some(_) => chip("Enter", "new window"),
+            None => chip("Enter", "go"),
+        };
+        if self.query.is_none()
+            && let Some(r) = row
+            && r.remote.is_some()
+        {
+            out.push(FootLine::Keys(vec![enter]));
+            return out;
+        }
         if self.query.is_some() {
             out.push(FootLine::Keys(vec![
-                chip("Enter", "go"),
+                enter,
                 chip("Up Down", "move"),
                 chip("Esc", "stop search"),
             ]));
@@ -767,9 +940,7 @@ impl Sidebar {
                 }
                 Key::Up => self.step(-1),
                 Key::Down => self.step(1),
-                Key::Enter => {
-                    return self.target().map_or(Outcome::Handled, Outcome::Jump);
-                }
+                Key::Enter => return self.enter().unwrap_or(Outcome::Handled),
                 Key::Esc if self.esc_closes => return Outcome::Pass,
                 Key::Esc => self.stop_search(finder),
                 // Never the search's: they went past it before there was
@@ -784,7 +955,7 @@ impl Sidebar {
             Key::Char('/') if !bound => self.query = Some(String::new()),
             Key::Backspace | Key::Delete | Key::Char('x') if !bound => return self.close(),
             Key::Char('r') if !bound => return self.rename(),
-            Key::Enter => return self.target().map_or(Outcome::Pass, Outcome::Jump),
+            Key::Enter => return self.enter().unwrap_or(Outcome::Pass),
             _ => return Outcome::Pass,
         }
         Outcome::Handled
@@ -889,6 +1060,9 @@ impl Sidebar {
         }
         self.note = None;
         self.pending = None;
+        if self.refuse_remote() {
+            return Outcome::Handled;
+        }
         let Some(row) = self.selected_row().cloned() else {
             return Outcome::Pass;
         };
@@ -938,6 +1112,9 @@ impl Sidebar {
     pub fn rename(&mut self) -> Outcome {
         self.note = None;
         self.pending = None;
+        if self.refuse_remote() {
+            return Outcome::Handled;
+        }
         let Some(row) = self.selected_row().cloned() else {
             return Outcome::Pass;
         };
@@ -977,30 +1154,60 @@ impl Sidebar {
     }
 
     /// The session's own row.
+    /// This plyd's rows: a host may share a name with a session here.
+    fn local(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().filter(|r| r.remote.is_none())
+    }
+
     fn session_row(&self, name: &str) -> Option<&Row> {
-        self.rows
-            .iter()
-            .find(|r| r.tab.is_none() && r.session == name)
+        self.local().find(|r| r.tab.is_none() && r.session == name)
     }
 
     fn tab_row(&self, t: &TabRef) -> Option<&Row> {
-        self.rows
-            .iter()
+        self.local()
             .find(|r| r.session == t.session && r.tab == Some(t.index))
     }
 
     fn tab_count(&self, session: &str) -> usize {
-        self.rows
-            .iter()
+        self.local()
             .filter(|r| r.session == session && r.tab.is_some())
             .count()
     }
 
-    fn target(&self) -> Option<Target> {
-        self.selected_row().map(|r| Target {
-            session: r.session.clone(),
-            tab: r.tab,
+    /// Enter on the highlighted row: go there, or for another computer's
+    /// row open a window on it; on a host that can't be reached, say why.
+    fn enter(&mut self) -> Option<Outcome> {
+        let r = self.selected_row()?;
+        let Some(remote) = &r.remote else {
+            return Some(Outcome::Jump(Target {
+                session: r.session.clone(),
+                tab: r.tab,
+            }));
+        };
+        if let Some(why) = &remote.unreachable {
+            self.note = Some(format!("{}: {why}", remote.host));
+            return Some(Outcome::Handled);
+        }
+        Some(Outcome::OpenRemote {
+            host: remote.host.clone(),
+            session: remote.session.clone(),
         })
+    }
+
+    /// The highlighted row is another computer's: nothing but Enter works
+    /// on it from here. Says so, and `true`.
+    fn refuse_remote(&mut self) -> bool {
+        let Some(host) = self
+            .selected_row()
+            .and_then(|r| r.remote.as_ref())
+            .map(|r| r.host.clone())
+        else {
+            return false;
+        };
+        self.note = Some(format!(
+            "that is {host}'s: close or rename it in a window on {host} (Enter opens one)"
+        ));
+        true
     }
 
     fn step(&mut self, delta: isize) {
@@ -1034,7 +1241,7 @@ impl Sidebar {
 
     /// Where `row`'s session or tab is shown now, whatever else changed.
     fn position_of(&self, row: &Row) -> Option<usize> {
-        self.position(|r| r.session == row.session && r.tab == row.tab)
+        self.position(|r| r.session == row.session && r.tab == row.tab && r.remote == row.remote)
     }
 
     fn load(&mut self, rows: Vec<Row>) {
@@ -1052,7 +1259,12 @@ impl Sidebar {
                 }
                 Some(wi) => {
                     self.kinds.push(SessionRowKind::Tab(si, wi));
-                    self.keys.push(tab_label(wi, &r.name));
+                    // A remote session is found by its name; it has no
+                    // number here.
+                    self.keys.push(match r.remote {
+                        Some(_) => r.name.clone(),
+                        None => tab_label(wi, &r.name),
+                    });
                 }
             }
         }
@@ -1096,6 +1308,13 @@ pub fn scroll_start(len: usize, selected: usize, cap: usize) -> usize {
 /// The foot's first line: `tab 3 klugutils · claude`, `work tab 2 ·
 /// ssh` for another session's tab, `session editor · saved`.
 fn describe(r: &Row) -> String {
+    if let Some(remote) = &r.remote {
+        return match (&remote.session, &remote.unreachable) {
+            (_, Some(why)) => format!("{} · {why}", remote.host),
+            (Some(s), None) => format!("session {s} on {} · over ssh", remote.host),
+            (None, None) => format!("{} · over ssh", remote.host),
+        };
+    }
     match r.tab {
         None => {
             let state = if !r.running {
@@ -2358,5 +2577,151 @@ mod tests {
         let mut plain = build_rows(&list, Some("main"), &names(&["1", "vim"]), 0);
         mark_rows(&mut plain, &list, Some("main"), &live, &Default::default());
         assert!(plain.iter().all(|r| r.marks.is_empty()));
+    }
+
+    /// ⌘o with three `[remote] hosts`: `megabox` answered with two
+    /// sessions, `pi` said it can't be reached, `slow` said nothing yet.
+    fn with_remotes() -> Vec<Row> {
+        let mut l = RemoteListing::new(1, names(&["megabox", "pi", "slow"]));
+        assert!(l.heard(1, "megabox", Heard::Sessions(names(&["work", "build"]))));
+        assert!(l.heard(1, "pi", Heard::Unreachable("ssh: no route to host".into())));
+        let mut r = rows();
+        r.extend(l.rows());
+        r
+    }
+
+    /// Move the highlight down to the first shown row `f` takes.
+    fn down_to(sb: &mut Sidebar, f: &mut Finder, want: impl Fn(&Row) -> bool) {
+        for _ in 0..sb.shown().count() {
+            if sb.selected_row().is_some_and(&want) {
+                return;
+            }
+            sb.key(Key::Down, false, f);
+        }
+        panic!("no such row: {:?}", view(sb));
+    }
+
+    /// The hosts' rows come after this plyd's tree: each host that
+    /// answered with its sessions under it, one dim row for the host that
+    /// can't be reached, nothing for the one that hasn't answered.
+    #[test]
+    fn remote_hosts_and_their_sessions_follow_the_local_tree() {
+        let mut f = Finder::new();
+        let sb = Sidebar::new(Group::Sessions, with_remotes(), &mut f);
+        assert_eq!(
+            view(&sb)[7..],
+            ["megabox", "megabox/1", "megabox/2", "pi"],
+            "{:?}",
+            view(&sb)
+        );
+        let shown: Vec<&Row> = sb.shown().skip(7).collect();
+        assert_eq!(shown[1].name, "work");
+        assert_eq!(shown[2].name, "build");
+        assert_eq!(shown[3].name, "pi · not reachable");
+        assert!(!shown[3].running, "drawn dim");
+        assert!(shown.iter().all(|r| r.remote.is_some() && !r.mine));
+        assert_eq!(
+            view(&sb)[0],
+            "[main]",
+            "the highlight starts here, not there"
+        );
+    }
+
+    /// Enter on a host opens a window on it; on one of its sessions, a
+    /// window on that session — the same `ply attach --host` the palette's
+    /// `remote` starts. Searching finds a remote session by its name.
+    #[test]
+    fn enter_on_a_remote_row_opens_a_window_there() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, with_remotes(), &mut f);
+        down_to(&mut sb, &mut f, |r| r.remote.is_some());
+        assert_eq!(
+            sb.key(Key::Enter, false, &mut f),
+            Outcome::OpenRemote {
+                host: "megabox".into(),
+                session: None
+            }
+        );
+        sb.search(&mut f);
+        for c in "build".chars() {
+            sb.key(Key::Char(c), true, &mut f);
+        }
+        assert_eq!(sb.selected_row().unwrap().name, "build");
+        let Outcome::OpenRemote { host, session } = sb.key(Key::Enter, true, &mut f) else {
+            panic!("not opened");
+        };
+        assert_eq!(
+            (host.as_str(), session.as_deref()),
+            ("megabox", Some("build"))
+        );
+        let none = ply_config::Remote::default();
+        let (_, args) = crate::remote::window_args(&host, session.as_deref(), &none).unwrap();
+        assert_eq!(args, ["attach", "--host", "megabox", "build"]);
+    }
+
+    /// Enter on the host that can't be reached says why and opens
+    /// nothing; close and rename refuse every remote row, and leave this
+    /// plyd's session of the same name alone.
+    #[test]
+    fn a_remote_row_is_only_opened_from_here() {
+        let mut f = Finder::new();
+        let mut sb = Sidebar::new(Group::Sessions, with_remotes(), &mut f);
+        down_to(&mut sb, &mut f, |r| r.name == "pi · not reachable");
+        assert_eq!(sb.key(Key::Enter, false, &mut f), Outcome::Handled);
+        assert_eq!(sb.message().as_deref(), Some("pi: ssh: no route to host"));
+        let mut sb = Sidebar::new(Group::Sessions, with_remotes(), &mut f);
+        down_to(&mut sb, &mut f, |r| r.name == "work" && r.remote.is_some());
+        for out in [
+            sb.close(),
+            sb.rename(),
+            sb.key(Key::Char('x'), false, &mut f),
+        ] {
+            assert_eq!(out, Outcome::Handled);
+            assert!(
+                sb.message().unwrap().starts_with("that is megabox's"),
+                "{:?}",
+                sb.message()
+            );
+            assert!(!sb.renaming() && !sb.confirming());
+        }
+        assert_eq!(sb.move_tab(1), Outcome::Handled);
+        // A host may be named as a session here is: the local one's
+        // delete question is about the local one.
+        let mut l = RemoteListing::new(2, names(&["work"]));
+        l.heard(2, "work", Heard::Sessions(names(&["a"])));
+        let mut r = rows();
+        r.extend(l.rows());
+        let mut sb = Sidebar::new(Group::Sessions, r, &mut f);
+        down_to(&mut sb, &mut f, |r| {
+            r.session == "work" && r.remote.is_none()
+        });
+        assert_eq!(sb.key(Key::Char('x'), false, &mut f), Outcome::Handled);
+        assert!(sb.confirming(), "{:?}", sb.message());
+        assert_eq!(
+            sb.key(Key::Char('y'), false, &mut f),
+            Outcome::Delete("work".into())
+        );
+    }
+
+    /// What a ⌘o keeps: only its own opening's answers, from the hosts
+    /// it asked, at most so many hosts and so many sessions each.
+    #[test]
+    fn a_listing_keeps_only_its_openings_answers_within_bounds() {
+        let many: Vec<String> = (0..40).map(|i| format!("h{i}")).collect();
+        let mut l = RemoteListing::new(7, many);
+        assert_eq!(l.names().count(), REMOTE_HOSTS_ASKED);
+        let said = || Heard::Sessions(names(&["s"]));
+        assert!(!l.heard(6, "h0", said()), "another opening's answer kept");
+        assert!(!l.heard(7, "h39", said()), "a host not asked kept");
+        assert!(l.heard(7, "h0", said()));
+        assert!(!l.heard(7, "h0", said()), "the same answer is no change");
+        assert_eq!(l.rows().len(), 2);
+        let list: Vec<ply_protocol::SessionInfo> =
+            (0..500).map(|i| session(&format!("s{i}"), &[])).collect();
+        let Heard::Sessions(kept) = Heard::of(crate::client::Listing::Sessions(list)) else {
+            panic!()
+        };
+        assert_eq!(kept.len(), REMOTE_SESSIONS_KEPT);
+        assert_eq!(Heard::of(crate::client::Listing::Silent), Heard::Nothing);
     }
 }

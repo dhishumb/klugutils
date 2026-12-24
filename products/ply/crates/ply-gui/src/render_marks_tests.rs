@@ -98,6 +98,7 @@ fn marked_sidebar() -> (Vec<SidebarItem<'static>>, Vec<FootLine>) {
         running,
         edit: None,
         marks,
+        remote: false,
     };
     let items = vec![
         item(

@@ -112,6 +112,10 @@
 # non-interactive shell's: on macOS often without ~/.local/bin) takes
 # its full path as `ply`. Example:
 #   hosts = { mini = "me@mac-mini", work = { dest = "work-mac", ply = "~/.local/bin/ply" } }
+# A host listed here also shows in ⌘o, its sessions under its name
+# (asked over ssh each time ⌘o opens, 2 s at most; Enter opens a new
+# window on one), and first in the palette's `remote` picker, which
+# then offers the `Host` names in ~/.ssh/config (never asked anything).
 
 [ai]
 # The ⌘i sidecar (ply-ai). With no provider below it uses a local

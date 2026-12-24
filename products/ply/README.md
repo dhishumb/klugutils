@@ -65,7 +65,10 @@ Features at a glance:
 - **Remote windows** — `ply attach --host <host>` opens a window on
   another computer's sessions over ssh (a ply of the same protocol on
   both); `ls`, `send`, `run`, `rename` and `close-pane` take `--host`
-  too.
+  too. From inside a window: `remote <host> [<session>]` in the palette,
+  or bare `remote` to pick from `[remote] hosts` and `~/.ssh/config`;
+  ⌘o lists each `[remote] hosts` entry's sessions under this
+  computer's, and Enter opens one in a new window.
 - **Keymaps** — ⌘ chords by default, or `preset = "zellij"` for
   zellij's `Ctrl+p/t/n/h/s/o/g` modes; every chord overridable.
 - **GPU rendering** — wgpu textured-quad pipeline + glyphon for text,
@@ -625,7 +628,10 @@ give you:
   marks its tab ✓ or ✗, and one that ran 10 seconds or more puts up a
   notice. The bell and programs' own notifications (`OSC 9`, `777`,
   `99`: Claude Code's) mark it • and notify at once. With Ply in front
-  the notice is a toast Ply draws top right, which stays until Esc
+  the notice is a toast Ply draws top right, read like a desktop banner
+  (a blue card, the title bold, the program's whole message over up to
+  four lines, a green / red / yellow stripe for finished / failed /
+  wants you), which stays until Esc
   (one press, the newest toast; that Esc is not typed into the pane),
   a click on it, or a visit to its tab, and nothing about the tab you
   are on toasts; `[notify] toast = 8` makes it go after 8 seconds. With Ply

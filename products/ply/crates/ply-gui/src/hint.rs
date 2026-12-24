@@ -503,7 +503,7 @@ pub fn topic_of(a: &Action) -> &'static str {
         | MoveFloat(_) | ResizeFloatGrow | ResizeFloatShrink => "move",
         NewTab | CloseTab | NextTab | PrevTab | GoToTab(_) | RenameTab | SetTabName(_)
         | MoveTab(_) | ToggleSync => "tab",
-        RenameSession(_) | NewSession(_) | ClearAllSessions | Attach(_) => "session",
+        RenameSession(_) | NewSession(_) | ClearAllSessions | Attach(_) | Remote(_) => "session",
         // The palette is where you type a command, beside the finders:
         // with ⌘? and ⌘. in the row's tail it would be `help`'s only key.
         Files | Ripgrep | Sessions | Search | History | Dirs | CopyMode | PromptPrev
@@ -630,6 +630,7 @@ pub fn word(a: &Action) -> String {
         InspectPane => "inspect".into(),
         ProbeKeys => "probe keys".into(),
         Attach(_) => "attach".into(),
+        Remote(_) => "remote".into(),
     }
 }
 

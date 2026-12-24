@@ -142,7 +142,7 @@ impl Toasts {
         }
         self.toasts.push(Toast {
             pane: n.pane,
-            text: crate::notify::text(n),
+            text: crate::notify::toast_text(n),
             tone: Tone::of(&n.kind),
             state: if focused {
                 State::Showing {

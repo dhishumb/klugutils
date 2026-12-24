@@ -1077,8 +1077,10 @@ pub struct PeekView<'a> {
     pub crop: crate::peek::Crop,
 }
 
-/// One toast: a notice's three lines (`notify::text`) and the pane it
+/// One toast: a notice's title, body and place (`notify::toast_text`),
+/// each wrapped to the card by `compose_toasts`, and the pane it
 /// came from, which a click on it goes to.
+#[derive(Debug, Clone, Copy)]
 pub struct ToastView<'a> {
     pub pane: PaneId,
     pub title: &'a str,
@@ -1113,6 +1115,10 @@ pub struct SidebarItem<'a> {
     pub edit: Option<(&'a str, usize)>,
     /// A tab's mark, a session's count (`sidebar::Row::marks`).
     pub marks: &'a [(String, ply_protocol::Mark)],
+    /// Another computer's row (⌘o's `[remote] hosts`): a host, one of
+    /// its sessions (`tab` is `Some`, with no number to show), or a host
+    /// that can't be reached (`running` false), dim.
+    pub remote: bool,
 }
 
 /// The tab sidebar (`sidebar.rs`): a panel floating over the grid's top
@@ -3619,81 +3625,28 @@ impl Renderer {
             });
         }
 
-        // ---- The toasts: the popup's card (the palette's glass, a
-        // hairline round it), each toast with a stripe down its left edge
-        // in its tone — the marks' green ✓, red ✗ and yellow • — and its
-        // title in the same colour; a hairline between two toasts.
+        // ---- The toasts, read like a desktop banner (`toast_look`): a
+        // solid blue card, white bold titles over the program's words,
+        // each toast's tone a stripe down its left edge — the marks'
+        // green ✓, red ✗ and yellow •.
         if let (Some(st), Some([x, y, w, h])) = (toast_stack.as_ref(), toast_rect) {
-            let t = self.scale_factor.max(1.0).round();
-            self.rects.push(Rect {
-                x,
-                y,
-                w,
-                h,
-                color: self.theme.palette_bg,
-                alpha: self.theme.bg_opacity,
-            });
-            let edge = self.theme.border_inactive;
-            for (ex, ey, ew, eh) in [
-                (x, y, w, t),
-                (x, y + h - t, w, t),
-                (x, y, t, h),
-                (x + w - t, y, t, h),
-            ] {
-                self.rects.push(Rect {
-                    x: ex,
-                    y: ey,
-                    w: ew,
-                    h: eh,
-                    color: edge,
-                    ..Default::default()
-                });
-            }
-            for (i, (_, r, tone)) in st.boxes.iter().enumerate() {
-                let by = chrome.grid_top() + r.y as f32 * self.line_height;
-                let which = match tone {
-                    crate::toast::Tone::Done => 0,
-                    crate::toast::Tone::Failed => 1,
-                    crate::toast::Tone::Attention => 2,
-                };
-                self.rects.push(Rect {
-                    x,
-                    y: by,
-                    w: (t * 3.0).min(self.cell_width * 0.5),
-                    h: r.h as f32 * self.line_height,
-                    color: mark_rgb(&self.theme, which),
-                    ..Default::default()
-                });
-                if i > 0 {
-                    self.rects.push(Rect {
-                        x,
-                        y: by,
-                        w,
-                        h: t,
-                        color: edge,
-                        ..Default::default()
-                    });
-                }
-            }
+            let look = toast_look(
+                &self.theme,
+                st,
+                [x, y, w, h],
+                chrome.grid_top(),
+                (self.cell_width, self.line_height),
+                self.scale_factor,
+            );
+            self.rects.extend_from_slice(&look.rects);
             let mut key = format!("{w}\u{0}{}\u{0}", st.text);
             key.extend(st.spans.iter().map(|(_, k)| char::from(b'0' + k)));
             if self.toast_last != key {
-                let fg = self.theme.palette_fg;
-                let dim = Color::rgba(fg[0], fg[1], fg[2], 0x80);
                 let base = Attrs::new().family(fam(&self.family));
-                let tone = |which: u8| {
-                    let c = mark_rgb(&self.theme, which);
-                    base.color(Color::rgb(c[0], c[1], c[2]))
-                        .weight(Weight::BOLD)
-                };
-                let attrs = [
-                    tone(0),
-                    tone(1),
-                    tone(2),
-                    base.color(dim),
-                    base.color(Color::rgb(fg[0], fg[1], fg[2])),
-                    base.color(dim),
-                ];
+                let attrs = look.text.map(|(c, bold)| {
+                    let a = base.color(Color::rgba(c[0], c[1], c[2], c[3]));
+                    if bold { a.weight(Weight::BOLD) } else { a }
+                });
                 self.toast_buffer.set_size(
                     &mut self.font_system,
                     Some(w - self.cell_width * 2.0 + 1.0),
@@ -5279,7 +5232,7 @@ fn mix(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
 }
 
 /// `s` cut to `max` chars, the last one an ellipsis when it was longer.
-fn truncate_chars(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+pub(crate) fn truncate_chars(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if s.chars().count() > max {
         let mut t: String = s.chars().take(max.saturating_sub(1)).collect();
         t.push('…');
@@ -5631,21 +5584,27 @@ fn compose_badge(win: &WindowRender, tab_bar: TabBar) -> Option<Badge> {
     Some((text, chips, marks))
 }
 
-/// The widest a toast gets, in cells, margins included: room for most
-/// notices without hiding much of the pane under it.
-const TOAST_MAX_COLS: u16 = 40;
+/// The widest a toast gets, in cells, margins included: a desktop
+/// banner's width (dunst's default is 300 px), room for a sentence a
+/// line without hiding much of the pane under it.
+const TOAST_MAX_COLS: u16 = 52;
 /// A grid smaller than this shows no toasts: a card that can't say
 /// anything legible would only hide the pane.
 const TOAST_MIN_GRID: (u16, u16) = (30, 6);
-/// A toast's lines: what happened, where, the details.
-const TOAST_LINES: u16 = 3;
+/// The most lines a toast's title and body wrap over; past that the last
+/// one ends in `…`. A banner shows the whole message: so does the toast,
+/// up to here.
+const TOAST_TITLE_LINES: usize = 2;
+const TOAST_BODY_LINES: usize = 4;
 /// The stack's last line, dim, right-aligned.
 const TOAST_HINT: &str = "Esc dismiss";
 
 /// The toast stack, in grid cells: one card in the grid's top-right
-/// corner a cell in from the right edge, each toast three lines under
-/// the one before (newest on top), and the hint line under the last.
-/// The text is one string, a line per row, for one buffer.
+/// corner a cell in from the right edge, each toast under the one
+/// before (newest on top) — its title, its body, then where it came
+/// from, as a desktop banner reads — and the hint line under the last.
+/// A toast is as tall as its text wraps to. The text is one string, a
+/// line per row, for one buffer.
 #[derive(Debug)]
 struct ToastStack {
     /// The whole card.
@@ -5656,7 +5615,9 @@ struct ToastStack {
     footer: ply_mux::Rect,
     text: String,
     /// `(range, kind)`: 0 / 1 / 2 a done / failed / attention title, 3
-    /// the place, 4 the body, 5 the hint.
+    /// the place, 4 the body, 5 the hint. Every byte of `text` is in one,
+    /// the line breaks too: glyphon drops bytes no span covers, and the
+    /// lines then run together into one (they did, up to 3.32).
     spans: Vec<(std::ops::Range<usize>, u8)>,
 }
 
@@ -5668,31 +5629,90 @@ impl ToastStack {
     }
 }
 
+/// `s` in lines of at most `width` chars, broken at spaces (a word
+/// longer than a line is broken where the line ends), at most `max`
+/// lines; the last of those ends in `…` when there was more.
+fn wrap_toast(s: &str, width: usize, max: usize) -> Vec<String> {
+    if width == 0 || max == 0 {
+        return Vec::new();
+    }
+    let chars: Vec<char> = s
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .collect();
+    let mut lines = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if lines.len() + 1 == max {
+            let rest: String = chars[at..].iter().collect();
+            lines.push(truncate_chars(&rest, width).into_owned());
+            break;
+        }
+        let end = (at + width).min(chars.len());
+        // The rest fits, or the line ends just before a space: take it
+        // whole; else back to the line's last space, unless the word is
+        // longer than the line.
+        let cut = if end == chars.len() || chars[end] == ' ' {
+            end
+        } else {
+            match chars[at..end].iter().rposition(|&c| c == ' ') {
+                Some(i) if i > 0 => at + i,
+                _ => end,
+            }
+        };
+        lines.push(chars[at..cut].iter().collect::<String>());
+        at = cut;
+        while chars.get(at) == Some(&' ') {
+            at += 1;
+        }
+    }
+    lines
+}
+
+/// One toast's lines at a width: title, body, place.
+type ToastLines = (Vec<String>, Vec<String>, String);
+
+fn toast_lines(t: &ToastView, inner: usize, title_max: usize, body_max: usize) -> ToastLines {
+    (
+        wrap_toast(t.title, inner, title_max),
+        wrap_toast(t.body, inner, body_max),
+        truncate_chars(t.place, inner).into_owned(),
+    )
+}
+
+fn toast_height(l: &ToastLines) -> u16 {
+    (l.0.len() + l.1.len() + 1) as u16
+}
+
 /// Lay out `toasts` (newest first) on a `cols` × `rows` grid, keeping
 /// left of `min_left` clear (the tab sidebar). As wide as the longest
 /// line up to `TOAST_MAX_COLS`, never wider than the grid less a cell
-/// each side; longer lines are cut with `…`. The newest toasts, as many
-/// as fit above the hint line and never more than `toast::MAX_SHOWN`;
-/// the hint line counts the rest ("+2 more · Esc dismiss"), which show
-/// as newer ones are dismissed. `None` when there are none or the grid
-/// is too small to say anything.
+/// each side. The title wraps over up to two lines and the body up to
+/// four, and only past that is either cut with `…`; the place is one
+/// line under them. The newest toasts, as many as fit whole above the
+/// hint line and never more than `toast::MAX_SHOWN`; the newest always
+/// shows, its body shortened to the rows there are. The hint line counts
+/// the rest ("+2 more · Esc dismiss"), which show as newer ones are
+/// dismissed. `None` when there are none or the grid is too small to say
+/// anything.
 fn compose_toasts(toasts: &[ToastView], cols: u16, rows: u16, min_left: u16) -> Option<ToastStack> {
     if toasts.is_empty() || cols < TOAST_MIN_GRID.0 || rows < TOAST_MIN_GRID.1 {
         return None;
     }
-    let fit = ((rows - 1) / TOAST_LINES) as usize;
-    let n = toasts.len().min(fit).min(crate::toast::MAX_SHOWN);
-    let hidden = toasts.len() - n;
     // One cell of margin inside the card each side, and one outside it
     // on the right and on the left (between it and the sidebar).
     let room = cols.saturating_sub(min_left + 2) as usize;
-    let longest = toasts[..n]
-        .iter()
-        .flat_map(|t| [t.title, t.place, t.body])
-        .map(|s| s.chars().count())
-        .max()
-        .unwrap_or(0);
-    let width = |hint: &str| {
+    let longest = |shown: &[ToastView]| {
+        shown
+            .iter()
+            .flat_map(|t| [t.title, t.place, t.body])
+            .map(|s| s.chars().count())
+            .max()
+            .unwrap_or(0)
+    };
+    let width = |longest: usize, hint: &str| {
         let hint = hint.chars().count();
         Some(
             (longest.max(hint) + 2)
@@ -5701,43 +5721,278 @@ fn compose_toasts(toasts: &[ToastView], cols: u16, rows: u16, min_left: u16) -> 
         )
         .filter(|w| *w >= hint + 2)
     };
-    // The count where it fits; where it doesn't, the plain hint.
+    // How many fit whole at a width, the hint line under them; the
+    // newest always (shortened below if it must be).
+    let fit = |inner: usize| {
+        let mut used = 1u16;
+        let mut n = 0;
+        for t in toasts.iter().take(crate::toast::MAX_SHOWN) {
+            let h = toast_height(&toast_lines(t, inner, TOAST_TITLE_LINES, TOAST_BODY_LINES));
+            if used + h > rows {
+                break;
+            }
+            used += h;
+            n += 1;
+        }
+        n.max(1)
+    };
+    let candidates = toasts.len().min(crate::toast::MAX_SHOWN);
+    let n = fit(width(longest(&toasts[..candidates]), TOAST_HINT)? - 2);
+    let hidden = toasts.len() - n;
+    // The count where it fits; where it doesn't, the plain hint. Sized
+    // to what is shown: a toast that didn't fit doesn't widen the card,
+    // and a card no wider wraps nothing that fitted into more rows.
     let counted = format!("+{hidden} more · {TOAST_HINT}");
-    let (hint, w) = match (hidden, width(&counted)) {
+    let (hint, w) = match (hidden, width(longest(&toasts[..n]), &counted)) {
         (1.., Some(w)) => (counted.as_str(), w),
-        _ => (TOAST_HINT, width(TOAST_HINT)?),
+        _ => (TOAST_HINT, width(longest(&toasts[..n]), TOAST_HINT)?),
     };
     let inner = w - 2;
     let (w, x) = (w as u16, cols - 1 - w as u16);
     let mut st = ToastStack {
-        rect: ply_mux::Rect::new(x, 0, w, n as u16 * TOAST_LINES + 1),
+        rect: ply_mux::Rect::new(x, 0, w, 0),
         boxes: Vec::with_capacity(n),
-        footer: ply_mux::Rect::new(x, n as u16 * TOAST_LINES, w, 1),
+        footer: ply_mux::Rect::new(x, 0, w, 1),
         text: String::new(),
         spans: Vec::new(),
     };
     let push = |st: &mut ToastStack, s: &str, kind: u8| {
-        if !st.text.is_empty() {
+        // The line break goes in the line's own span.
+        let start = st.text.len();
+        if start > 0 {
             st.text.push('\n');
         }
-        let start = st.text.len();
-        st.text.push_str(&truncate_chars(s, inner));
+        st.text.push_str(s);
         st.spans.push((start..st.text.len(), kind));
     };
+    let mut y = 0u16;
     for (i, t) in toasts[..n].iter().enumerate() {
-        let r = ply_mux::Rect::new(x, i as u16 * TOAST_LINES, w, TOAST_LINES);
-        st.boxes.push((t.pane, r, t.tone));
-        let title = match t.tone {
-            crate::toast::Tone::Done => 0,
-            crate::toast::Tone::Failed => 1,
-            crate::toast::Tone::Attention => 2,
-        };
-        push(&mut st, t.title, title);
-        push(&mut st, t.place, 3);
-        push(&mut st, t.body, 4);
+        let mut l = toast_lines(t, inner, TOAST_TITLE_LINES, TOAST_BODY_LINES);
+        if i == 0 && toast_height(&l) + 1 > rows {
+            // The newest in a short window: a line of title, the place,
+            // and the body in what rows are left.
+            l = toast_lines(t, inner, 1, (rows as usize).saturating_sub(3).max(1));
+        }
+        let h = toast_height(&l);
+        st.boxes
+            .push((t.pane, ply_mux::Rect::new(x, y, w, h), t.tone));
+        let title = tone_index(t.tone);
+        for line in &l.0 {
+            push(&mut st, line, title);
+        }
+        for line in &l.1 {
+            push(&mut st, line, 4);
+        }
+        push(&mut st, &l.2, 3);
+        y += h;
     }
     push(&mut st, &format!("{hint:>inner$}"), 5);
+    st.footer.y = y;
+    st.rect.h = y + 1;
     Some(st)
+}
+
+/// The desktop banner the toast reads like (dunst's default card behind
+/// `notify-send`, which the owner compared it with): white on this blue.
+/// A theme's own blue is brought to its weight; this is the fallback.
+const BANNER_BLUE: [u8; 3] = [0x28, 0x55, 0x77];
+/// The toast's text: white, as on the banner.
+const TOAST_TEXT: [u8; 3] = [0xff, 0xff, 0xff];
+/// The text against the card: at least WCAG AAA for body text.
+const TOAST_TEXT_CONTRAST: f32 = 7.0;
+/// The dim lines (the place, the hint): still easy to read (AA).
+const TOAST_DIM_CONTRAST: f32 = 4.5;
+/// The tone stripe against the card: a mark that must be seen (WCAG's
+/// non-text contrast).
+const TOAST_TONE_CONTRAST: f32 = 3.0;
+
+/// An sRGB channel in linear light, and back.
+fn to_linear(v: u8) -> f32 {
+    let v = v as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn from_linear(v: f32) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0).round() as u8
+}
+
+/// WCAG relative luminance.
+fn luminance(c: [u8; 3]) -> f32 {
+    0.2126 * to_linear(c[0]) + 0.7152 * to_linear(c[1]) + 0.0722 * to_linear(c[2])
+}
+
+/// WCAG contrast ratio of two colours, 1 to 21.
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// The toast's card: the theme's blue when it has one (its ANSI blue,
+/// when that is a hue between cyan and violet with colour in it), at the
+/// banner blue's luminance so white reads on it as well; else the banner
+/// blue itself.
+fn toast_card(theme: &ThemeColors) -> [u8; 3] {
+    let c = theme.ansi[4];
+    let [r, g, b] = c.map(|v| v as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let chroma = max - min;
+    let hue = if chroma == 0.0 {
+        0.0
+    } else if max == b {
+        60.0 * ((r - g) / chroma) + 240.0
+    } else if max == g {
+        60.0 * ((b - r) / chroma) + 120.0
+    } else {
+        (60.0 * ((g - b) / chroma) + 360.0) % 360.0
+    };
+    if max == 0.0 || chroma / max < 0.3 || !(185.0..=255.0).contains(&hue) {
+        return BANNER_BLUE;
+    }
+    // Scaled in linear light: the hue stays, the weight is the banner's.
+    let k = luminance(BANNER_BLUE) / luminance(c).max(1e-4);
+    let mut card = c.map(|v| from_linear(to_linear(v) * k));
+    // A clamped channel can leave it a shade light: darker until the
+    // text reads on it as on the banner.
+    while contrast(card, TOAST_TEXT) < TOAST_TEXT_CONTRAST + 0.5 {
+        card = card.map(|v| (v as f32 * 0.92) as u8);
+    }
+    card
+}
+
+/// A tone's colour on the card: the marks' green ✓, red ✗ or yellow •,
+/// made bright enough to stand out from the card (a light theme's dark
+/// red on a dark blue would hide a failure): first the same hue at full
+/// brightness, then toward white only as far as it must go.
+fn toast_tone(theme: &ThemeColors, card: [u8; 3], tone: u8) -> [u8; 3] {
+    let base = mark_rgb(theme, tone);
+    if contrast(base, card) >= TOAST_TONE_CONTRAST {
+        return base;
+    }
+    let top = base.map(to_linear).into_iter().fold(0.0f32, f32::max);
+    let bright = if top > 0.0 {
+        base.map(|v| from_linear(to_linear(v) / top))
+    } else {
+        base
+    };
+    let mut c = bright;
+    let mut t = 0.0;
+    while contrast(c, card) < TOAST_TONE_CONTRAST && t < 1.0 {
+        t += 0.05;
+        c = mix(TOAST_TEXT, bright, t);
+    }
+    c
+}
+
+/// The place and the hint: the text a little toward the card, never so
+/// far that it stops being easy to read.
+fn toast_dim(card: [u8; 3]) -> [u8; 3] {
+    let mut t = 0.7;
+    while contrast(mix(TOAST_TEXT, card, t), card) < TOAST_DIM_CONTRAST && t < 1.0 {
+        t += 0.05;
+    }
+    mix(TOAST_TEXT, card, t.min(1.0))
+}
+
+/// How the toast card is painted: its rects, and each span kind's text
+/// colour (RGBA) and whether it is bold, by `ToastStack::spans` kind.
+struct ToastLook {
+    rects: Vec<Rect>,
+    text: [([u8; 4], bool); 6],
+}
+
+/// The toast card at `[x, y, w, h]` px, read like a desktop banner: a
+/// solid blue card (`toast_card`) with a hairline frame, the titles
+/// white and bold, the body white, the place and the hint dimmer; each
+/// toast's tone a stripe down its left edge, and a hairline between two
+/// toasts. What the window draws and the headless pictures
+/// (`toast_tests::pictures`) draw alike.
+fn toast_look(
+    theme: &ThemeColors,
+    st: &ToastStack,
+    [x, y, w, h]: [f32; 4],
+    grid_top: f32,
+    (cell_w, line_h): (f32, f32),
+    scale: f32,
+) -> ToastLook {
+    let t = scale.max(1.0).round();
+    let card = toast_card(theme);
+    let edge = mix(TOAST_TEXT, card, 0.3);
+    let mut rects = vec![Rect {
+        x,
+        y,
+        w,
+        h,
+        color: card,
+        alpha: 1.0,
+    }];
+    for (ex, ey, ew, eh) in [
+        (x, y, w, t),
+        (x, y + h - t, w, t),
+        (x, y, t, h),
+        (x + w - t, y, t, h),
+    ] {
+        rects.push(Rect {
+            x: ex,
+            y: ey,
+            w: ew,
+            h: eh,
+            color: edge,
+            ..Default::default()
+        });
+    }
+    for (i, (_, r, tone)) in st.boxes.iter().enumerate() {
+        let by = grid_top + r.y as f32 * line_h;
+        if i > 0 {
+            rects.push(Rect {
+                x,
+                y: by,
+                w,
+                h: t,
+                color: edge,
+                ..Default::default()
+            });
+        }
+        // In the card's left margin, inside its frame and the hairline.
+        rects.push(Rect {
+            x: x + t,
+            y: by + t,
+            w: (t * 4.0).min(cell_w * 0.45),
+            h: r.h as f32 * line_h - t,
+            color: toast_tone(theme, card, tone_index(*tone)),
+            ..Default::default()
+        });
+    }
+    let rgba = |c: [u8; 3]| [c[0], c[1], c[2], 0xff];
+    let (text, dim) = (rgba(TOAST_TEXT), rgba(toast_dim(card)));
+    ToastLook {
+        rects,
+        text: [
+            (text, true),
+            (text, true),
+            (text, true),
+            (dim, false),
+            (text, false),
+            (dim, false),
+        ],
+    }
+}
+
+fn tone_index(tone: crate::toast::Tone) -> u8 {
+    match tone {
+        crate::toast::Tone::Done => 0,
+        crate::toast::Tone::Failed => 1,
+        crate::toast::Tone::Attention => 2,
+    }
 }
 
 /// Where each toast and the hint line are in the window, in physical
@@ -5953,7 +6208,38 @@ fn edit_window(text: &str, cursor: usize, room: usize) -> (String, usize) {
 /// its marks counted, and "saved" at the right when it isn't running.
 /// The marks are never cut. An edit field replaces the name.
 /// Returns the line and, for an edit field, the cursor's byte in it.
+/// A row of another computer's: its host (the session's look, `ssh` dim
+/// at the right), one of its sessions (under it, as a tab sits, by name
+/// alone), or a host that can't be reached, all dim.
+fn remote_sidebar_row(it: &SidebarItem, cols: usize) -> SidebarLine {
+    let fit = |s: &str, n: usize| truncate_chars(s, n).into_owned();
+    match it.tab {
+        Some(_) => {
+            let avail = cols.saturating_sub(SIDEBAR_GUTTER);
+            vec![
+                (" ".to_string(), 1),
+                (" ".to_string(), 0),
+                (" ".to_string(), 1),
+                (fit(it.name, avail), 2),
+            ]
+        }
+        None if !it.running => vec![(fit(it.name, cols), 1)],
+        None => {
+            let right = "ssh";
+            let label = fit(it.name, cols.saturating_sub(right.len() + 1));
+            let pad = cols.saturating_sub(label.chars().count() + right.len());
+            if pad == 0 {
+                return vec![(label, 3)];
+            }
+            vec![(label, 3), (" ".repeat(pad), 1), (right.to_string(), 1)]
+        }
+    }
+}
+
 fn sidebar_row(it: &SidebarItem, cols: usize) -> (SidebarLine, Option<usize>) {
+    if it.remote {
+        return (remote_sidebar_row(it, cols), None);
+    }
     let fit = |s: &str, n: usize| truncate_chars(s, n).into_owned();
     let bytes = |l: &SidebarLine| l.iter().map(|(s, _)| s.len()).sum::<usize>();
     let mut line: SidebarLine = Vec::new();
@@ -7495,6 +7781,7 @@ mod tab_bar_tests {
             running,
             edit: None,
             marks: &[],
+            remote: false,
         }
     }
 

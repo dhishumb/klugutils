@@ -259,8 +259,12 @@ pub enum Action {
     /// would send, the encoding) instead of being sent. Esc ends it.
     ProbeKeys,
     /// `attach <host>[:<session>]` — open a window on another computer's
-    /// plyd, over ssh (`ply attach --host`).
+    /// plyd, over ssh (`ply attach --host`). `remote`'s older spelling.
     Attach(String),
+    /// `remote <host> [<session>]` — a new window on another computer's
+    /// session, over ssh, as `ply attach --host` opens one; bare `remote`,
+    /// the picker of hosts (`[remote] hosts`, then `~/.ssh/config`).
+    Remote(Option<String>),
 }
 
 /// What `font size …` asked for.
@@ -378,6 +382,8 @@ impl Action {
             InspectPane => "inspect pane state (to clipboard)".into(),
             ProbeKeys => "probe keys (show, don't send)".into(),
             Attach(t) => format!("attach {t}"),
+            Remote(None) => "a window on another computer (pick the host)".into(),
+            Remote(Some(t)) => format!("remote {t}"),
         }
     }
 }
@@ -659,6 +665,9 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
         // A host or a session keeps its case.
         ["attach"] => return Err(ParseError::BadAttach),
         ["attach", _, ..] => Attach(tail(input, 1)),
+        ["remote"] | ["ssh"] => Remote(None),
+        // The host and the session keep their case.
+        ["remote" | "ssh", _, ..] => Remote(Some(tail(input, 1))),
         ["nop"] | ["none"] | ["nothing"] => Nop,
         [name, ..] => return Err(ParseError::Unknown((*name).to_string())),
         [] => return Err(ParseError::Empty),
@@ -706,7 +715,7 @@ tab <n>               go to tab n; also new tab, close tab, next tab, prev tab, 
 rename tab|session <name>   rename it; a bare `rename pane` / `rename tab` edits in place
 sessions              the sessions sidebar, searching (Cmd+o)
 new session <name>    create / switch to a session
-attach <host>[:<session>]   open a window on another computer's plyd, over ssh (`ply attach --host`)
+remote [<host> [<session>]]   a new window on another computer's session, over ssh (`ply attach --host`); bare: pick the host
 copy mode             enter copy mode (vi motions; v / V / Ctrl+v select, y yank)
 copy | paste          the selection to / from the clipboard
 search | find         incremental scrollback search
@@ -830,7 +839,29 @@ mod tests {
         );
         assert_eq!(parse("attach mini").unwrap(), Action::Attach("mini".into()));
         assert_eq!(parse("attach"), Err(ParseError::BadAttach));
-        assert!(COMMAND_REFERENCE.contains("\nattach <host>"));
+    }
+
+    /// `remote` bare is the host picker; with words, the host and the
+    /// session as typed (a destination that reads as an option is kept
+    /// whole, for the window to refuse).
+    #[test]
+    fn remote_takes_a_host_and_a_session_as_typed() {
+        assert_eq!(parse("remote").unwrap(), Action::Remote(None));
+        assert_eq!(parse(" Remote ").unwrap(), Action::Remote(None));
+        assert_eq!(parse("ssh").unwrap(), Action::Remote(None));
+        assert_eq!(
+            parse("remote megabox").unwrap(),
+            Action::Remote(Some("megabox".into()))
+        );
+        assert_eq!(
+            parse("remote Me@Box Work").unwrap(),
+            Action::Remote(Some("Me@Box Work".into()))
+        );
+        assert_eq!(
+            parse("remote -oProxyCommand=x").unwrap(),
+            Action::Remote(Some("-oProxyCommand=x".into()))
+        );
+        assert!(COMMAND_REFERENCE.contains("\nremote [<host> [<session>]]"));
     }
 
     #[test]
