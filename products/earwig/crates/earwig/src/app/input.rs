@@ -303,8 +303,14 @@ impl EarwigApp {
             ("", _) => {}
             ("settings", _) => self.open_settings(),
             ("help", _) => self.open_help(),
-            ("run", "") => self.say(Said::Note, "usage: :run COMMAND"),
-            ("run", cmd) => self.handle(PickerAction::Launch(cmd.to_string())),
+            ("run", "") => self.show_last_run(),
+            ("run", cmd) => {
+                let folder = self.command_run_folder();
+                self.handle(PickerAction::Launch {
+                    folder,
+                    command: cmd.to_string(),
+                });
+            }
             ("attach", "") => self.say(Said::Note, "usage: :attach PID or :attach NAME"),
             ("attach", what) => self.attach_named(what),
             ("restart", "" | "decrypt" | "inspect") => match session {
@@ -332,6 +338,21 @@ impl EarwigApp {
                 None => self.say(Said::Note, "no session to profile: open one first"),
             },
             ("profile", _) => self.say(Said::Note, "usage: :profile on or :profile off"),
+            ("close", "") => {
+                // As the tab's x: with the bars hidden there is no x.
+                if self.sessions.is_empty() {
+                    self.say(Said::Note, "no session to close");
+                } else {
+                    let i = self.active.min(self.sessions.len() - 1);
+                    let title = self.sessions[i].title().to_string();
+                    self.sessions.remove(i);
+                    if self.active >= self.sessions.len() {
+                        self.active = self.sessions.len().saturating_sub(1);
+                    }
+                    self.say(Said::Note, format!("closed {title}"));
+                }
+            }
+            ("close", _) => self.say(Said::Note, "usage: :close (this session's tab)"),
             ("export", file) => match session {
                 Some(s) => {
                     let (ok, msg) = s.export_now((!file.is_empty()).then_some(file));
@@ -345,6 +366,38 @@ impl EarwigApp {
             ),
         }
         let _ = ctx;
+    }
+
+    /// `:run` alone: the last command run in this session's folder, shown
+    /// in the command line (`:run uv run server.py`); Enter runs it.
+    fn show_last_run(&mut self) {
+        let folder = self.command_run_folder();
+        match self.last_command(&folder) {
+            Some(last) => {
+                self.cmdline = Some(CmdLine {
+                    text: format!("run {}", last.command),
+                    focus: true,
+                    hits: Vec::new(),
+                });
+                let names: Vec<String> = last.names.iter().map(|n| format!("{n}=…")).collect();
+                self.say(
+                    Said::Note,
+                    if names.is_empty() {
+                        format!("Enter runs it again in {folder}")
+                    } else {
+                        format!(
+                            "Enter runs it again in {folder}; last time also {} (secret-named, \
+                             not kept: type it in front)",
+                            names.join(" ")
+                        )
+                    },
+                );
+            }
+            None => self.say(
+                Said::Note,
+                format!("usage: :run COMMAND (nothing was run in {folder} yet)"),
+            ),
+        }
     }
 
     /// `:attach PID|NAME`: a pid, or the one app the list shows by that
@@ -457,6 +510,13 @@ impl EarwigApp {
             );
             if std::mem::take(&mut c.focus) {
                 r.request_focus();
+                // At the end of what is there (`:run` alone fills it in).
+                if let Some(mut st) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    let end = egui::text::CCursor::new(c.text.chars().count());
+                    st.cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                    st.store(ui.ctx(), id);
+                }
             }
             if r.changed() {
                 c.hits = keys::complete(&c.text).1;

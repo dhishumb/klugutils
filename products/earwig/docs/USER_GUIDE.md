@@ -240,8 +240,10 @@ left for a few seconds.
 | `gt` / `gT` | next / previous view (Overview, Traffic, Connections, Logs, ...) |
 | `1`-`9` | view 1-9, as the strip lists them |
 | `J` / `K` | next / previous session |
-| `xx` | hide / show the title bar and the tab strips (remembered; on Linux the title bar is the window manager's, so the tab strips only) |
-| `p` | profile the next calls, or stop (as the Profile pane's button and `:profile on`, `:profile off`); where no call can be profiled it says why and what would make it work |
+| `dd` / `dD` | Traffic and AWS: remove the selected row / every row for good (their data is let go; an export has what is left). Clear only hides rows |
+| `[` / `]` | a Traffic row's This call pane: previous / next sub-tab |
+| `xx` | show / hide the title bar and the tab strips (hidden at first; remembered; on Linux the title bar is the window manager's, so the tab strips only) |
+| `p` | profile the next calls, or stop (as the This call pane's button and `:profile on`, `:profile off`); where no call can be profiled it says why and what would make it work |
 | `q` | quit earwig, as closing the window does: Settings or an open row's details close first; while a program started here runs (it stops with earwig) a second `q` is needed |
 | `⌘,` (Linux: `ctrl+,`) | Settings |
 | `?` | the help |
@@ -256,13 +258,15 @@ runs, Esc leaves.
 | Command | Does |
 | --- | --- |
 | `:settings`, `:help` | open Settings, the help |
-| `:run COMMAND` | start a command under earwig (as **Run**) |
+| `:run COMMAND` | start a command in this session's project folder (else the run box's folder), as **Run** does |
+| `:run` | show the last command run in that folder in the command line; Enter runs it |
 | `:attach PID` or `:attach NAME` | watch a running app: its pid, or a name the list shows (part of it will do; when several match, earwig lists them) |
 | `:restart` | restart the program under earwig (shows the plan and asks first) |
 | `:restart decrypt` | the same, with HTTPS decryption |
 | `:restart inspect` | the same, with Node's inspector open in every node process (`--inspect=127.0.0.1:0` in `NODE_OPTIONS`, for this program only), so its JavaScript can be profiled per call |
 | `:proxy on`, `:proxy off` | "HTTPS proxy for my shells" |
-| `:profile on`, `:profile off` | profile the next calls (`p`, the Profile pane's button): sample window after window until off |
+| `:profile on`, `:profile off` | profile the next calls (`p`, the This call pane's button): sample window after window until off |
+| `:close` | close this session's tab, as its × (a program started here stops with it) |
 | `:export [FILE]` | write the session to one JSON file |
 
 The "earwig did not start this app" lines name the command beside their
@@ -275,25 +279,29 @@ machine, the version). It opens on the topic of where the keyboard is.
 Typing filters it, Left / Right change topic, Esc clears the filter and
 then closes it. `earwig keys` prints the same table in a terminal.
 
-**`xx`** hides the title bar (as Ermine does: the window keeps its size
-and stays a normal window), the top strip and the session's view tabs;
-the hint row then starts with the session and view (`orders-api (81189)
-· Traffic`). Settings and Help stay on `⌘,`, `?`, `:settings` and
-`:help`. `xx` again brings them back. The choice is the `hide_bars`
-setting.
+**The window starts with the bars hidden** (since 0.12): no title bar
+(as Ermine does: the window keeps its size and stays a normal window), no
+top strip and no session or view tabs. The hint row starts with the
+session and view (`orders-api (81189) · Traffic`) and ends with
+`x +window` and `? keys`. **`xx`** shows the bars, and again hides them;
+the choice is the `hide_bars` setting, and a value you set is kept.
+With the bars hidden everything is still a key or a command away:
+`J` / `K` change session, `:close` closes one, `gt` / `gT` or `1`-`9`
+change view, `:export` writes the session, `:restart` restarts it,
+`⌘,` / `:settings` open Settings and `?` / `:help` the help.
 
 **Settings** (the gear, `⌘,`, `:settings`) are kept in `config.toml` in
 earwig's folder, beside `window.json`:
 
 | Option | Default | Does |
 | --- | --- | --- |
-| `hide_bars` | `false` | hide the title bar and the tab strips (`xx`) |
+| `hide_bars` | `true` | hide the title bar and the tab strips (`xx`; `false` shows them) |
 | `theme` | `"system"` | `system`, `dark` or `light` |
 | `time_format` | `"clock"` | the tables' Time column: `clock` (14:03:07.120) or `relative` (12s ago) |
 | `project_names` | `"folder"` | `folder` or `package` (the left panel's Names toggle) |
 | `redact_secrets` | `true` | credentials show as `[redacted, N chars]`; `false` keeps them (sessions opened after the change) |
 | `poll_interval_ms` | `500` | how often sockets are polled, 100-10000 (sessions opened after the change) |
-| `profile_seconds` | `3` | the Profile tab's "Sample for", 1-300 |
+| `profile_seconds` | `3` | the Whole program tab's "Sample for", 1-300 |
 | `shell_proxy_at_start` | `"last"` | `last`: "HTTPS proxy for my shells" comes back on if it was on when earwig quit; `off`: never at start |
 
 The window writes the file at its first start, every option a commented
@@ -301,7 +309,7 @@ line at its default:
 
 ```toml
 # --- Window ---
-# hide_bars = false              # hide the title bar and the tab strips (xx in the window toggles it)
+# hide_bars = true               # hide the title bar and the tab strips (xx in the window toggles it)
 # theme = "system"               # system | dark | light
 ...
 ```
@@ -354,8 +362,9 @@ selects several; "Open N" opens them. Hover a card for the full command
 line, directory and executable. The filter box matches project (both
 names), name, port, pid, command and directory.
 
-Folded at the bottom: **Run a command** (with "Decrypt HTTPS (launch
-through proxy)"), **Open an exported session**, and **Shell proxy**.
+Folded at the bottom: **Run a command** (a project folder, its command,
+and "Decrypt HTTPS (launch through proxy)"; see [Run](#run)), **Open an
+exported session**, and **Shell proxy**.
 
 ### Session tabs
 
@@ -374,7 +383,7 @@ Inside a session:
 | **Connections** | One row per socket: host, port, protocol, service, state, bytes in and out, duration. |
 | **Logs** | Parsed log lines. A launched program's logs are a console (newest at the bottom, Follow, Raw, and a Table button). A launched command opens here. |
 | **AWS (N)** | Appears once the session has an AWS call. See [AWS calls](#aws-calls). |
-| **Profile** | Empty until you press Capture or Poll heap. See [Profiling and heap](#profiling-and-heap). |
+| **Whole program** | The whole process's profile and memory: empty until you press Capture or Poll heap. See [Profiling and heap](#profiling-and-heap). |
 
 ### Tables
 
@@ -387,7 +396,10 @@ Every table works the same way:
 - the search box matches across all columns, every word must appear; in
   Traffic it also looks in the first 4 KiB of each body;
 - pause stops new rows arriving in the view; Clear hides the rows so far
-  and "Show cleared" brings them back;
+  and "Show cleared" brings them back. In Traffic and AWS, `dd` removes
+  the selected row for good and `dD` every row: their bodies and profile
+  data are let go, a late update to a removed call does not bring it
+  back, and an export has what is left;
 - click a row for details. Selecting a row turns Follow off, so the row
   stays in view above the details pane; deselecting turns Follow back on.
   A Traffic row's details are panes ([below](#a-requests-details)).
@@ -420,7 +432,7 @@ them, and the pane stays chosen as you move from row to row.
 | **Preview** | The response rendered: JSON as a tree (an arrow folds or unfolds a value; the first two levels start open), HTML and text as text (never run, nothing it links to is loaded). An image is named with its type and size: earwig keeps a body's start as text, not its bytes, so it cannot draw it |
 | **Response** | The response body as earwig kept it, its size, whether it was chunked and whether it was cut at the capture size (16 KB). A gRPC call's response messages |
 | **Timing** | The times earwig really has: when it started, waiting for the response (request head seen to response head seen), content download, total; `<1ms` when two times fell in the same millisecond. DNS, connecting and the TLS handshake happen before earwig sees a request and are not shown as numbers |
-| **Profile** | What each process of the app was doing while the call was in flight, one block per process on the call's time axis (below) |
+| **This call** | What each process of the app was doing while the call was in flight: a summary, the call path, the busiest functions, a flame graph, memory (below) |
 
 A part earwig does not have says why in words: bodies let go by the
 memory budget (an old row of a busy session), a TLS connection it could
@@ -433,58 +445,93 @@ What the panes hold is built for the open row only and let go when it
 closes. Each body is read up to 64 KB and a JSON tree up to 5,000
 values, 64 levels deep; past that the pane says so.
 
-#### A request's Profile pane
+#### A request's This call pane
 
-The Profile pane answers "where did this call's time go, in which
-process?" for an app made of several processes. It shows one block per
-process of the program (the program, its children, every process
-earwig's Python agent is in), on one axis: the call's first byte to its
-last.
+The This call pane answers "where did this call's time go?" for an app
+made of one process or several. On top, always: the call, one sentence
+of what it did (its time, the steps that took most, its outbound calls,
+the process's memory change), the call that made it when the app made
+it, and the profiling state with its button.
 
-A block has numbers only when earwig really sampled that process while
-the call was in flight with a profiler that stamps each sample with its
-time. Today that is **earwig's Python agent, in Python programs earwig
-started** (`earwig run`, `:run`, `:restart`), and **Node's inspector**,
-when node was started with `--inspect` or the program with
-`earwig run --node-inspect`. earwig never opens a closed inspector. Such a
-block shows:
+**A call made while profiling was off** stops there: one line says so,
+**Profile the next calls** beside it, then the calls it sent out (they
+need no profile). Hover a process's line for what earwig can see of its
+runtime.
 
-- a lane across the call: bright where a thread of the process ran
-  Python or JavaScript, a thin grey line where every thread was waiting
-  (a socket, a lock, a sleep; Node's `(idle)`);
-- how many samples fell in the call, busy and waiting time (thread time:
-  samples × the interval), and how much of the call sampling covered;
-- the busiest functions, the app's own in colour, with their `file:line`;
-- **Flame graph**: that process's samples during the call.
+**A profiled call** has sub-tabs; the one you choose stays for every call
+(`[` and `]` move between them, a click chooses one), and `?` beside them
+opens two or three lines on reading the one shown (closed at first,
+remembered):
 
-A Node block also says how closely its times sit on earwig's clock
+| Sub-tab | Shows |
+| --- | --- |
+| **Summary** (first) | **Slowest in your code**: your functions by the time each holds itself and in the libraries it called (your other functions have rows of their own), with `file:line`, who called it, its share of the call and where the time went ("mostly in boto3 (SSLContext.load_default_certs, ssl.py:534)", "mostly waiting in the standard library (SocketIO.readinto)", "its own lines"). A click on a name shows it in Call path, the way to it open. Then the **Steps** in the order they ran and the **Outbound** calls |
+| **Call path** | who called whom, busiest first (total = with what it called, self = its own code); framework frames fold into one dim line (`f` shows them, `e` opens every line); other threads start folded |
+| **Busiest functions** | the functions with the most own time in the process during the call, any thread |
+| **Flame graph** | the call's samples, a box per function as wide as its share; click a box to zoom |
+| **Memory & GC** | the whole process's memory and CPU around the call (read about once a second), the heap when snapshots bracket it, garbage collections |
+
+**Your code** is the project folder, and the packages the project names
+as built from a folder: path, editable and workspace dependencies in
+`pyproject.toml` (`[tool.uv.sources]`, the uv workspace, Poetry `path`,
+`name @ file:`), `uv.lock` (`editable`, `path`, `directory`, `virtual`
+sources) and `package.json` (`file:`, `link:`, `workspace:`, `portal:`,
+the `workspaces` folders). A Python package built from a folder counts
+under the names it imports as too (`node-agent-executor` installs
+`agent_executor`; earwig lists the folder's `src/` and top level for
+packages, reading nothing in them); a path to a built wheel does not
+count. earwig reads only those files, each under 512 KB, and keeps at
+most 200 names; never `.env`. `profile_own_packages`
+(optional) adds more; **mine** on a folded call-path line adds one.
+
+**Steps** are your own functions under the handler, in the order they
+ran, from samples. When one function ran more than once in the call with
+a different value each time of an argument named `node_id`, `step`,
+`task`, `tool`, `stage` or `node`, each run is a step named by
+that value (`run_step(step="pack")` is `pack`): found from samples, then
+timed exactly from the next call on (Python 3.12+), with busy and
+waiting, outbound calls, memory change, garbage collection and whether
+it raised. A function called once, or always with the same value, is not
+a step. `profile_step_labels` and `profile_step_functions` (optional)
+name others.
+
+A process has numbers only when earwig really sampled it while the call
+was in flight with a profiler that stamps each sample with its time.
+Today that is **earwig's Python agent, in Python programs earwig
+started** (the Run box, `earwig run`, `:run`, `:restart`), and **Node's
+inspector**, when node was started with `--inspect` or the program with
+`earwig run --node-inspect`. earwig never opens a closed inspector. A
+Node process also says how closely its times sit on earwig's clock
 ("within ±1.2ms"): V8 times samples on its own clock, which earwig
 matches to its own when each window starts and stops. When it cannot
 match them closely (the computer slept, the inspector answered slowly),
-the block says so and places none of that window's samples on calls. A
+it says so and places none of that window's samples on calls. A
 function V8 optimized into its caller can show as the caller.
 
 Sampling is off until asked: `p`, **Profile the next calls** in the
-pane, or `:profile on`, samples window after window (the Profile tab's
-"Sample for" length, a sample every 5 ms) until `p` again, **Stop
+pane, or `:profile on`, samples window after window (the Whole program
+tab's "Sample for" length, a sample every 5 ms) until `p` again, **Stop
 profiling** or `:profile off`. Then make the call again: the first
-window starts within a second.
+window starts within a second. A program started from the Run box has
+the agent and the interposer in it already, so `p` needs no restart.
 
 **An app earwig did not start** (attached, the usual case for a service
 started in a terminal): earwig cannot add a profiler to a running
-process, so its calls cannot be profiled one by one. The pane says so,
-and `p` says the same instead of starting anything. Its button
+process, so its calls cannot be profiled one by one. The pane says so in
+one line, and `p` says the same instead of starting anything. Its button
 **Restart under earwig** (`:restart`; **Restart under earwig with
 Node's inspector**, `:restart inspect`, when the app runs node) shows
 the plan, asks, and starts the app again the same way under earwig; then
-`p`. A sample is a code location
-(function, module, `file:line`): never an argument or a value, so a
-secret in a request does not reach a profile.
+`p`. A sample is a code location (function, module, `file:line`): never
+an argument or a value, so a secret in a request does not reach a
+profile. The one exception is a step's label, above: a string or number
+from an argument with one of those names, in your own code, cut at 80
+characters; a name that looks like a secret's is never read.
 
-Every other process says, in plain words, what earwig can and cannot see
-for its runtime and what would make a per-call profile possible:
+A process without samples in the call says why in one sentence; hover it
+for what earwig can and cannot see for its runtime:
 
-| Runtime | What the block says |
+| Runtime | What it says |
 | --- | --- |
 | Python without the agent (attached, not started by earwig) | its Python functions cannot be sampled per call; `:restart` starts it again with the agent |
 | Python started by earwig whose agent did not connect | the agent needs Python 3.8 or later, and a Python that lets earwig load its helper |
@@ -493,16 +540,16 @@ for its runtime and what would make a per-call profile possible:
 | Rust, Go, native | macOS `sample` reports totals for a whole window and no time per sample, so earwig cannot cut it to one call |
 
 A launcher (a shell, `uv`, `npm`) that only started the others is named in
-a note instead of a block. With fewer than 10 busy samples a block says
-there are too few to say where the time went. When the profiler's
-per-sample times were let go (below), the block says so and the Profile
-tab keeps the window's totals.
+a note instead. With fewer than 10 busy samples a process says there are
+too few to say where the time went. When the profiler's per-sample times
+were let go (below), it says so and the Whole program tab keeps the
+window's totals.
 
 **Memory.** Per-sample times are about 8 bytes a sample. The window and
 each session keep at most 16 MB of them (about two million samples): the
-oldest windows let theirs go first, and the Profile tab says so once.
-Times nobody has read for a day go too; reading a call's pane keeps its
-windows' times another day.
+oldest windows let theirs go first, and the Whole program tab says so
+once. Times nobody has read for a day go too; reading a call's pane keeps
+its windows' times another day.
 
 #### The Summary column
 
@@ -579,8 +626,52 @@ The first Overview waits up to 6 s for a listener (checking every
 300 ms); if none appears it describes the launched command. The command
 line prints the line once per app pid.
 
-In the window: "Run a command" at the bottom left. The command goes
-through `/bin/sh -c`, so quoting, pipes and `VAR=value cmd` work.
+In the window: **Run a command** at the bottom left, or `earwig open
+FOLDER` from a terminal. It starts a program in a project folder with the
+foundation **Restart under earwig** gives one, so profiling (`p`) and
+reading requests inside the app never need a restart later:
+
+- **The folder** shows the project selected in the list or open in the
+  tab, else the last one used, else the folder earwig was started in.
+  Type one (`~` works) or pick one with ⏷ (recent folders, your running
+  projects). A folder that does not exist is refused; nothing is created.
+- **The command** that folder last ran is filled in (the last five are
+  under ⏷ beside it), so opening the project again and pressing Enter
+  runs it again. `earwig open ~/src/apiserver` opens the window with that
+  folder, its last command filled in and the keyboard in the box; nothing
+  starts until Enter. `:run COMMAND` in a session tab starts in that
+  session's folder; `:run` alone shows its last command first.
+- **The environment** is what a terminal in that folder would give it:
+  earwig's own when earwig was started from a terminal, else your login
+  shell's (`$SHELL -l -i`, read once in the background, at most 3 s, laid
+  over earwig's own; `EARWIG_LOGIN_SHELL` names another shell, empty turns
+  it off). When it cannot be read, the program gets earwig's own and the
+  session's first line says why. The shell gets `EARWIG_SHELL_ENV=1`.
+- **`NAME=value` in front**
+  (`AWS_ENDPOINT_URL=http://127.0.0.1:5005 uv run server.py`) is set for
+  that run, and remembered with the command, so Enter next time sets it
+  again. A key is a secret only by its name, by the rule earwig redacts
+  with (TOKEN, SECRET, PASSWORD, CREDENTIAL, `*_KEY`, AUTH, …): such a
+  value (`OPENAI_API_KEY=…`) is never shown, logged, put in a title or
+  kept. The run box remembers the line without it and says "last time also
+  OPENAI_API_KEY=…" so you type it again. A line whose arguments look like
+  a secret (`--token=…`) is not remembered at all.
+- **What it loads**: the same as a restart: earwig's interposer and Python
+  agent, `PYTHONUNBUFFERED=1`, and Node's inspector on 127.0.0.1 in every
+  node process (`--inspect=127.0.0.1:0` in `NODE_OPTIONS`, as `:restart
+  inspect`). "Decrypt HTTPS" adds the proxy, as before.
+- **How it starts**: the line is split as a shell splits words (quotes,
+  `\`, `~/`) and the program is started directly, so the interposer
+  reaches it (macOS drops it at `/bin/sh`). A line with a pipe, `&&`, a
+  redirection, `$VAR` or a pattern goes through `/bin/sh -c`, and the
+  session's first line says so; Python still gets the interposer back
+  through earwig's agent.
+- Closing its tab, or quitting, stops it (`q` asks again first).
+
+Folders and commands are kept in `projects.json` in earwig's folder
+(state, not a setting): 20 folders, five commands each, a folder unused
+for 90 days forgotten. Nothing is ever written into the project folder,
+and no `.env` file is read.
 
 ### Restart
 
@@ -937,7 +1028,7 @@ summary for an export.
 Nothing here runs until you ask: the tools pause the target briefly.
 Everything works on your own processes without sudo.
 
-In the window, the Profile tab has **Capture** (one sampling window, or
+In the window, the Whole program tab has **Capture** (one sampling window, or
 repeated with "Repeat"), **Poll heap**, **Snapshot** and **Check leaks**.
 On the command line:
 
@@ -990,7 +1081,7 @@ earwig aws session.json --top 20               # AWS summary and calls
 In the window: **Export** at the top right of a session, and "Open an
 exported session" at the bottom left. A reopened session is labelled
 recorded, with the time it was exported and how the process had ended.
-Sorting, filtering and the Profile tab work on it; actions on the process
+Sorting, filtering and the Whole program tab work on it; actions on the process
 do not.
 
 Without `-o`, `earwig export` writes `earwig-<name>-<pid>-<time>.json` in
@@ -1368,7 +1459,7 @@ For a Python program (3.8 or newer), earwig puts a directory with its own
 still runs. The agent uses only the standard library and is one blocked
 thread until asked.
 
-- **Capture** in the Profile tab samples every thread's Python stack
+- **Capture** in the Whole program tab samples every thread's Python stack
   about every 5 ms. Functions are Python functions with `file:line`. Your
   code (under the project folder) is marked apart from libraries and the
   standard library.
@@ -1381,7 +1472,7 @@ thread until asked.
   CPU-heavy Python shows plainly.
 
 A Python process earwig did **not** start has no agent and is sampled
-natively. The Profile tab says so and offers **Restart under earwig**.
+natively. The Whole program tab says so and offers **Restart under earwig**.
 
 ### When earwig did not start the app
 

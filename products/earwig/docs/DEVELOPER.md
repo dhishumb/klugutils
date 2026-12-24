@@ -820,8 +820,8 @@ fn main() -> eframe::Result {
 - `ListenerPicker::new` starts a scan thread that ends when the picker is
   dropped. `ListenerPicker::with_listeners` takes a fixed list and starts
   nothing.
-- `PickerAction::Launch(command)` is returned by the picker's run box
-  (`picker.run_box(ui)`).
+- `PickerAction::Launch { folder, command }` is returned by the picker's run box
+  (`picker.run_box(ui, &mem)`, `earwig_ui::runbox`: give it a `RunMemory`).
 - "Enable full capture" runs an administrator prompt. Replace who shows
   it with `SessionView::set_admin_runner` if your app has its own flow.
 

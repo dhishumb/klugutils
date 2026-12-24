@@ -162,6 +162,11 @@ def _profile(req):
         "cut": False,
         "gc": [],
         "names": _label_names(req.get("labels")) if req.get("times") else (),
+        # earwig's own id-like names (no profile_step_labels): a function
+        # is a step only when the app's own code has it called with two
+        # different values (pending: its first sighting this window).
+        "auto": bool(req.get("auto_labels")),
+        "pending": {},
         "labels": [],
     }
     started = time.time()
@@ -287,6 +292,12 @@ def _gc_watcher(timed, t0):
     return on_gc
 
 
+# This file's name as its code objects carry it: frames of the agent's own
+# code (a callback it registered, running on the app's thread) are left
+# out of samples.
+_SELF_FILE = _gc_watcher.__code__.co_filename
+
+
 def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, end, interval, timed):
     rounds = 0
     record = timed["on"]
@@ -297,6 +308,7 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
     # for one round, and let go when the window ends.
     before = {}
     names = timed.get("names") or ()
+    auto = timed.get("auto", False)
     label_cache = {}
     while True:
         now = time.perf_counter()
@@ -320,6 +332,12 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
             depth = 0
             while f is not None and depth < 512:
                 co = f.f_code
+                if co.co_filename == _SELF_FILE:
+                    # earwig's own code on the app's thread (its gc
+                    # callback): not the app's, so not sampled.
+                    f = f.f_back
+                    depth += 1
+                    continue
                 i = codes.get(co)
                 if i is None:
                     i = len(frames)
@@ -368,14 +386,20 @@ def _sample_loop(current_frames, me, codes, frames, lines, stacks, modname, t0, 
                 if names and len(timed["labels"]) < MAX_LABELS:
                     r = len(timed["at"])
                     for j in range(0 if d == 65535 else d, len(objs)):
+                        if auto and _origin(objs[j].f_code.co_filename) != "app":
+                            continue
                         text = _labels_of(objs[j], names, label_cache)
-                        if text is not None and len(timed["labels"]) < MAX_LABELS:
-                            timed["labels"].append([r, len(ids) - 1, j, text])
-                            # From now on its calls are timed exactly (when
-                            # no step function is named: those are found
-                            # at their first call instead).
-                            if not _exact["global"]:
-                                _exact_adopt(objs[j].f_code)
+                        if text is None or len(timed["labels"]) >= MAX_LABELS:
+                            continue
+                        entry = [r, len(ids) - 1, j, text]
+                        if auto and not _auto_step(objs[j].f_code, entry, timed):
+                            continue
+                        timed["labels"].append(entry)
+                        # From now on its calls are timed exactly (when
+                        # no step function is named: those are found at
+                        # their first call instead).
+                        if not _exact["global"]:
+                            _exact_adopt(objs[j].f_code)
         if record:
             before = seen
             if len(timed["at"]) < MAX_TIMED_ROUNDS:
@@ -650,8 +674,38 @@ def _exact_off():
     st["lost"] = 0
 
 
+def _auto_step(code, entry, timed):
+    """With earwig's own label names: whether `code` is a step. It is
+    once the app's code has been seen called with two different values
+    (a workflow's nodes, a loop's tasks); its first sighting is held
+    until then, and both are kept when the second comes."""
+    if code in _auto_steps:
+        return True
+    pending = timed["pending"]
+    first = pending.get(code)
+    if first is None:
+        if len(pending) < MAX_STEP_CODES:
+            pending[code] = entry
+        return False
+    if first[3] == entry[3]:
+        return False
+    if len(_auto_steps) < MAX_STEP_CODES:
+        _auto_steps.add(code)
+    del pending[code]
+    if len(timed["labels"]) < MAX_LABELS:
+        timed["labels"].append(first)
+    return True
+
+
+# Functions found to be steps with earwig's own label names: labelled on
+# sight from then on, while earwig stays connected (at most
+# MAX_STEP_CODES).
+_auto_steps = set()
+
+
 def _exact_forget():
     """Not even the functions to time again (earwig went away)."""
+    _auto_steps.clear()
     _exact_off()
     _exact["keep"] = []
     _exact["why"] = None
@@ -868,7 +922,9 @@ def _profile_reply(req, started, elapsed, rounds, interval, frames, lines, stack
             "gc": timed["gc"],
         }
         if timed["labels"]:
-            reply["times"]["labels"] = timed["labels"]
+            # In round order (a step found by its second sighting adds its
+            # first one late).
+            reply["times"]["labels"] = sorted(timed["labels"], key=lambda e: (e[0], e[1], e[2]))
         if timed.get("threads"):
             reply["times"]["threads"] = [[n, t] for n, t in timed["threads"].items()]
         exact = _exact_said()

@@ -629,7 +629,12 @@ fn panes_go_round_and_small_helpers_read_right() {
     assert_eq!(
         seen,
         [
-            "Headers", "Payload", "Preview", "Response", "Timing", "Profile"
+            "Headers",
+            "Payload",
+            "Preview",
+            "Response",
+            "Timing",
+            "This call"
         ]
     );
     assert_eq!(t, DetailTab::Headers);

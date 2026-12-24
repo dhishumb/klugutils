@@ -392,9 +392,12 @@ enum Cmd {
         #[arg(short, long, value_name = "FILE")]
         output: Option<std::path::PathBuf>,
     },
-    /// Open the window with an exported session.
+    /// Open the window with a project folder in its run box (its last
+    /// command filled in; nothing starts until Enter), or with an
+    /// exported session. A path that does not exist opens nothing.
     Open {
-        file: String,
+        /// A project folder, or an export (`earwig-….json`).
+        path: String,
         /// Keep the window in this terminal instead of running it on its
         /// own.
         #[arg(short = 'f', long)]
@@ -501,16 +504,23 @@ fn main() {
     let code = match cli.command {
         None => {
             earwig::detach::window(cli.foreground);
-            app::run(None)
+            app::run(app::Start::Empty)
         }
         Some(Cmd::Gui { foreground }) => {
             earwig::detach::window(cli.foreground || foreground);
-            app::run(None)
+            app::run(app::Start::Empty)
         }
-        Some(Cmd::Open { file, foreground }) => {
-            earwig::detach::window(cli.foreground || foreground);
-            app::run(Some(file))
-        }
+        // Checked before the window: a missing folder opens nothing.
+        Some(Cmd::Open { path, foreground }) => match app::Start::from_arg(&path) {
+            Ok(start) => {
+                earwig::detach::window(cli.foreground || foreground);
+                app::run(start)
+            }
+            Err(e) => {
+                eprintln!("earwig: {e}");
+                1
+            }
+        },
         Some(Cmd::Aws { file, top }) => cli::aws_summary(&file, top, cli.json),
         Some(Cmd::List) => cli::list(cli.json),
         Some(Cmd::Caps) => cli::caps(cli.json),

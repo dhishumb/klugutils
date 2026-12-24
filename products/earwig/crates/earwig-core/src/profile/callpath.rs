@@ -1000,8 +1000,11 @@ impl PathAcc {
                 .max_by_key(|(k, n)| (**n, std::cmp::Reverse(k.1)));
             if let Some(((_, f), _)) = top {
                 let f = &self.frames[*f as usize];
-                if s.what.frame().is_some_and(|x| x.function != f.function) {
-                    s.mostly = Some(f.function.clone());
+                // `spin.<locals>.<genexpr>` reads as `spin`; a step that
+                // was mostly its own expressions has no "mostly in".
+                let name = holding_function(&f.function);
+                if s.what.frame().is_some_and(|x| x.function != name) {
+                    s.mostly = Some(name.to_string());
                 }
             }
         }
@@ -1025,8 +1028,14 @@ impl PathAcc {
         }
         let labelled = self.labelled_calls(start_us, home, &spine);
         let home_name = home.and_then(|h| self.threads.get(h as usize).cloned());
-        let (exact, exact_thread) =
-            self.exact_steps(start_us, end_us, home_name.as_deref(), &flow, &labelled);
+        let (exact, exact_thread) = self.exact_steps(
+            start_us,
+            end_us,
+            interval_us,
+            home_name.as_deref(),
+            &flow,
+            &labelled,
+        );
         let home_native = home_name
             .as_ref()
             .or(exact_thread.as_ref())
@@ -1055,6 +1064,7 @@ impl PathAcc {
         &self,
         start_us: u64,
         end_us: u64,
+        interval_us: u64,
         home: Option<&str>,
         flow: &[Segment],
         labelled: &[LabelledCall],
@@ -1154,17 +1164,25 @@ impl PathAcc {
         // carrying a label is not a step.
         let first_seen = self.exact_state.as_ref().is_some_and(|s| s.first_seen);
         for l in labelled.iter().filter(|_| first_seen) {
-            let from = start_us + l.first_us;
+            // Overlapping at all: a round's time is taken before its
+            // frames are read, so a sample can read a call a moment before
+            // the call's exact start.
+            let (from, to) = (start_us + l.first_us, start_us + l.last_us.max(l.first_us));
             let covered = calls
                 .iter()
-                .any(|c| c.label == l.label && c.start_us <= from && from <= c.end_us);
+                .any(|c| c.label == l.label && c.start_us <= to && from <= c.end_us);
             if covered {
                 continue;
             }
+            // Seen in n samples: it ran about n intervals (from its first
+            // sample to one interval after its last), never 0.
+            let span = end_us.saturating_sub(start_us);
             rows.push(ExactStep {
                 what: ExactWhat::Sampled(l.clone()),
                 from_us: l.first_us,
-                to_us: l.last_us.max(l.first_us),
+                to_us: (l.last_us.max(l.first_us) + interval_us.max(1))
+                    .min(span)
+                    .max(l.first_us + 1),
                 early: false,
                 depth: 0,
                 samples: l.samples,
@@ -1176,6 +1194,21 @@ impl PathAcc {
         // In time order, a nested step right after its parent (steps on
         // one thread nest, so their starts already give that order).
         rows.sort_by_key(|r| (r.from_us, r.depth));
+        // A run from samples ends where the next top-level step begins.
+        for i in 0..rows.len() {
+            if !matches!(rows[i].what, ExactWhat::Sampled(_)) {
+                continue;
+            }
+            let next = rows[i + 1..]
+                .iter()
+                .find(|r| r.depth == 0)
+                .map(|r| r.from_us);
+            if let Some(n) = next
+                && n > rows[i].from_us
+            {
+                rows[i].to_us = rows[i].to_us.min(n);
+            }
+        }
         // The time outside the top-level steps, with what ran then.
         let span = end_us - start_us;
         let mut out: Vec<ExactStep> = Vec::new();
@@ -1281,6 +1314,17 @@ impl PathAcc {
             }
         }
         out
+    }
+}
+
+/// `us` as a share of `span_us`, rounded: "17%"; "<1%" for something that
+/// ran but rounds to nothing (never "0%" for a step that took time).
+pub fn share_text(us: u64, span_us: u64) -> String {
+    let p = us as f64 * 100.0 / span_us.max(1) as f64;
+    if us > 0 && p < 0.5 {
+        "<1%".into()
+    } else {
+        format!("{p:.0}%")
     }
 }
 
@@ -1787,31 +1831,54 @@ pub fn rows<'a>(
     all: bool,
     flip: &dyn Fn(u64) -> bool,
 ) -> Vec<PathRow<'a>> {
+    rows_opening(top, whole, all, flip, &std::collections::HashSet::new())
+}
+
+/// A line's key: a hash of its parent's key and its own name, stable
+/// across rebuilds.
+fn row_key(parent: u64, n: &PathNode) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    parent.hash(&mut h);
+    n.name().hash(&mut h);
+    if let Some(f) = n.frame() {
+        f.module.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// [`rows`], with the lines in `open_also` open as well (the way to a
+/// line the reader jumped to: [`keys_toward`]).
+pub fn rows_opening<'a>(
+    top: &'a [PathNode],
+    whole: u64,
+    all: bool,
+    flip: &dyn Fn(u64) -> bool,
+    open_also: &std::collections::HashSet<u64>,
+) -> Vec<PathRow<'a>> {
+    struct Walk<'f> {
+        whole: u64,
+        all: bool,
+        flip: &'f dyn Fn(u64) -> bool,
+        open_also: &'f std::collections::HashSet<u64>,
+    }
     fn walk<'a>(
+        w: &Walk<'_>,
         nodes: &'a [PathNode],
         depth: usize,
         parent: u64,
-        whole: u64,
-        all: bool,
-        flip: &dyn Fn(u64) -> bool,
         out: &mut Vec<PathRow<'a>>,
     ) {
         for n in nodes {
             if out.len() >= MAX_PATH_NODES {
                 return;
             }
-            let key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                parent.hash(&mut h);
-                n.name().hash(&mut h);
-                if let Some(f) = n.frame() {
-                    f.module.hash(&mut h);
-                }
-                h.finish()
-            };
+            let key = row_key(parent, n);
             let has_children = !n.children.is_empty();
-            let open = has_children && (all || (open_by_default(n, depth, whole) != flip(key)));
+            let open = has_children
+                && (w.all
+                    || w.open_also.contains(&key)
+                    || (open_by_default(n, depth, w.whole) != (w.flip)(key)));
             out.push(PathRow {
                 depth,
                 key,
@@ -1820,12 +1887,282 @@ pub fn rows<'a>(
                 has_children,
             });
             if open {
-                walk(&n.children, depth + 1, key, whole, all, flip, out);
+                walk(w, &n.children, depth + 1, key, out);
             }
         }
     }
+    let w = Walk {
+        whole,
+        all,
+        flip,
+        open_also,
+    };
     let mut out = Vec::new();
-    walk(top, 0, 0, whole, all, flip, &mut out);
+    walk(&w, top, 0, 0, &mut out);
+    out
+}
+
+/// The keys of the lines on the way to every line `hit` picks (not the
+/// line itself): open them, and it shows. Bounded as [`rows`] is.
+pub fn keys_toward(
+    top: &[PathNode],
+    hit: &dyn Fn(&PathNode) -> bool,
+) -> std::collections::HashSet<u64> {
+    fn walk(
+        nodes: &[PathNode],
+        parent: u64,
+        hit: &dyn Fn(&PathNode) -> bool,
+        seen: &mut usize,
+        out: &mut std::collections::HashSet<u64>,
+    ) -> bool {
+        let mut any = false;
+        for n in nodes {
+            *seen += 1;
+            if *seen >= MAX_PATH_NODES {
+                return any;
+            }
+            let key = row_key(parent, n);
+            if walk(&n.children, key, hit, seen, out) {
+                out.insert(key);
+                any = true;
+            }
+            any |= hit(n);
+        }
+        any
+    }
+    let mut out = std::collections::HashSet::new();
+    let mut seen = 0;
+    walk(top, 0, hit, &mut seen, &mut out);
+    out
+}
+
+// ------------------------------------------------------ slowest own code
+
+/// One of the app's own functions in a call, by the time it holds itself:
+/// its own code and the libraries it called, not counting the app's other
+/// functions it called (they have rows of their own). The Profile pane's
+/// "Slowest in your code" ranks these ([`own_costs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnCost {
+    pub frame: PathFrame,
+    /// Samples in it or in a library under it (the app's functions it
+    /// called excluded).
+    pub samples: u64,
+    /// Of those, waiting (a socket read, a lock).
+    pub waiting: u64,
+    /// Samples with it anywhere on the stack (what it called included).
+    pub total: u64,
+    /// Where most of its library time went, when it called into one.
+    pub mostly: Option<Mostly>,
+    /// The app's functions that called it, first seen first (at most
+    /// three).
+    pub from: Vec<String>,
+}
+
+/// The library (or wait) an own function's time mostly went to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mostly {
+    /// The package of the frame it called into (`boto3`, `httpx`,
+    /// `stdlib`).
+    pub package: String,
+    /// The innermost function that took most of that time
+    /// (`SSLContext.load_default_certs`).
+    pub function: String,
+    pub module: String,
+    pub source: Option<String>,
+    /// That function is a wait (a socket read, a lock).
+    pub waiting: bool,
+    /// Samples in that package under the own function.
+    pub samples: u64,
+}
+
+type CostKey = (String, String);
+
+#[derive(Default)]
+struct CostAcc {
+    frame: PathFrame,
+    samples: u64,
+    waiting: u64,
+    total: u64,
+    /// Per package entered from it: its samples.
+    packages: HashMap<String, u64>,
+    /// Per (package entered, module, function) on top: samples, source,
+    /// waiting.
+    leaves: HashMap<LeafKey, Leaf>,
+    from: Vec<String>,
+}
+
+/// A library frame an own function's time ended in: (the package
+/// entered from it, module, function).
+type LeafKey = (String, String, String);
+/// Its samples, source and whether it waits.
+type Leaf = (u64, Option<String>, bool);
+
+/// `spin.<locals>.<genexpr>`, `<listcomp>`, `<lambda>`: an expression
+/// inside a function, not a function of its own.
+fn inner_expression(function: &str) -> bool {
+    [
+        "<genexpr>",
+        "<listcomp>",
+        "<dictcomp>",
+        "<setcomp>",
+        "<lambda>",
+    ]
+    .iter()
+    .any(|e| function.ends_with(e))
+}
+
+/// The function an expression is in (`spin.<locals>.<genexpr>` →
+/// `spin`); any other name as it is.
+pub fn holding_function(function: &str) -> &str {
+    if !inner_expression(function) {
+        return function;
+    }
+    function
+        .rsplit_once(".<locals>.")
+        .map_or(function, |(holder, _)| holder)
+}
+
+struct CostWalk {
+    acc: HashMap<CostKey, CostAcc>,
+    order: Vec<CostKey>,
+    seen: usize,
+    on_path: Vec<CostKey>,
+}
+
+impl CostWalk {
+    fn self_waiting(n: &PathNode) -> u64 {
+        let below: u64 = n.children.iter().map(|c| c.waiting).sum();
+        n.waiting.saturating_sub(below)
+    }
+
+    fn walk(&mut self, nodes: &[PathNode], owner: Option<&CostKey>, entry: Option<&str>) {
+        for node in nodes {
+            self.seen += 1;
+            if self.seen >= MAX_PATH_NODES {
+                return;
+            }
+            // A generator expression, comprehension or lambda is a line
+            // of the function that holds it: its time is that function's.
+            let inner = node
+                .frame()
+                .is_some_and(|f| f.is_app() && inner_expression(&f.function));
+            if inner && let Some(owner) = owner {
+                if let Some(a) = self.acc.get_mut(owner) {
+                    a.samples += node.self_samples;
+                    a.waiting += Self::self_waiting(node);
+                }
+                self.walk(&node.children, Some(owner), entry);
+                continue;
+            }
+            match node.frame() {
+                Some(f) if f.is_app() => {
+                    let key = (f.module.clone(), f.function.clone());
+                    if !self.acc.contains_key(&key) {
+                        self.order.push(key.clone());
+                    }
+                    let recursive = self.on_path.contains(&key);
+                    let a = self.acc.entry(key.clone()).or_insert_with(|| CostAcc {
+                        frame: PathFrame {
+                            label: None,
+                            ..f.clone()
+                        },
+                        ..CostAcc::default()
+                    });
+                    // A function that calls itself counts once in total.
+                    if !recursive {
+                        a.total += node.samples;
+                    }
+                    if let Some((_, caller)) = owner
+                        && *caller != key.1
+                        && a.from.len() < 3
+                        && !a.from.contains(caller)
+                    {
+                        a.from.push(caller.clone());
+                    }
+                    a.samples += node.self_samples;
+                    a.waiting += Self::self_waiting(node);
+                    self.on_path.push(key.clone());
+                    self.walk(&node.children, Some(&key), None);
+                    self.on_path.pop();
+                }
+                f => {
+                    let Some(owner) = owner else {
+                        // Outside the app (the server, the framework
+                        // before the handler): nothing to charge.
+                        self.walk(&node.children, None, None);
+                        continue;
+                    };
+                    let package = f.map_or_else(|| "framework".to_string(), PathFrame::package);
+                    let entry = entry.unwrap_or(&package).to_string();
+                    if let Some(a) = self.acc.get_mut(owner) {
+                        a.samples += node.self_samples;
+                        a.waiting += Self::self_waiting(node);
+                        if node.self_samples > 0 {
+                            *a.packages.entry(entry.clone()).or_default() += node.self_samples;
+                            if let Some(f) = f {
+                                a.leaves
+                                    .entry((entry.clone(), f.module.clone(), f.function.clone()))
+                                    .or_insert((0, f.source.clone(), f.waiting))
+                                    .0 += node.self_samples;
+                            }
+                        }
+                    }
+                    self.walk(&node.children, Some(owner), Some(&entry));
+                }
+            }
+        }
+    }
+}
+
+/// The app's own functions on `top` (one thread's call path, framework
+/// frames not folded), ranked by the time each holds itself
+/// ([`OwnCost`]): the first `n`.
+pub fn own_costs(top: &[PathNode], n: usize) -> Vec<OwnCost> {
+    let mut w = CostWalk {
+        acc: HashMap::new(),
+        order: Vec::new(),
+        seen: 0,
+        on_path: Vec::new(),
+    };
+    w.walk(top, None, None);
+    let CostWalk { mut acc, order, .. } = w;
+    let mut out: Vec<OwnCost> = order
+        .into_iter()
+        .filter_map(|k| acc.remove(&k))
+        .filter(|a| a.samples > 0)
+        .map(|a| {
+            let mostly = a
+                .packages
+                .iter()
+                .max_by(|x, y| x.1.cmp(y.1).then_with(|| y.0.cmp(x.0)))
+                .and_then(|(pkg, &samples)| {
+                    let ((_, module, function), (_, source, waiting)) = a
+                        .leaves
+                        .iter()
+                        .filter(|((p, _, _), _)| p == pkg)
+                        .max_by(|x, y| x.1.0.cmp(&y.1.0).then_with(|| y.0.cmp(x.0)))?;
+                    Some(Mostly {
+                        package: pkg.clone(),
+                        function: function.clone(),
+                        module: module.clone(),
+                        source: source.clone(),
+                        waiting: *waiting,
+                        samples,
+                    })
+                });
+            OwnCost {
+                frame: a.frame,
+                samples: a.samples,
+                waiting: a.waiting,
+                total: a.total,
+                mostly,
+                from: a.from,
+            }
+        })
+        .collect();
+    out.sort_by_key(|o| std::cmp::Reverse(o.samples));
+    out.truncate(n);
     out
 }
 
@@ -2191,15 +2528,14 @@ pub fn summary(s: &SummaryOf) -> String {
         let n = exact.len();
         let mut big = exact.clone();
         big.sort_by_key(|x| std::cmp::Reverse(x.us()));
-        let share = |us: u64| us * 100 / s.span_us.max(1);
         let mut words = format!("{n} step{}", if n == 1 { "" } else { "s" });
         for (i, x) in big.iter().take(2).enumerate() {
             words.push_str(&format!(
-                "{} {} {} ({}%)",
+                "{} {} {} ({})",
                 if i == 0 { ": most in" } else { ", then" },
                 x.name(),
                 human_us(x.us()),
-                share(x.us())
+                share_text(x.us(), s.span_us)
             ));
         }
         let between: u64 = s
@@ -2300,6 +2636,90 @@ pub fn summary(s: &SummaryOf) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call path node by hand: `(function, package, app, waiting)`.
+    fn pn(
+        function: &str,
+        package: &str,
+        app: bool,
+        waiting: bool,
+        samples: u64,
+        self_samples: u64,
+        children: Vec<PathNode>,
+    ) -> PathNode {
+        PathNode {
+            kind: PathKind::Frame(PathFrame {
+                function: function.into(),
+                module: package.into(),
+                namespace: Some(if app { "your code" } else { package }.into()),
+                source: Some(format!("{package}/{function}.py:1")),
+                origin: Some(if app {
+                    CodeOrigin::App
+                } else {
+                    CodeOrigin::Library
+                }),
+                waiting,
+                label: None,
+            }),
+            samples,
+            self_samples,
+            waiting: if waiting { samples } else { 0 },
+            children,
+        }
+    }
+
+    /// The handler (own) calls `fetch` (own), which calls boto3, whose
+    /// time is mostly in ssl; and `record` (own) waits on a socket. The
+    /// handler's own share is small: the ranking is by what each own
+    /// function holds itself, with the library beneath it named.
+    #[test]
+    fn the_slowest_own_functions_name_the_library_beneath() {
+        let ssl = pn("load_default_certs", "ssl", false, false, 12, 12, vec![]);
+        let boto = pn("client", "boto3", false, false, 14, 2, vec![ssl]);
+        let fetch = pn("fetch", "app", true, false, 15, 1, vec![boto]);
+        let sock = pn("readinto", "socket", false, true, 6, 6, vec![]);
+        let record = pn("record", "app", true, false, 6, 0, vec![sock]);
+        let handler = pn("handler", "app", true, false, 23, 2, vec![fetch, record]);
+        let top = vec![pn("run", "uvicorn", false, false, 25, 2, vec![handler])];
+        let c = own_costs(&top, 5);
+        let names: Vec<&str> = c.iter().map(|o| o.frame.function.as_str()).collect();
+        assert_eq!(names, ["fetch", "record", "handler"]);
+        assert_eq!((c[0].samples, c[0].total), (15, 15));
+        let m = c[0].mostly.as_ref().unwrap();
+        assert_eq!(
+            (m.package.as_str(), m.function.as_str(), m.samples),
+            ("boto3", "load_default_certs", 14)
+        );
+        let m = c[1].mostly.as_ref().unwrap();
+        assert!(m.waiting && m.package == "socket", "{m:?}");
+        assert_eq!(c[1].waiting, 6);
+        // The handler holds only its own code: the rest is its callees'.
+        assert_eq!((c[2].samples, c[2].total), (2, 23));
+        assert!(c[2].mostly.is_none());
+        assert_eq!(own_costs(&top, 1).len(), 1);
+
+        // Seen live (2026-12-21): a generator expression led the list as
+        // `spin.<locals>.<genexpr>`. It is a line of `spin`.
+        let gen_expr = pn("spin.<locals>.<genexpr>", "app", true, false, 8, 8, vec![]);
+        let spin = pn("spin", "app", true, false, 9, 1, vec![gen_expr]);
+        let load = pn("load_customer", "app", true, false, 9, 0, vec![spin]);
+        let c = own_costs(&[load], 5);
+        let names: Vec<&str> = c.iter().map(|o| o.frame.function.as_str()).collect();
+        // load_customer holds nothing itself; spin says it called it.
+        assert_eq!(names, ["spin"]);
+        assert_eq!((c[0].samples, c[0].total), (9, 9));
+        assert_eq!(c[0].from, ["load_customer"]);
+        assert_eq!(holding_function("spin.<locals>.<genexpr>"), "spin");
+        assert_eq!(holding_function("Shop.do_GET"), "Shop.do_GET");
+        assert_eq!(holding_function("<lambda>"), "<lambda>");
+
+        // The way to `record`: its ancestors open, nothing else.
+        let toward = keys_toward(&top, &|n| n.frame().is_some_and(|f| f.function == "record"));
+        let rows = rows_opening(&top, 1_000_000, false, &|_| false, &toward);
+        let shown: Vec<String> = rows.iter().map(|r| r.node.name()).collect();
+        assert!(shown.contains(&"record".to_string()), "{shown:?}");
+        assert!(!shown.contains(&"readinto".to_string()), "{shown:?}");
+    }
 
     fn f(function: &str, origin: CodeOrigin) -> TimedFrame {
         TimedFrame {
@@ -3206,10 +3626,27 @@ mod tests {
         assert!(
             s.starts_with(
                 "300ms: 2 steps: most in agentExecutor_react0001 180ms (60%), then \
-                 flowResponse_react0001 50.0ms (16%), 70.0ms outside the steps"
+                 flowResponse_react0001 50.0ms (17%), 70.0ms outside the steps"
             ),
             "{s}"
         );
+        // Seen live (2026-12-21): a step that ran reads "<1%", not "0%"
+        // (and the sentence rounds as the Took most line does).
+        let long = summary(&SummaryOf {
+            span_us: 60_000_000,
+            path: Some(&p),
+            interval_us: 5000,
+            outbound: &[],
+            memory: None,
+        });
+        assert!(
+            long.contains("most in agentExecutor_react0001 180ms (<1%)"),
+            "{long}"
+        );
+        assert_eq!(share_text(451, 63_000), "1%");
+        assert_eq!(share_text(482, 195_000), "<1%");
+        assert_eq!(share_text(0, 195_000), "0%");
+        assert_eq!(share_text(34_500, 63_000), "55%");
         // Off (Python 3.11, say): no exact steps, the sampled ones stay.
         let off = exact_acc(&calls, false);
         assert!(off.exact.is_empty());
@@ -3297,6 +3734,41 @@ mod tests {
             [("first".to_string(), true), ("second".to_string(), false)]
         );
 
+        // Seen live (2026-12-21): a call timed exactly whose first sample
+        // reads a moment before its exact start (the round's time is
+        // taken before its frames are read) is one step, not two.
+        let mut acc = PathAcc::default();
+        acc.next_timeline();
+        let h = acc.frame(&f("handler", CodeOrigin::App));
+        let run = acc.frame(&f("run", CodeOrigin::App));
+        for i in 0..20u64 {
+            let at = 1_000_000 + i * 5000 + 2500;
+            acc.sample(
+                at,
+                "worker",
+                &[h, run],
+                Some(if i == 0 { 1 } else { u16::MAX }),
+            );
+            if i == 0 {
+                acc.label(&[h, run], 1, "step=ship");
+            }
+        }
+        acc.thread_native("worker", 77);
+        acc.exact_state(&ExactState {
+            on: true,
+            first_seen: true,
+            ..ExactState::default()
+        });
+        acc.exact(&exact_call(9, 0, 3, 100, "worker", "step=ship"));
+        let p = acc.finish(1_000_000, 1_100_000, 5000);
+        let steps: Vec<(String, bool)> = p
+            .exact
+            .iter()
+            .filter(|r| r.is_step())
+            .map(|r| (r.name(), matches!(r.what, ExactWhat::Sampled(_))))
+            .collect();
+        assert_eq!(steps, [("ship".to_string(), false)]);
+
         // With step functions named, every call of them is timed from its
         // first: a labelled call the samples saw and no timed call covers
         // (the factory that makes the node's `run`, which carries the
@@ -3332,6 +3804,55 @@ mod tests {
             .map(|r| r.name())
             .collect();
         assert_eq!(steps, ["second"]);
+    }
+
+    /// Seen live (2026-12-21): on the call a step function was found in,
+    /// its runs before that are rows from samples, and one seen in a
+    /// single sample read "pack 0µs (0%)" and stood in "Took most". A run
+    /// seen in n samples lasted about n intervals: never 0.
+    #[test]
+    fn a_step_seen_in_one_sample_is_one_interval_not_nothing() {
+        let mut acc = PathAcc::default();
+        acc.next_timeline();
+        let h = acc.frame(&f("handler", CodeOrigin::App));
+        let run = acc.frame(&f("run_step", CodeOrigin::App));
+        // check: two samples; pack: one; then the handler alone.
+        for i in 0..8u64 {
+            let at = 1_000_000 + i * 5000 + 2500;
+            let (frames, fresh): (&[u32], u16) = match i {
+                0 | 2 => (&[h, run], 1),
+                1 => (&[h, run], u16::MAX),
+                _ => (&[h], u16::MAX),
+            };
+            acc.sample(at, "worker", frames, Some(fresh));
+            match i {
+                0 => acc.label(&[h, run], 1, "step=check"),
+                2 => acc.label(&[h, run], 1, "step=pack"),
+                _ => {}
+            }
+        }
+        acc.thread_native("worker", 77);
+        acc.exact_state(&ExactState {
+            on: true,
+            first_seen: true,
+            ..ExactState::default()
+        });
+        acc.exact(&exact_call(9, 0, 60, 80, "worker", "step=ship"));
+        let p = acc.finish(1_000_000, 1_100_000, 5000);
+        let steps: Vec<(String, u64)> = p
+            .exact
+            .iter()
+            .filter(|r| r.is_step())
+            .map(|r| (r.name(), r.to_us - r.from_us))
+            .collect();
+        assert_eq!(
+            steps,
+            [
+                ("check".to_string(), 10_000),
+                ("pack".to_string(), 5_000),
+                ("ship".to_string(), 20_000)
+            ]
+        );
     }
 
     #[test]

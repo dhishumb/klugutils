@@ -10,6 +10,46 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-23
+
+### Added
+
+- **Run a command starts a project.** The run box has a folder beside the command: the project selected or open in the window, else the last one used, else the folder earwig was started in; typed (`~` works) or picked with ⏷ (recent folders, your running projects). The program starts there with what "Restart under earwig" gives one: its output read, earwig's interposer and Python agent loaded, and Node's inspector open, so `p` never needs a restart for it. A folder that does not exist is refused; nothing is created, and nothing is ever written into the project.
+- **Each folder remembers its command.** The last five per folder (20 folders, forgotten after 90 days unused) are kept in `projects.json` in earwig's folder; picking a folder fills in its last command, so Enter runs it again. `:run COMMAND` in a session tab starts in that session's folder; `:run` alone shows its last command first, and Enter runs it.
+- **`earwig open FOLDER`** opens the window with that folder in the run box, its last command filled in and the keyboard in it. Nothing starts until Enter.
+- **The environment a terminal there would give.** Started from a terminal, earwig passes its own environment on; started from the Dock or Finder, it reads your login shell's once (`$SHELL -l -i`, at most 3 s, in the background) and lays it over its own, so `uv` and `node` are found. When the shell cannot be read, the program gets earwig's own and the session's first line says why. `EARWIG_LOGIN_SHELL` names another shell; empty turns the read off.
+- **`NAME=value` in front** is set for that run and remembered with the command (`AWS_ENDPOINT_URL=http://127.0.0.1:5005 uv run server.py`). A key is a secret only by its name (TOKEN, SECRET, PASSWORD, `*_KEY`, …, the rule earwig redacts with): such a value is never shown, logged, put in a title or kept; the run box keeps the line without it and says "last time also OPENAI_API_KEY=…" so you type it again. A line whose arguments look like a secret (`--token=…`) is not kept at all.
+- **This call has sub-tabs: Summary, Call path, Busiest functions, Flame graph, Memory & GC.** The call, its sentence and the profiling state stay on top; the sub-tab chosen stays for every call (`[` and `]` move between them, a click chooses one). Summary opens first: **Slowest in your code** (your functions by the time each holds itself and in the libraries it called, with file:line, share of the call, who called it and "mostly in boto3 (SSLContext.load_default_certs, ssl.py:534)" or "mostly waiting in the standard library (SocketIO.readinto)"; a click on a name shows it in Call path with the way to it open), then the steps, then the outbound calls. Each sub-tab is built only when shown.
+- **Steps without configuration.** With `profile_step_labels` empty, an own function the call ran more than once with different values of an argument named `node_id`, `step`, `task`, `tool`, `stage` or `node` is a step labelled by that value (not `name`: it names a route or a flow) (`run_step(step="pack")` → `pack`), found from samples and timed exactly from the next call on (Python 3.12+). A function called once, or always with the same value, is not a step. Read only in your own code; the settings still override.
+- **Your code without configuration.** Besides the project folder, the packages the project names as built from a folder count as yours: path, editable and workspace dependencies in `pyproject.toml` (`[tool.uv.sources]`, the uv workspace, Poetry `path`, `name @ file:`), `uv.lock` (`editable`, `path`, `directory`, `virtual` sources) and `package.json` (`file:`, `link:`, `workspace:`, `portal:`, the `workspaces` folders). Only those files are read, under 512 KB each, at most 200 names; `profile_own_packages` adds more.
+- **`dd` removes the selected Traffic or AWS row, `dD` every row**, for good: their bodies and profile data are let go in the window and the session, a late update to a removed call does not bring it back, and an export has what is left. Clear still only hides (Show cleared brings rows back); its tooltip names both keys.
+- **`:close`** closes the session's tab, as its ×, for when the tab strip is hidden.
+
+### Changed
+
+- The run box starts the typed line directly (split as a shell splits words), not through `/bin/sh -c`, which kept earwig's interposer out of what it started. A line with a pipe, `&&`, a redirection, `$VAR` or a pattern still goes through `/bin/sh -c`, and the session's first line says so.
+- `earwig open PATH` on a path that does not exist exits 1 with a message and opens no window (it used to open one with an error line).
+- `:run` completes as `run`, since the command may be left out.
+- **The window starts with the title bar and tab strips hidden** (`hide_bars` now defaults to true; what `xx` shows). `xx` still shows them and is remembered; a `hide_bars` line you set is kept. The bottom row names the session and view, and `x +window` and `? keys` are there. With the bars hidden: `J`/`K` change session, `:close` closes one, `gt`/`gT` or `1`–`9` change view, `:export` writes the session, `:restart` restarts it, and `⌘,` / `?` open Settings and help. An existing `config.toml` keeps its old commented default line (`# hide_bars = false`); it is a comment, so it changes nothing.
+- **Names.** The session's Profile tab is **Whole program**; the Profile pane of a Traffic row is **This call**, everywhere: the window, the help, the hints, `earwig keys` and the docs.
+- **A call made while profiling was off** says so in one line with the button, then lists its outbound calls; what earwig sees of each runtime is on hover, not a wall of text. A process without samples in a profiled call says why in one sentence.
+- **How to read the pane** is behind a small `?` beside the sub-tabs, closed at first and remembered, and says only what the shown sub-tab needs. `window.json` keeps `call_tab` and `call_help_open`; 0.11's `profile_guide_hidden` and `profile_open` are no longer read.
+- **Whole program's memory tools** (Heap every, Poll heap, Snapshot, Check leaks, Allocation sites) are a group with one line on when to use them: memory growing, Poll heap and watch; then Check leaks; for where it was allocated, restart with `--malloc-stacks` and use Allocation sites. For a Python or Node program the group says it measures native memory (the runtime's allocations, not your objects) and starts folded.
+- The three profile settings say they are optional overrides, in `config.toml` and in Settings.
+
+### Fixed
+
+- A value typed as `NAME=value` in front of a command no longer shows in the program's command line (Overview, `sh -c …`) or in the error line when it fails to start.
+- A generator expression, comprehension or lambda is a line of the function holding it, not a function of its own: lists no longer lead with `spin.<locals>.<genexpr>`, and a step is "mostly in spin".
+- A step whose first sample came a moment before its exact start shows once, not twice (once "timed from samples").
+- **The first call after `p` in a program started from the Run box is profiled.** The Run box opens Node's inspector for every program, and the sampler waited up to 5 s for a Node port a Python program never prints, so the first window began about 5 s after `p`. It now waits only while the program has a node process (or no Python agent yet): the first window begins within a few hundred milliseconds.
+- A route or flow handler is no longer a step: `name` is not one of the argument names that make steps by themselves (on a real app `run_flow(name="outer")`, called again by the inner `name="react-agent"`, led the steps and held the real nodes).
+- A package the project builds from a folder counts as yours under the name it imports as (`node-agent-executor` installs `agent_executor`): the folder's `src/NAME/` or `NAME/` packages are listed, nothing in it read. A path to a built wheel or archive does not count.
+- A step seen in a single sample reads one sampling interval, not "0µs (0%)", and no longer stands in "Took most" with nothing.
+- Shares in the sentence and in "Took most" round the same way, and a step that ran reads "<1%", not "0%".
+- earwig's own agent code (its garbage-collection callback, which runs on the app's thread) is no longer sampled as the app's (it showed in Busiest functions with a temp path).
+- The call path's Where for a file outside the project reads from its package folder (`engine/__init__.py:8`); the whole path is on hover.
+
 ## [0.11.0] - 2026-12-21
 
 ### Added

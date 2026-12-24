@@ -493,14 +493,64 @@ time, and both are kept as `ProfileSample::timelines` (one
   offset inside both brackets every time; typically ±400 to ±500 µs
   stated and 300 to 440 µs late.
 
-The Traffic details' Profile pane (`earwig-ui/src/detail/profile.rs`)
+The Traffic details' This call pane (`earwig-ui/src/detail/profile.rs`)
 asks `profile::timeline::slice_call` for the samples between a call's
 first and last byte, per process: a call tree, functions, busy and
 waiting samples, coverage, the clock error and a lane of up to 120
 stretches. `sample` reports totals with no per-sample time, so its
 windows are only named (`CallSlice::untimed`, with the reason when a
 Node window's clock could not be matched) and their blocks say why in
-words.
+words. Its sub-tabs (`CallTab`: Summary, Call path, Busiest functions,
+Flame graph, Memory & GC) draw only the one shown; the choice and the `?`
+help's open state are the window's (`window.json`'s `call_tab`,
+`call_help_open`). Summary's "Slowest in your code" is
+`callpath::own_costs`: each own function's samples where it is the
+innermost own frame, split by the library frame beneath (an inner
+`<genexpr>` / `<lambda>` folds into the function holding it), at most 5
+shown.
+
+**Your code without configuration.** `own_deps::own_packages(root)`
+reads only `pyproject.toml`, `uv.lock` and `package.json` at the
+project root and in its workspace members (each a regular file under
+512 KB; 64 members, 200 names; member globs stay inside the root; never
+`.env` or any other file) and names the packages built from a folder:
+path, editable and workspace dependencies (a path to a built archive,
+`.whl` or `.tar.gz`, does not count). A Python path source's folder is
+listed (its `src/` and top level, 16 packages at most, nothing read) for
+the packages it installs, since a distribution may import under another
+name. The window works it out once
+per project root (`SessionView::found_own`, one root's list) and adds
+`profile_own_packages`.
+
+**Steps without configuration.** With `profile_step_labels` empty, a
+window's request sends `AUTO_STEP_LABELS` (`node_id`, `step`, `task`,
+`tool`, `stage`, `node`; not `name`, which names a route or a flow
+rather than a step) and `auto_labels`. The agent then reads
+labels only from frames of the app's own code (`_origin() == "app"`), and
+a function becomes a step (`_auto_step`) only when a second call carries
+a different value of the same argument; the first sighting waits in
+`timed["pending"]`. Confirmed functions (`_auto_steps`, at most
+`MAX_STEP_CODES`) are timed exactly from the next window, as
+`profile_step_functions` are, and dropped with the rest of the exact
+timing state. Measured on a scratch shop server (median of 7 calls of
+about 245 ms): bare 246.8 ms, under earwig with profiling off 247.0 ms,
+profiling on 246.7 ms; the differences are within the run-to-run noise
+(±8 ms).
+
+The sampler's first window does not wait for a Node inspector port when
+a Python agent is connected and no node process runs under the program
+(`node::has_node`); the Run box opens the inspector for every program,
+and that wait cost a Python program its first call after `p`. The agent
+leaves its own frames (`_SELF_FILE`: its gc callback on the app's
+thread) out of every sample.
+
+**Removing rows.** `dd` / `dD` (`SessionView::remove_rows`) remove
+Traffic or AWS rows from the window's table (`TableData::remove`, its
+byte count and capacity with them) and the session's
+(`Session::forget_flows`, `forget_all_flows`). The hub remembers the
+removed ids (`Hub::forgotten`, `aging::RecentIds`, 50 000) so a late
+update to a removed call is dropped instead of adding the row again; the
+list goes a day after the last removal. Clear still hides only.
 
 | Runtime | Per call | Why |
 | --- | --- | --- |
@@ -858,7 +908,7 @@ by days.
 | heap snapshots | 1 000; the breakdown (types, size classes, regions, Python sites) kept for the first and newest 20 | user data: bound only |
 | profiles | 50 | user data: bound only |
 | profiles' per-sample times (`SampleTimeline`, hub and window) | 16 MB per list (`TIMELINE_BYTES`), 400 000 samples per process per window, the agent's 100 000 rounds per window: the oldest windows let theirs go first, said once | yes: a window's times nobody read for a day (its totals stay) |
-| a call's Profile pane (`detail::profile::CallBuilt`) | 12 blocks, 10 functions each, a call tree pruned as a window's | with its row, as the other panes |
+| a call's This call pane (`detail::profile::CallBuilt`; "Slowest in your code" 5 rows, 3 callers each) | 12 blocks, 10 functions each, a call tree pruned as a window's | with its row, as the other panes |
 | a call's story (`profile::callpath::CallPath`, built on demand for the open row) | 5 000 path nodes (`MAX_PATH_NODES`), 400 frames deep, 500 000 sample records while building, 40 flow stretches, 200 outbound calls, 200 GC spans, 200 named calls, 100 000 step labels while building | with its row |
 | the pane's open/closed lines (`CallView::flipped`) | 10 000 | with its row |
 | GC events / step labels per timeline (`SampleTimeline::gc`, `labels`) | 10 000 each (`MAX_GC_EVENTS`, `MAX_STEP_LABELS`), counted in `TIMELINE_BYTES` | with the timeline's times |
@@ -868,6 +918,9 @@ by days.
 | Python agent: distinct names of same-named threads (`_tid_names`, in the app's process) | 1 000 (ended threads go first) | the app's process, not earwig's |
 | rows waiting while a table is paused | the table's cap, one per row id | with the table |
 | ids hidden by Clear | the rows the table still has | with the table |
+| removed flow ids (`Hub::forgotten`, `dd` / `dD`) | 50 000 (`FORGOTTEN`) | yes: a day after the last removal |
+| own packages found from the project's manifests (`SessionView::found_own`) | one project root, 200 names (`own_deps::MAX_NAMES`) | with the window; worked out again when the root changes |
+| Python agent: functions found as steps (`_auto_steps`, `timed["pending"]`, in the app's process) | `MAX_STEP_CODES` each | the app's process: dropped with the exact timing state |
 | reverse DNS (`dns.rs`) | 8 192 names | yes |
 | tracker process names / DNS answers (`session/conns.rs`) | 4 096 / 8 192 | yes |
 | capture DNS names (`capture/mod.rs`) | 8 192 | yes |
@@ -883,6 +936,8 @@ by days.
 | Python agent reply buffer | released when it grew past 256 KiB | — |
 | CLI `stream`: flow ids printed | 16 384 | — |
 | window: listener scans waiting | the newest one | — |
+| window: the run box's folders and commands (`app/projects.rs`, `projects.json`) | 20 folders × 5 commands, a command 2 000 characters; a folder unused 90 days forgotten | yes: read again from the file when next needed |
+| window: the login shell's environment (`login_env::LoginEnv`) | one environment (the shell's output read up to 4 MiB) | yes: read again on the next start |
 | session channels while the window is hidden | drained by `App::logic`, which eframe runs when `App::ui` is not | — |
 
 Dropped data is said once: a notice per kind in the session (Traffic,
@@ -902,7 +957,10 @@ A launched session (never an attached one) can see inside the program it
 started, when the options ask for it: `InProcessOptions::default()` is
 `InProcessOptions::OFF` (nothing loaded, nothing written), and
 `InProcessOptions::ON` turns both helpers on. The CLI's `run` and
-`restart`, the window's "Run a command" and the restart options use `ON`;
+`restart`, the window's "Run a command" and the restart options use `ON`
+(the window builds both from one `launch_options`; "Run a command" also
+opens Node's inspector, as `:restart inspect` does, and starts the typed
+line directly, split by `start::plan`, with `Session::start_in`);
 `--no-in-process` gives `OFF`. `Session::launch_with` prepares the helpers before the spawn,
 because the program connects while it loads.
 

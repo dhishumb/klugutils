@@ -417,3 +417,58 @@ fn foreground_and_no_terminal_keep_the_window_attached() {
     assert!(err.contains("stand-in for the window"), "{err}");
     s.finish();
 }
+
+/// `earwig open FOLDER` on a folder that does not exist: a plain message,
+/// a non-zero exit, no window (not even the test stand-in) and nothing
+/// created. On a folder that exists, the window starts (the stand-in).
+#[test]
+fn earwig_open_a_missing_folder_opens_nothing() {
+    let mut s = scratch("open-missing");
+    s.set_env("EARWIG_TEST_NO_WINDOW", "1");
+    let missing = s.path("home/src/no-such-project");
+    let o = earwig(&s, &["open", missing.to_str().unwrap()]);
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("no-such-project: no such folder or file (nothing was opened)"),
+        "{err}"
+    );
+    assert!(!err.contains("stand-in"), "a window started: {err}");
+    assert!(!missing.exists() && !s.path("home/src").exists());
+    assert!(!s.path("klug/data/earwig/window.log").exists());
+
+    // A folder that exists: the window starts (in the foreground, no
+    // terminal), and is ended here.
+    let project = s.path("home/src/api");
+    std::fs::create_dir_all(&project).unwrap();
+    let mut child = s
+        .std_command(
+            Path::new(BIN),
+            &["open", project.to_str().unwrap()],
+            &s.path("home"),
+        )
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reap = Reap(Some(child.id()));
+    std::thread::sleep(ms(800));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "the window did not start"
+    );
+    procs::signal(child.id(), libc::SIGTERM);
+    // Reaped here: its pid is no longer ours to signal.
+    reap.0 = None;
+    child.wait().unwrap();
+    let mut err = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).unwrap();
+    assert!(err.contains("stand-in for the window"), "{err}");
+    assert_eq!(
+        std::fs::read_dir(&project).unwrap().count(),
+        0,
+        "the project got a file"
+    );
+    s.finish();
+}

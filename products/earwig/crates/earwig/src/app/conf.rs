@@ -173,8 +173,8 @@ impl EarwigApp {
             }
         }
         self.applied_secs = c.profile_seconds;
-        let mut restart = self.session_options();
-        restart.in_process = earwig_core::InProcessOptions::ON;
+        // "Restart under earwig" starts as the run box does.
+        let restart = self.launch_options();
         for s in &mut self.sessions {
             s.set_restart_options(restart.clone());
         }
@@ -189,9 +189,7 @@ impl EarwigApp {
         v.set_own_packages(&c.profile_own_packages);
         v.set_step_labels(&c.profile_step_labels);
         v.set_step_functions(&c.profile_step_functions);
-        let mut restart = self.session_options();
-        restart.in_process = earwig_core::InProcessOptions::ON;
-        v.set_restart_options(restart);
+        v.set_restart_options(self.launch_options());
     }
 
     /// Change one setting (Settings, `xx`, the Names toggle) and apply it.
@@ -248,7 +246,8 @@ mod tests {
         let p = dir.join("config.toml");
         std::fs::write(&p, "hide_bars = maybe\ntheme = \"dark\"\n").unwrap();
         let c = Conf::at(p.clone());
-        assert!(!c.cfg.hide_bars);
+        // Its default (since 0.12): the bars hidden.
+        assert!(c.cfg.hide_bars);
         assert_eq!(c.cfg.theme, Theme::Dark);
         assert_eq!(
             c.problem.as_deref(),

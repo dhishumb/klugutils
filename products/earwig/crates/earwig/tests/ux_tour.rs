@@ -1099,7 +1099,7 @@ fn in_process_scene(p: &mut Pass) {
             && !has_label(&h, "Enable full capture"),
     );
     p.shot(&mut h, "52-traffic-in-process");
-    click_starting(&mut h, "Profile");
+    click_starting(&mut h, "Whole program");
     p.check(
         "Python functions from the agent: the app's own named, with their file",
         has_label(&h, "fib") && has_label(&h, "health") && has_text_containing(&h, "python agent"),
@@ -1115,9 +1115,9 @@ fn in_process_scene(p: &mut Pass) {
     p.shot(&mut h, "54-heap-python");
     // A Python app earwig did not start: Profile says why, one button.
     click_starting(&mut h, "python3.13 (");
-    click_starting(&mut h, "Profile");
+    click_starting(&mut h, "Whole program");
     p.check(
-        "Profile of an attached Python app: why, in one line, and Restart under earwig",
+        "Whole program of an attached Python app: why, in one line, and Restart under earwig",
         has_text_starting(&h, "earwig did not start this Python program")
             && has_label(&h, "Restart under earwig"),
     );

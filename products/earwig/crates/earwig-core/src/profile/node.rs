@@ -59,6 +59,15 @@ pub struct Inspector {
     pub title: String,
 }
 
+/// Whether `pid` or a process under it is Node.
+pub fn has_node(pid: u32) -> bool {
+    let mut pids = platform::descendants(pid);
+    pids.push(pid);
+    pids.into_iter()
+        .filter_map(platform::process_info)
+        .any(|p| is_node(&p))
+}
+
 /// Whether a process is Node.
 pub fn is_node(p: &ProcessInfo) -> bool {
     let name = p.name.to_ascii_lowercase();
@@ -538,7 +547,7 @@ impl ClockMatch {
 /// or times missing: an `Err` with the reason in plain words.
 pub fn match_clock(v8_start: f64, v8_end: f64, b: &Brackets) -> Result<ClockMatch, String> {
     const NOT_PLACED: &str = "so this window's JavaScript samples are not placed on calls (the \
-                              Profile tab has its totals)";
+                              Whole program tab has its totals)";
     if !v8_start.is_finite() || !v8_end.is_finite() || v8_end < v8_start {
         return Err(format!(
             "Node's CPU profile came without its start and end times, {NOT_PLACED}"

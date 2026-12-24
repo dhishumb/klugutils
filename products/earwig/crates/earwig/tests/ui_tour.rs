@@ -588,7 +588,7 @@ fn shell_scenes(p: &mut Pass) {
     );
     click(&mut h, "Open");
     p.check(
-        "opening an export adds a tab on its Profile tab",
+        "opening an export adds a tab on its Whole program tab",
         h.state().error().is_none()
             && h.state().sessions().len() == 1
             && h.state().sessions()[0].tab == Tab::Profile,
@@ -1085,9 +1085,9 @@ fn session_scenes(p: &mut Pass) {
     );
 
     // --- Profile
-    click_starting(&mut h, "Profile (");
+    click_starting(&mut h, "Whole program (");
     p.check(
-        "Profile tab shows the latest of 2 windows",
+        "Whole program tab shows the latest of 2 windows",
         has_text(&h, "window 2 of 2"),
     );
     p.check(
@@ -1179,7 +1179,7 @@ fn session_scenes(p: &mut Pass) {
         !has_label(&h, "Request") && !has_label(&h, "Status") && has_label(&h, "Bytes in"),
     );
     p.shot(&mut h, "21-traffic-reduced");
-    click_starting(&mut h, "Profile (");
+    click_starting(&mut h, "Whole program (");
     p.shot(&mut h, "22-node-profile-functions");
     click(&mut h, "Flame graph");
     p.shot(&mut h, "23-node-profile-flame");
@@ -1198,7 +1198,7 @@ fn session_scenes(p: &mut Pass) {
             && !levels.iter().any(|l| l == "NOTICE"),
     );
     p.shot(&mut h, "24-exited-logs");
-    click_starting(&mut h, "Profile");
+    click_starting(&mut h, "Whole program");
     p.shot(&mut h, "25-exited-profile");
 
     // --- A session with no data yet
@@ -1218,7 +1218,7 @@ fn session_scenes(p: &mut Pass) {
     p.shot(&mut h, "27-empty-connections");
     click_starting(&mut h, "Logs (");
     p.shot(&mut h, "28-empty-logs");
-    click(&mut h, "Profile");
+    click(&mut h, "Whole program");
     p.check(
         "empty recorded profile does not offer Capture",
         has_label(&h, "No profile was recorded in this session."),
@@ -1663,11 +1663,11 @@ fn table_scenes(p: &mut Pass) {
     // A proxy-only session: only Traffic (and AWS).
     click_starting(&mut h, "HTTPS proxy");
     p.check(
-        "a proxy-only session has no Connections, Logs or Profile tab",
+        "a proxy-only session has no Connections, Logs or Whole program tab",
         has_label_starting(&h, "Traffic (")
             && !has_label_starting(&h, "Connections (")
             && !has_label_starting(&h, "Logs (")
-            && !has_label_starting(&h, "Profile"),
+            && !has_label_starting(&h, "Whole program"),
     );
     p.shot(&mut h, "63-proxy-only-tabs");
 

@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use earwig_core::config::ShellProxyAtStart;
-use earwig_core::{AppCategory, Session, SessionOptions, capabilities};
+use earwig_core::{AppCategory, Session, capabilities};
 use earwig_ui::helpview::HelpView;
 use earwig_ui::keys::KeyState;
 use earwig_ui::settings::SettingsView;
@@ -77,10 +77,55 @@ struct EarwigApp {
     quit_armed: Option<Instant>,
     /// `q` asked the window to close.
     quitting: bool,
-    /// The Profile pane's "how to read this" is hidden (`window.json`).
-    guide_hidden: bool,
-    /// The Profile pane's open sections (`window.json`).
-    profile_sections: u8,
+    /// The This call pane's `?` text is open (`window.json`).
+    call_help_open: bool,
+    /// The This call pane's sub-tab (`window.json`).
+    call_tab: earwig_ui::detail::profile::CallTab,
+    /// The folders the window started programs in, and their commands
+    /// (`projects.json`).
+    projects: projects::Projects,
+    /// The login shell's environment for programs started here (off when
+    /// a terminal started earwig).
+    login: earwig_core::login_env::LoginEnv,
+    /// The folder earwig was started in (the run box's last resort).
+    start_dir: String,
+    /// Where the helpers loaded into started programs are written (`None`:
+    /// earwig's data folder; tests give a scratch one).
+    helpers_dir: Option<std::path::PathBuf>,
+}
+
+/// What the window opens with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Start {
+    Empty,
+    /// An exported session (`earwig open FILE`).
+    Export(String),
+    /// A project folder in the run box, its last command filled in and
+    /// the keyboard in it (`earwig open FOLDER`). Nothing starts.
+    Project(std::path::PathBuf),
+}
+
+impl Start {
+    /// `earwig open PATH`: a folder is a project, a file an export. A
+    /// path that is neither is refused before any window opens.
+    pub fn from_arg(path: &str) -> Result<Start, String> {
+        let p = std::path::Path::new(path);
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|d| d.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        match std::fs::metadata(&abs) {
+            Ok(m) if m.is_dir() => Ok(Start::Project(std::fs::canonicalize(&abs).unwrap_or(abs))),
+            Ok(_) => Ok(Start::Export(path.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
+                "{path}: no such folder or file (nothing was opened)"
+            )),
+            Err(e) => Err(format!("{path}: {e} (nothing was opened)")),
+        }
+    }
 }
 
 impl EarwigApp {
@@ -113,19 +158,27 @@ impl EarwigApp {
             pending_apply: false,
             quit_armed: None,
             quitting: false,
-            guide_hidden: false,
-            profile_sections: 0,
+            call_help_open: false,
+            call_tab: earwig_ui::detail::profile::CallTab::Summary,
+            projects: projects::Projects::default(),
+            login: earwig_core::login_env::LoginEnv::off(),
+            start_dir: launch::start_folder(),
+            helpers_dir: None,
         }
     }
 
-    fn new(ctx: &egui::Context, open: Option<String>) -> Self {
+    fn new(ctx: &egui::Context, start: Start) -> Self {
         let mut app = EarwigApp::bare(
             ListenerPicker::new(ctx, Duration::from_secs(2)),
             capabilities(),
             shells::ShellProxy::new(),
         );
-        app.open_path = open.clone().unwrap_or_default();
+        if let Start::Export(p) = &start {
+            app.open_path = p.clone();
+        }
         let dir = earwig_core::proxy::shared::state_dir();
+        app.projects = projects::Projects::at(dir.join(projects::FILE));
+        app.login = earwig_core::login_env::LoginEnv::for_this_process();
         let window_json = dir.join("window.json");
         let config_path = earwig_core::config::path();
         conf::first_start(&config_path, &window_json);
@@ -142,10 +195,24 @@ impl EarwigApp {
             app.shells.want_on = false;
         }
         app.shells.restore(&mut app.sessions, &mut app.active);
-        if let Some(p) = open {
-            app.open_export(&p);
-        }
+        app.open(start);
         app
+    }
+
+    /// Open what the window was started with.
+    fn open(&mut self, start: Start) {
+        match start {
+            Start::Empty => {}
+            Start::Export(p) => self.open_export(&p),
+            Start::Project(dir) => {
+                self.side_open = true;
+                self.tool_open = Some(SideTool::Run);
+                let run = self.picker.run_mut();
+                run.set_folder(&launch::tilde(&dir.to_string_lossy()));
+                run.focus();
+                self.login.prefetch();
+            }
+        }
     }
 
     /// Add a session's tab, set up as the settings say, and show it.
@@ -207,32 +274,7 @@ impl EarwigApp {
                     }
                 }
             }
-            PickerAction::Launch(cmd) => {
-                // Through the shell so quoting, pipes and env assignments
-                // work; a simple command is exec'd in place by sh.
-                let argv = ["/bin/sh".to_string(), "-c".to_string(), cmd.clone()];
-                let opts = SessionOptions {
-                    // Opt-in: only this program gets the proxy and CA
-                    // variables; nothing system-wide changes.
-                    proxy: self
-                        .picker
-                        .decrypt_https()
-                        .then(earwig_core::proxy::ProxyOptions::default),
-                    // earwig's helpers inside the program (off by default
-                    // in the SDK).
-                    in_process: earwig_core::InProcessOptions::ON,
-                    // Poll interval and redaction, as the settings say.
-                    ..self.session_options()
-                };
-                match Session::launch_with(&argv, opts) {
-                    Ok(s) => {
-                        let mut view = SessionView::new(s);
-                        view.set_naming(self.picker.naming());
-                        self.push_session(view);
-                    }
-                    Err(e) => self.error = Some(format!("{cmd}: {e}")),
-                }
-            }
+            PickerAction::Launch { folder, command } => self.launch(&folder, &command),
         }
     }
 
@@ -311,6 +353,11 @@ impl EarwigApp {
         for s in &mut self.sessions {
             s.pump();
         }
+        // Nothing held over a day: the remembered folders and the login
+        // shell's environment are read again when next needed.
+        let now = Instant::now();
+        self.projects.sweep(now);
+        self.login.sweep(now);
         if !self.sessions.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
@@ -318,7 +365,7 @@ impl EarwigApp {
 }
 
 impl EarwigApp {
-    /// "How to read this" hidden or shown in one session's Profile pane:
+    /// The This call pane's sub-tab and `?` text, chosen in one session:
     /// the same in every session, and remembered. A package marked
     /// "mine" there joins `profile_own_packages`.
     fn sync_profile_panes(&mut self, ctx: &egui::Context) {
@@ -326,10 +373,10 @@ impl EarwigApp {
         let mut sections = None;
         let mut mine = None;
         for s in &mut self.sessions {
-            if let Some(h) = s.take_profile_guide_change() {
+            if let Some(h) = s.take_call_help_change() {
                 changed = Some(h);
             }
-            if let Some(o) = s.take_profile_sections_change() {
+            if let Some(o) = s.take_call_tab_change() {
                 sections = Some(o);
             }
             if let Some(p) = s.take_own_package_ask() {
@@ -344,18 +391,18 @@ impl EarwigApp {
             self.change_setting("profile_own_packages", c, ctx);
             self.say(
                 Said::Good,
-                format!("{p} counts as your code in Profile panes (profile_own_packages)"),
+                format!("{p} counts as your code in This call panes (profile_own_packages)"),
             );
         }
         if let Some(h) = changed {
-            self.guide_hidden = h;
+            self.call_help_open = h;
         }
         if let Some(o) = sections {
-            self.profile_sections = o;
+            self.call_tab = o;
         }
         for s in &mut self.sessions {
-            s.set_profile_guide_hidden(self.guide_hidden);
-            s.set_profile_sections(self.profile_sections);
+            s.set_call_help_open(self.call_help_open);
+            s.set_call_tab(self.call_tab);
         }
         if changed.is_some() || sections.is_some() {
             self.save_prefs();
@@ -502,8 +549,9 @@ fn stand_in(mode: &std::ffi::OsStr) -> i32 {
     0
 }
 
-/// Open the window, optionally with an exported session already open.
-pub fn run(open: Option<String>) -> i32 {
+/// Open the window, with an exported session or a project in the run
+/// box when `start` says so.
+pub fn run(start: Start) -> i32 {
     if crate::detach::is_detached() {
         crate::detach::trim_while_running();
     }
@@ -525,7 +573,7 @@ pub fn run(open: Option<String>) -> i32 {
         Box::new(move |cc| {
             // The window exists: a launcher waiting in a terminal can go.
             crate::detach::ready();
-            Ok(Box::new(EarwigApp::new(&cc.egui_ctx, open)))
+            Ok(Box::new(EarwigApp::new(&cc.egui_ctx, start)))
         }),
     ) {
         Ok(()) => 0,
@@ -538,6 +586,8 @@ pub fn run(open: Option<String>) -> i32 {
 
 mod conf;
 mod input;
+mod launch;
+mod projects;
 mod shells;
 mod side;
 mod titlebar;

@@ -46,7 +46,7 @@ impl SideTool {
 
     fn description(self) -> &'static str {
         match self {
-            SideTool::Run => "start a program under earwig, output included",
+            SideTool::Run => "start a program in a project folder, as a restart would",
             SideTool::OpenExport => "reopen a saved earwig-….json",
             SideTool::Shells => "decrypt HTTPS of commands in your terminals",
         }
@@ -77,19 +77,13 @@ pub(crate) struct Remembered {
     /// "HTTPS proxy for my shells" was on (started again at launch unless
     /// `shell_proxy_at_start` is off).
     pub shell_proxy: bool,
-    /// The Profile pane's "how to read this" was hidden.
-    pub profile_guide_hidden: bool,
-    /// The Profile pane's sections that were open (bits of
-    /// `earwig_ui::detail::profile::SECTION_*`).
-    pub profile_open: u8,
+    /// The This call pane's `?` text was open (closed by default).
+    pub call_help_open: bool,
+    /// The This call pane's sub-tab (Summary by default).
+    pub call_tab: CallTab,
 }
 
-/// The Profile pane's sections by the names `window.json` keeps.
-const PROFILE_SECTIONS: [(&str, u8); 3] = [
-    ("call_path", earwig_ui::detail::profile::SECTION_PATH),
-    ("functions", earwig_ui::detail::profile::SECTION_FUNCTIONS),
-    ("flame_graph", earwig_ui::detail::profile::SECTION_FLAME),
-];
+use earwig_ui::detail::profile::CallTab;
 
 /// The remembered state as JSON: `{"collapsed_groups": ["tool", ...],
 /// "tool_open": "run", "shell_proxy": false}`. (`name_projects_by`, until
@@ -100,12 +94,8 @@ fn prefs_json(r: &Remembered) -> String {
         "collapsed_groups": r.collapsed.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
         "tool_open": r.tool.map(SideTool::as_str),
         "shell_proxy": r.shell_proxy,
-        "profile_guide_hidden": r.profile_guide_hidden,
-        "profile_open": PROFILE_SECTIONS
-            .iter()
-            .filter(|(_, b)| r.profile_open & b != 0)
-            .map(|(n, _)| *n)
-            .collect::<Vec<_>>(),
+        "call_help_open": r.call_help_open,
+        "call_tab": r.call_tab.as_str(),
     })
     .to_string()
 }
@@ -128,26 +118,23 @@ fn parse_prefs(text: &str) -> Option<Remembered> {
         .get("shell_proxy")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let profile_guide_hidden = v
-        .get("profile_guide_hidden")
+    // 0.11's "profile_guide_hidden" and "profile_open" (the pane before
+    // its sub-tabs) are not read: the pane starts on Summary, `?` closed.
+    let call_help_open = v
+        .get("call_help_open")
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
-    let profile_open = v
-        .get("profile_open")
-        .and_then(|o| o.as_array())
-        .map(|o| {
-            o.iter()
-                .filter_map(|n| n.as_str())
-                .filter_map(|n| PROFILE_SECTIONS.iter().find(|(k, _)| *k == n))
-                .fold(0, |acc, (_, b)| acc | b)
-        })
-        .unwrap_or(0);
+    let call_tab = v
+        .get("call_tab")
+        .and_then(|t| t.as_str())
+        .and_then(CallTab::parse)
+        .unwrap_or_default();
     Some(Remembered {
         collapsed,
         tool,
         shell_proxy,
-        profile_guide_hidden,
-        profile_open,
+        call_help_open,
+        call_tab,
     })
 }
 
@@ -157,8 +144,8 @@ impl EarwigApp {
             collapsed: self.picker.collapsed_groups(),
             tool: self.tool_open,
             shell_proxy: self.shells.want_on,
-            profile_guide_hidden: self.guide_hidden,
-            profile_open: self.profile_sections,
+            call_help_open: self.call_help_open,
+            call_tab: self.call_tab,
         }
     }
 
@@ -180,8 +167,8 @@ impl EarwigApp {
             self.picker.set_collapsed_groups(r.collapsed);
             self.tool_open = r.tool;
             self.shells.want_on = r.shell_proxy;
-            self.guide_hidden = r.profile_guide_hidden;
-            self.profile_sections = r.profile_open;
+            self.call_help_open = r.call_help_open;
+            self.call_tab = r.call_tab;
         }
         self.prefs.saved = self.prefs_json();
     }
@@ -279,7 +266,11 @@ impl EarwigApp {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 match tool {
                     SideTool::Run => {
-                        if let Some(a) = self.picker.run_box(ui) {
+                        // Read in the background while the box is open,
+                        // so Run does not wait for it.
+                        self.login.prefetch();
+                        let mem = self.run_memory();
+                        if let Some(a) = self.picker.run_box(ui, &mem) {
                             self.handle(a);
                         }
                     }
@@ -316,17 +307,19 @@ mod tests {
             collapsed: vec![AppCategory::App, AppCategory::System],
             tool: Some(SideTool::Shells),
             shell_proxy: true,
-            profile_guide_hidden: true,
-            profile_open: earwig_ui::detail::profile::SECTION_PATH
-                | earwig_ui::detail::profile::SECTION_FLAME,
+            call_help_open: true,
+            call_tab: CallTab::Flame,
         };
         assert_eq!(parse_prefs(&prefs_json(&r)), Some(r.clone()));
-        assert!(prefs_json(&r).contains(r#""profile_open":["call_path","flame_graph"]"#));
-        // An unknown section name is skipped.
+        assert!(prefs_json(&r).contains(r#""call_tab":"flame_graph""#));
+        // An unknown sub-tab is the default; 0.11's keys are not read.
         assert_eq!(
-            parse_prefs(r#"{"collapsed_groups": [], "profile_open": ["functions", "nope"]}"#)
-                .map(|r| r.profile_open),
-            Some(earwig_ui::detail::profile::SECTION_FUNCTIONS)
+            parse_prefs(
+                r#"{"collapsed_groups": [], "call_tab": "nope", "profile_guide_hidden": false,
+                    "profile_open": ["functions"]}"#
+            )
+            .map(|r| (r.call_tab, r.call_help_open)),
+            Some((CallTab::Summary, false))
         );
         // The naming moved to config.toml: no longer written here.
         assert!(!prefs_json(&r).contains("name_projects_by"));

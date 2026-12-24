@@ -160,7 +160,7 @@ impl SettingsView {
                     drag = Some("profile_seconds");
                 }
                 ui.end_row();
-                ui.label("Profile: your packages");
+                ui.label("Profile: your packages (optional)");
                 let r = ui
                     .add(
                         egui::TextEdit::singleline(own_text)
@@ -168,15 +168,17 @@ impl SettingsView {
                             .desired_width(220.0),
                     )
                     .on_hover_text(
-                        "installed packages a call's Profile pane counts as your code: their \
-                         functions become steps instead of folded framework frames; \
-                         comma-separated, * for any characters",
+                        "more packages a call's This call pane counts as your code (their \
+                         functions become steps instead of folded framework frames); \
+                         comma-separated, * for any characters. Empty is fine: your code is the \
+                         project folder plus the path, editable and workspace dependencies its \
+                         pyproject.toml, uv.lock and package.json name",
                     );
                 if r.has_focus() {
                     drag = Some("profile_own_packages");
                 }
                 ui.end_row();
-                ui.label("Profile: step labels");
+                ui.label("Profile: step labels (optional)");
                 let r = ui
                     .add(
                         egui::TextEdit::singleline(labels_text)
@@ -186,13 +188,15 @@ impl SettingsView {
                     .on_hover_text(
                         "Python locals that name a step (node_id): read when the step function \
                          is newly called while profiling; strings and integers only, never a \
-                         name that looks like a secret",
+                         name that looks like a secret. Empty: earwig's own (node_id, step, \
+                         task, tool, stage, node), and a function is a step only when your \
+                         code calls it with different values in one call",
                     );
                 if r.has_focus() {
                     drag = Some("profile_step_labels");
                 }
                 ui.end_row();
-                ui.label("Profile: step functions");
+                ui.label("Profile: step functions (optional)");
                 let r = ui
                     .add(
                         egui::TextEdit::singleline(functions_text)

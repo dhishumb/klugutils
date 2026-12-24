@@ -18,7 +18,7 @@ mod proxy;
 mod samecall;
 mod ux;
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::net::SocketAddr;
 #[cfg(feature = "proxy")]
 use std::path::PathBuf;
@@ -274,6 +274,30 @@ impl Session {
         )
     }
 
+    /// Start what [`crate::start::plan`] planned: the program in its
+    /// folder with exactly the planned environment, as "Restart under
+    /// earwig" starts one (the same helpers, per `opts`). `note`, when
+    /// given, is the session's first notice (where, which environment);
+    /// it must hold no value.
+    pub fn start_in(
+        plan: &crate::start::StartPlan,
+        opts: SessionOptions,
+        note: Option<(NoticeLevel, String)>,
+    ) -> Result<Session> {
+        Session::launch_spec(
+            ux::LaunchSpec {
+                program: plan.program.clone().into_os_string(),
+                args: plan.args.iter().map(OsString::from).collect(),
+                arg0: None,
+                cwd: Some(plan.folder.clone()),
+                env: Some(plan.env.clone()),
+                display: plan.display(),
+                note,
+            },
+            opts,
+        )
+    }
+
     /// Launch with an explicit `argv[0]`, working directory and
     /// environment (restart).
     fn launch_spec(spec: ux::LaunchSpec, opts: SessionOptions) -> Result<Session> {
@@ -381,7 +405,12 @@ impl Session {
                 command: joined,
                 path: None,
             });
-        let s = Session::start(session_info(process, true), &opts, Arc::clone(&net.ids));
+        let s = Session::start_noted(
+            session_info(process, true),
+            &opts,
+            Arc::clone(&net.ids),
+            spec.note.as_ref(),
+        );
         let late = Arc::clone(&helpers.late);
         net.inproc = Some((late, helpers.attach(&s.hub)));
 
@@ -541,6 +570,17 @@ impl Session {
     }
 
     fn start(info: SessionInfo, opts: &SessionOptions, ids: Arc<AtomicU64>) -> Session {
+        Session::start_noted(info, opts, ids, None)
+    }
+
+    /// [`Session::start`] with `note` as its first notice, before any
+    /// source runs.
+    fn start_noted(
+        info: SessionInfo,
+        opts: &SessionOptions,
+        ids: Arc<AtomicU64>,
+        note: Option<&(NoticeLevel, String)>,
+    ) -> Session {
         let launched = info.launched;
         let watches = info.process.pid != 0;
         // Without packet capture, the app's access-log lines become
@@ -560,6 +600,9 @@ impl Session {
             .store(!captures, std::sync::atomic::Ordering::Relaxed);
         hub.reveal
             .store(opts.reveal_secrets, std::sync::atomic::Ordering::Relaxed);
+        if let Some((level, text)) = note {
+            hub.notice(*level, text.clone());
+        }
         if watches {
             ux::start_overview(&hub, opts.include_children, launched);
         }
@@ -964,6 +1007,32 @@ impl Session {
     /// ended by then. `None` for live sessions.
     pub fn recorded(&self) -> Option<Recorded> {
         self.hub.lock().recorded.clone()
+    }
+
+    /// Remove these flows (the user's `dd` in the window): they leave the
+    /// session's store (an export no longer has them) and a later update
+    /// of one is dropped. Returns how many were held.
+    pub fn forget_flows(&self, ids: &[u64]) -> usize {
+        let mut g = self.hub.lock();
+        let set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        for id in ids {
+            g.forgotten.insert(*id);
+        }
+        g.forgot_ms = now_ms().max(1);
+        g.flows.remove(&set)
+    }
+
+    /// Remove every flow held (`dD`), as [`Session::forget_flows`].
+    pub fn forget_all_flows(&self) -> usize {
+        let mut g = self.hub.lock();
+        let ids: Vec<u64> = g.flows.rows().iter().map(|f| f.id).collect();
+        for id in &ids {
+            g.forgotten.insert(*id);
+        }
+        g.forgot_ms = now_ms().max(1);
+        let n = g.flows.len();
+        g.flows.clear();
+        n
     }
 
     /// Write [`Session::export`] to `path`.

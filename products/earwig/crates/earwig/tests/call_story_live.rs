@@ -523,21 +523,16 @@ fn row(v: &SessionView, path: &str, pid: u32, at: Instant, took: Duration) -> Fl
 /// the window).
 fn picture(name: &str, v: &mut SessionView, f: &Flow) {
     let sampling = v.session().profile_status().sampling;
-    picture_built(name, v.call_pane(f), sampling, 0);
+    picture_built(name, v.call_pane(f), sampling, profile::CallTab::Summary);
 }
 
-/// [`picture`] with the call path and the other sections open.
+/// [`picture`] on the Call path sub-tab.
 fn picture_open(name: &str, v: &mut SessionView, f: &Flow) {
     let sampling = v.session().profile_status().sampling;
-    picture_built(
-        name,
-        v.call_pane(f),
-        sampling,
-        profile::SECTION_PATH | profile::SECTION_FUNCTIONS,
-    );
+    picture_built(name, v.call_pane(f), sampling, profile::CallTab::Path);
 }
 
-fn picture_built(name: &str, built: CallBuilt, sampling: bool, sections: u8) {
+fn picture_built(name: &str, built: CallBuilt, sampling: bool, tab: profile::CallTab) {
     struct S {
         built: CallBuilt,
         view: CallView,
@@ -576,7 +571,7 @@ fn picture_built(name: &str, built: CallBuilt, sampling: bool, sections: u8) {
                 built,
                 view: {
                     let mut view = CallView::default();
-                    view.sections = sections;
+                    view.tab = tab;
                     view
                 },
                 sampling,

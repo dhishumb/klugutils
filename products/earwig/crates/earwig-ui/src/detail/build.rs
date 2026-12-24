@@ -59,7 +59,7 @@ impl DetailTab {
             DetailTab::Preview => "Preview",
             DetailTab::Response => "Response",
             DetailTab::Timing => "Timing",
-            DetailTab::Profile => "Profile",
+            DetailTab::Profile => "This call",
         }
     }
 

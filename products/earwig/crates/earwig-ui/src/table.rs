@@ -182,6 +182,9 @@ pub struct TableView<T: Tabular> {
     /// The time column, shown as `12s ago` while `relative_time`.
     time: Option<TimeFn<T>>,
     relative_time: bool,
+    /// `dd` / `dD` remove this table's rows for good (Traffic, AWS): the
+    /// Clear button's hover says so.
+    removable: bool,
 }
 
 /// Rebuild at most this often while rows stream in.
@@ -246,7 +249,14 @@ impl<T: Tabular> TableView<T> {
             page_rows: 20,
             time: None,
             relative_time: false,
+            removable: false,
         }
+    }
+
+    /// Rows of this table can be removed for good (`dd`, `dD`).
+    pub fn with_removal(mut self) -> Self {
+        self.removable = true;
+        self
     }
 
     /// Which column holds the row's time, and how to read it, so the
@@ -500,6 +510,31 @@ impl<T: Tabular> TableView<T> {
         self.cleared_count = 0;
     }
 
+    /// Remove these rows for good (`dd`, `dD`): their memory goes, the
+    /// selection with them. Returns how many went.
+    pub fn remove_rows(&mut self, ids: &HashSet<u64>) -> usize {
+        let n = self.data.remove(ids) + self.pending.remove(ids);
+        self.cleared.retain(|id| !ids.contains(id));
+        if self.selected.is_some_and(|s| ids.contains(&s)) {
+            self.set_selected(None);
+            self.details_open = false;
+        }
+        self.built_query = None;
+        n
+    }
+
+    /// The row after `id` in the order shown (else the one before): where
+    /// the selection goes when `id` is removed.
+    pub fn neighbour(&mut self, id: u64) -> Option<u64> {
+        self.rebuild(true);
+        let rows = self.data.rows();
+        let at = self.view.iter().position(|&i| rows[i].row_id() == id)?;
+        self.view
+            .get(at + 1)
+            .or_else(|| at.checked_sub(1).and_then(|b| self.view.get(b)))
+            .map(|&i| rows[i].row_id())
+    }
+
     /// Hide the rows there are now (the toolbar's Clear). Nothing is
     /// lost: [`TableView::show_cleared`] brings them back.
     pub fn clear_view(&mut self) {
@@ -606,6 +641,11 @@ impl<T: Tabular> TableView<T> {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// What the stored rows hold, in bytes (hidden ones included).
+    pub fn bytes(&self) -> usize {
+        self.data.bytes()
     }
 
     /// Rows currently shown, in display order.
@@ -1183,7 +1223,13 @@ impl<T: Tabular> TableView<T> {
             if self.style.streaming {
                 if ui
                     .add_enabled(!self.is_empty(), egui::Button::new("Clear"))
-                    .on_hover_text("hide the rows there are now (nothing is deleted)")
+                    .on_hover_text(if self.removable {
+                        "hide the rows there are now (Show cleared brings them back). To remove \
+                         rows for good: dd the selected row, dD every row (their data is let go; \
+                         an export has what is left)"
+                    } else {
+                        "hide the rows there are now (nothing is deleted)"
+                    })
                     .clicked()
                 {
                     self.clear_view();

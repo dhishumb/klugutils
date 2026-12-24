@@ -37,6 +37,10 @@ impl Shell {
             }),
         );
         let mut app = EarwigApp::bare(picker, caps, shells);
+        // The tours picture the tab strips and the sessions' headers; the
+        // window's own default hides them (`hide_bars`, read from a
+        // config file with `with_config`).
+        app.conf.cfg.hide_bars = false;
         app.sessions = sessions;
         app.active = active;
         Shell(app)
@@ -200,6 +204,77 @@ impl Shell {
     /// panel ("Run a command", ...), if one is open.
     pub fn tool_open(&self) -> Option<&'static str> {
         self.0.tool_open.map(|t| t.title())
+    }
+}
+
+/// Starting programs from the window (`launch.rs`), with a scratch
+/// state folder and a stand-in login shell.
+impl Shell {
+    /// Keep the run box's folders and commands in `state_dir`'s
+    /// `projects.json` (a scratch folder), as the real window does in
+    /// earwig's.
+    pub fn with_state_dir(mut self, state_dir: &std::path::Path) -> Self {
+        self.0.projects = super::projects::Projects::at(state_dir.join(super::projects::FILE));
+        self
+    }
+
+    /// Build starts on `shell`'s login environment (a stand-in script),
+    /// read within `timeout`, as a window started from the Dock does.
+    pub fn with_login_shell(mut self, shell: PathBuf, timeout: std::time::Duration) -> Self {
+        self.0.login = earwig_core::login_env::LoginEnv::with(Some(shell), timeout);
+        self
+    }
+
+    /// Write the helpers started programs load to `dir` (scratch), not
+    /// earwig's data folder.
+    pub fn with_helpers_dir(mut self, dir: PathBuf) -> Self {
+        self.0.helpers_dir = Some(dir);
+        self
+    }
+
+    /// The session options "Restart under earwig" and the run box start
+    /// programs with.
+    pub fn launch_options(&self) -> earwig_core::SessionOptions {
+        self.0.launch_options()
+    }
+
+    /// The folder earwig "was started in" (the run box's last resort).
+    pub fn with_start_dir(mut self, dir: &str) -> Self {
+        self.0.start_dir = dir.to_string();
+        self
+    }
+
+    /// Open as `earwig open FOLDER` does.
+    pub fn open_project(&mut self, dir: PathBuf) {
+        self.0.open(super::Start::Project(dir));
+    }
+
+    /// Start `line` in `folder` as the run box's Run does.
+    pub fn launch(&mut self, folder: &str, line: &str) {
+        self.0.launch(folder, line);
+    }
+
+    /// The run box's folder as shown, and its command.
+    pub fn run_box(&mut self) -> (String, String) {
+        let default = self.0.default_run_folder();
+        let run = self.0.picker.run();
+        (
+            run.folder_or(&default).to_string(),
+            run.command().to_string(),
+        )
+    }
+
+    /// The `projects.json` the window writes, when it writes one.
+    pub fn projects_file(&self) -> Option<&std::path::Path> {
+        self.0.projects.path()
+    }
+
+    /// Let go of what has not been used for a day, as `logic` does, at
+    /// `now`. Whether the remembered folders are still held.
+    pub fn sweep_at(&mut self, now: std::time::Instant) -> bool {
+        self.0.projects.sweep(now);
+        self.0.login.sweep(now);
+        self.0.projects.held()
     }
 }
 

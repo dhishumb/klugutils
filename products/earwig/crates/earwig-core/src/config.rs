@@ -64,7 +64,8 @@ pub enum ShellProxyAtStart {
 /// The settings, each at its default until the file says otherwise.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Hide the title bar and the tab strips (`xx`).
+    /// Hide the title bar and the tab strips (`xx`). On by default (since
+    /// 0.12): the key row and `?` stay; a value in the file is respected.
     pub hide_bars: bool,
     pub theme: Theme,
     pub time_format: TimeFormat,
@@ -94,7 +95,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Config {
-            hide_bars: false,
+            hide_bars: true,
             theme: Theme::System,
             time_format: TimeFormat::Clock,
             project_names: ProjectNaming::Folder,
@@ -131,7 +132,7 @@ pub struct Opt {
 pub const OPTIONS: &[Opt] = &[
     Opt {
         name: "hide_bars",
-        default: "false",
+        default: "true",
         about: "hide the title bar and the tab strips (xx in the window toggles it)",
         section: "Window",
     },
@@ -169,34 +170,36 @@ pub const OPTIONS: &[Opt] = &[
     Opt {
         name: "profile_seconds",
         default: "3",
-        about: "the Profile tab's \"Sample for\", 1-300",
+        about: "the Whole program tab's \"Sample for\", 1-300",
         section: "Sessions",
     },
     Opt {
         name: "profile_own_packages",
         default: "\"\"",
-        about: "installed packages a call's Profile pane counts as your code, comma-separated, \
-                * for any characters (\"cfaas_engine, node_*\"): their functions become steps \
-                instead of folded framework frames",
+        about: "optional: more packages a call's This call pane counts as your code, \
+                comma-separated, * for any characters (\"cfaas_engine, node_*\"). Without it \
+                your code is the project folder plus the path, editable and workspace \
+                dependencies pyproject.toml, uv.lock and package.json name",
         section: "Sessions",
     },
     Opt {
         name: "profile_step_labels",
         default: "\"\"",
-        about: "Python locals that name a step, comma-separated (\"node_id\"): read when the \
-                step function is newly called while profiling (strings and integers, 80 \
-                characters, never a name that looks like a secret); empty reads none. On \
-                Python 3.12+ the calls they name are timed exactly once samples have seen \
-                the function",
+        about: "optional: Python locals that name a step, comma-separated (\"node_id\"), \
+                read when a function is newly called while profiling (strings and integers, \
+                80 characters, never a name that looks like a secret). Empty: earwig's own \
+                (node_id, step, task, tool, stage, node), a step only when your code \
+                calls one function with different values in one call. On Python 3.12+ the \
+                calls they name are timed exactly once samples have seen the function",
         section: "Sessions",
     },
     Opt {
         name: "profile_step_functions",
         default: "\"\"",
-        about: "Python step functions timed exactly from their first call while profiling \
-                (3.12+), comma-separated qualified names, * for any characters, optionally \
-                module:qualname (\"call_node.<locals>.run\"): the steps are their calls, named \
-                by the step labels; empty: functions found by their step labels",
+        about: "optional: Python step functions timed exactly from their first call while \
+                profiling (3.12+), comma-separated qualified names, * for any characters, \
+                optionally module:qualname (\"call_node.<locals>.run\"): the steps are their \
+                calls, named by the step labels. Empty: functions found by their labels",
         section: "Sessions",
     },
     Opt {

@@ -22,6 +22,9 @@ use crate::platform::ToolGuard;
 use crate::table::TableData;
 
 const MAX_NOTICES: usize = 200;
+/// Removed flows' ids remembered (above the flow table's 20 000 rows, so
+/// "remove all" covers every row held).
+pub(crate) const FORGOTTEN: usize = 50_000;
 /// Tap client addresses and in-process connections remembered.
 const MAX_ADDRS: usize = 50_000;
 /// Profiles kept (each has a call tree): the oldest are dropped first.
@@ -51,6 +54,12 @@ pub(crate) struct Inner {
     pub(crate) info: SessionInfo,
     pub(crate) connections: TableData<Connection>,
     pub(crate) flows: TableData<Flow>,
+    /// Flows the user removed (`dd`, `dD`): a later update of one (a call
+    /// still open) is not stored or sent again. Bounded; emptied a day
+    /// after the last removal.
+    pub(crate) forgotten: crate::aging::RecentIds,
+    /// When a flow was last removed (0: never).
+    pub(crate) forgot_ms: crate::model::Millis,
     pub(crate) logs: TableData<LogRecord>,
     pub(crate) notices: Vec<Notice>,
     pub(crate) exited: Option<ExitInfo>,
@@ -196,9 +205,9 @@ impl Inner {
             now.5 && !before.5,
             &mut self.told,
             format!(
-                "Profile: older windows let go of their per-sample times to keep memory bounded \
-                 (earwig keeps about {} MB of them, for a day); their totals stay, but calls \
-                 they covered have no Profile pane",
+                "Whole program: older windows let go of their per-sample times to keep memory \
+                 bounded (earwig keeps about {} MB of them, for a day); their totals stay, but \
+                 calls they covered have no This call profile",
                 crate::profile::timeline::TIMELINE_BYTES >> 20
             ),
         );
@@ -296,6 +305,8 @@ impl Hub {
                 info,
                 connections: TableData::new(max_connections),
                 flows: TableData::new(max_flows),
+                forgotten: crate::aging::RecentIds::new(FORGOTTEN),
+                forgot_ms: 0,
                 logs: TableData::new(max_logs),
                 notices: Vec::new(),
                 exited: None,
@@ -732,6 +743,10 @@ impl Hub {
                 g.logs.upsert(l.clone());
             }
             Event::Flow(f) => {
+                if !g.forgotten.is_empty() && g.forgotten.contains(f.id) {
+                    // Removed by the user: neither kept nor sent.
+                    return;
+                }
                 g.flows.upsert((**f).clone());
             }
             Event::Notice(n) => {
@@ -839,6 +854,12 @@ impl Hub {
             // Readings a day old (a process that stopped being read).
             while g.resource_log.front().is_some_and(|r| r.ts_ms < before) {
                 g.resource_log.pop_front();
+            }
+            // Removed flows' ids, a day after the last removal (a call
+            // still open then is long done).
+            if g.forgot_ms != 0 && g.forgot_ms < before {
+                g.forgotten = crate::aging::RecentIds::new(FORGOTTEN);
+                g.forgot_ms = 0;
             }
             g.bounds_news(bounds_before)
         };
@@ -1075,6 +1096,45 @@ pub(crate) mod tests {
         h.sweep(1000 + UNUSED_MS + SWEEP_EVERY_MS);
         assert!(h.lock().profiles[0].timelines.is_empty());
         assert_eq!(notices(&h, "per-sample times"), 1);
+    }
+
+    /// Reported 2026-12-21: Clear only hid rows. A removed row is let go
+    /// (its bytes too), a late update to its call does not bring it back,
+    /// the rest stay, and the removed ids go a day after the last removal.
+    #[test]
+    fn removed_flows_are_let_go_and_stay_gone() {
+        let h = hub(4242, 1000, 1000);
+        let t0 = 10 * UNUSED_MS;
+        let big = |id: u64| {
+            Event::Flow(Box::new(Flow {
+                id,
+                ts_ms: t0,
+                response: Some(crate::model::HttpMessage {
+                    body_preview: Some("x".repeat(16_000)),
+                    ..Default::default()
+                }),
+                ..Flow::default()
+            }))
+        };
+        for id in 1..=3 {
+            h.emit(big(id));
+        }
+        let before = h.lock().flows.bytes();
+        {
+            let mut g = h.lock();
+            g.forgotten.insert(2);
+            g.forgot_ms = t0;
+            let gone: std::collections::HashSet<u64> = [2].into_iter().collect();
+            assert_eq!(g.flows.remove(&gone), 1);
+        }
+        h.emit(big(2));
+        let ids: Vec<u64> = h.lock().flows.rows().iter().map(|f| f.id).collect();
+        assert_eq!(ids, [1, 3]);
+        assert!(h.lock().flows.bytes() + 15_000 < before);
+        // A day on, the ids are let go (a call still open then is done).
+        h.sweep(t0 + UNUSED_MS + 1 + SWEEP_EVERY_MS);
+        assert!(h.lock().forgotten.is_empty());
+        assert_eq!(h.lock().forgot_ms, 0);
     }
 
     #[test]

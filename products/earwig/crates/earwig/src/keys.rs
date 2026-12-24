@@ -39,8 +39,11 @@ mod tests {
         assert!(all.contains("Enter") && all.contains("sort"), "{all}");
         let json = out(&[], true, false).unwrap();
         assert!(json.contains("\"product\":\"earwig\""), "{json}");
+        // The header, then the rows naming a flame graph: the This call
+        // pane (read a request), its sub-tab keys, its Flame graph
+        // sub-tab, the Whole program tab's.
         let tsv = out(&["flame".into()], false, true).unwrap();
-        assert_eq!(tsv.lines().count(), 3, "{tsv}");
+        assert_eq!(tsv.lines().count(), 5, "{tsv}");
         assert!(out(&["nothing-like-this".into()], false, false).is_none());
     }
 }

@@ -59,7 +59,18 @@ there would otherwise use (and move into) your real one.
   oldest first, nothing kept while profiling is off);
   the Traffic details panes (`earwig-ui/src/detail/`: built for the open
   row only, each body cut at 64 KB and a JSON tree at 5,000 values, let
-  go when the row closes; the Profile pane too);
+  go when the row closes; the This call pane too);
+  removed flow ids (`Hub::forgotten`: 50,000, let go a day after the
+  last removal); step functions the agent found by itself
+  (`_auto_steps`, `timed["pending"]`: `MAX_STEP_CODES` each, in the
+  app's process, dropped with the exact-timing state); the window's
+  own-packages list (`SessionView::found_own`: one project root, 200
+  names; `own_deps` reads only pyproject.toml, uv.lock and package.json,
+  never `.env`); the per-folder command memory (`app/projects.rs`,
+  `projects.json`: 20 folders x 5 commands, forgotten after 90 days
+  unused, the in-memory list let go after a day untouched); the login
+  shell's environment (`login_env.rs`: read once, at most 3 s and 4 MB,
+  memory only, let go after a day no start used it);
   profiles' per-sample times (`profile/timeline.rs`: 16 MB per list in
   the hub and the window, oldest windows first, and a window's times
   nobody read for a day; `Hub::sweep`, `SessionView::expire_unused`);

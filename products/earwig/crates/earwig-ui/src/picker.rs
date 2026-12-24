@@ -21,6 +21,7 @@ use egui::{
     WidgetInfo, WidgetType, pos2, vec2,
 };
 
+use crate::runbox::{RunBox, RunMemory};
 use crate::theme::{Hue, Tone};
 
 mod model;
@@ -41,8 +42,8 @@ pub enum PickerAction {
     /// Open (or show, when open already) a session for each of these
     /// pids.
     Open(Vec<u32>),
-    /// Launch this command under earwig.
-    Launch(String),
+    /// Start `command` in `folder` (as typed: `~/…`) under earwig.
+    Launch { folder: String, command: String },
 }
 
 /// The badge colour of a runtime.
@@ -89,7 +90,7 @@ pub struct ListenerPicker {
     /// Pids selected for "Open N".
     selected: BTreeSet<u32>,
     filter: String,
-    command: String,
+    run: RunBox,
     decrypt_https: bool,
     updated: Option<Instant>,
     collapsed: BTreeSet<AppCategory>,
@@ -153,7 +154,7 @@ impl ListenerPicker {
             wake: None,
             selected: BTreeSet::new(),
             filter: String::new(),
-            command: String::new(),
+            run: RunBox::default(),
             decrypt_https: false,
             updated: None,
             collapsed: [AppCategory::Tool, AppCategory::App, AppCategory::System]
@@ -970,32 +971,21 @@ impl ListenerPicker {
         });
     }
 
-    /// The run box: a command to start under earwig, and "Decrypt HTTPS".
-    pub fn run_box(&mut self, ui: &mut Ui) -> Option<PickerAction> {
-        let mut action = None;
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                TextEdit::singleline(&mut self.command)
-                    .hint_text("e.g. cargo run --bin server")
-                    .desired_width((ui.available_width() - 44.0).max(60.0)),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if (ui.button("Run").clicked() || enter) && !self.command.trim().is_empty() {
-                action = Some(PickerAction::Launch(self.command.trim().to_string()));
-            }
-        });
-        ui.checkbox(
-            &mut self.decrypt_https,
-            "Decrypt HTTPS (launch through proxy)",
-        )
-        .on_hover_text(
-            "Starts earwig's local proxy on 127.0.0.1 and gives only this program \
-             proxy and CA variables (HTTPS_PROXY, SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, ...), \
-             so its HTTPS requests and responses can be shown. Nothing system-wide changes; \
-             apps that ignore the variables or pin certificates are not decrypted. \
-             Credentials are redacted. Already-running processes cannot be redirected.",
-        );
-        action
+    /// The run box: a project folder, the command to start there, and
+    /// "Decrypt HTTPS" (see [`crate::runbox`]). `mem` is what the app
+    /// knows: the default folder, recent ones, and the commands of the
+    /// folder [`ListenerPicker::run`] shows.
+    pub fn run_box(&mut self, ui: &mut Ui, mem: &RunMemory) -> Option<PickerAction> {
+        self.run.show(ui, mem, &mut self.decrypt_https)
+    }
+
+    /// The run box's folder and command.
+    pub fn run(&self) -> &RunBox {
+        &self.run
+    }
+
+    pub fn run_mut(&mut self) -> &mut RunBox {
+        &mut self.run
     }
 }
 

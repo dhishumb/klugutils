@@ -22,6 +22,7 @@ pub mod lead;
 pub mod overview;
 pub mod picker;
 pub mod profile;
+pub mod runbox;
 pub mod settings;
 pub mod shell_proxy;
 pub mod side;
@@ -41,6 +42,7 @@ pub use profile::{
     FlameGraph, ProfileTab, ProfileView, alloc_sites_table, functions_table, heap_types_table,
     modules_table,
 };
+pub use runbox::{FolderChoice, RunBefore, RunBox, RunMemory};
 pub use shell_proxy::{
     ShellIntegration, ShellProxyAction, ShellProxyPanel, ShellProxyState, shell_proxy_panel,
     shell_proxy_status,

@@ -44,6 +44,16 @@ pub struct PySpy {
     pub root: bool,
 }
 
+/// The names of arguments (or locals) that name a step when
+/// `profile_step_labels` is empty: an own function the app calls more than
+/// once in one call with different values of one of these is a step,
+/// labelled by that value (`run_step(step="pack")`). Read only in the
+/// app's own code, strings and integers only. Not `name`: it names a
+/// thing (a route, a flow, a user), and a handler called with two of them
+/// (`run_flow(name="outer")`, then the inner `name="react-agent"`) would be
+/// a "step" holding the real ones.
+pub const AUTO_STEP_LABELS: &[&str] = &["node_id", "step", "task", "tool", "stage", "node"];
+
 /// Whether a process is a Python interpreter.
 pub fn is_python(p: &ProcessInfo) -> bool {
     let exe = p

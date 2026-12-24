@@ -29,6 +29,7 @@ earwig proxy ca --path | --trust-instructions | --remove   # earwig's local CA
 earwig profile <pid> [--for SECS] [--heap] [--leaks] [--alloc-sites] [--json]
                                  # where the time goes (sampled), heap growth, leaks
 earwig export <pid> [--for SECS] [-o FILE]  # record, then write one JSON file
+earwig open FOLDER               # the window with that project in its run box, its last command filled in
 earwig open FILE                 # open an exported session in the window
 earwig aws FILE [--top N] [--json]   # the AWS calls in an export, by service and operation
 earwig info <pid> [--json]       # what the process is: command, folder, output, resources, runtime, project, git
@@ -90,7 +91,7 @@ name, port, pid, command and directory. At the bottom, folded: "Run a
 command" (with "Decrypt HTTPS (launch through proxy)" to see its HTTPS
 contents), "Open an exported session" and the shell proxy.
 
-Each session has Overview, Traffic, Connections, Logs and Profile tabs,
+Each session has Overview, Traffic, Connections, Logs and Whole program tabs,
 plus an AWS tab once it has seen an AWS call (a shell-proxy session, which
 watches no process, has only Traffic, and AWS when there is an AWS call). An
 attached app opens on its Overview, a launched command on its Logs. The dot
@@ -117,12 +118,15 @@ exported and, if the process had ended by then, how.
 The keyboard works Ermine's way, with a one-row hint at the bottom:
 `j/k` rows, `gg/G`, `ctrl+d/u`, `Enter`/`o` details, `Esc` back one
 thing, `/` filter, `n/N`, `yy` copy the row (an HTTP request as curl),
-`yu` its URL, `gt/gT` and `1`-`9` views, `J/K` sessions, `xx` hide the
-title bar and tab strips, `p` profile the next calls, `q` quit, and `:`
-for commands (`:run`, `:attach`, `:restart`, `:restart decrypt`,
-`:restart inspect`, `:proxy on|off`, `:profile on|off`, `:export`,
-`:settings`, `:help`). A gear (Settings, `⌘,`) and `?` (Help) sit at the right end of
-the top strip; there is no menu bar. Settings live in a commented
+`yu` its URL, `dd` / `dD` remove the row / every row for good, `gt/gT`
+and `1`-`9` views, `J/K` sessions, `xx` show or hide the title bar and
+tab strips (hidden at first: the bottom row names the session and view),
+`p` profile the next calls, `[` / `]` a call's sub-tabs, `q` quit, and
+`:` for commands (`:run [COMMAND]`, `:attach`, `:restart`, `:restart
+decrypt`, `:restart inspect`, `:proxy on|off`, `:profile on|off`,
+`:export`, `:close`, `:settings`, `:help`). A gear (Settings, `⌘,`) and
+`?` (Help) sit at the right end of the top strip when it shows; there is
+no menu bar. Settings live in a commented
 `config.toml` in earwig's folder (`earwig config` shows it). See
 [Keys, help and Settings](docs/USER_GUIDE.md#keys-help-and-settings).
 
@@ -193,6 +197,24 @@ tree that listens (`python3.13 (pid N) · Python 3.13 · project apiserver`),
 not `uv`. The first overview waits up to 6 s for it to listen; when
 nothing does, it describes the launched command itself.
 
+**Run a command** (bottom left) starts a program in a project folder with
+what a restart under earwig would give it, so `p` never needs a restart
+later: type or pick the folder (⏷: recent folders, your running projects),
+then the command; the folder's last command is filled in, so opening a
+project again and pressing Enter runs it again. `earwig open ~/src/api`
+opens the window that way; nothing starts until Enter. The program gets
+the environment a terminal in that folder would: earwig's own when a
+terminal started earwig, else your login shell's (read once, at most 3 s;
+when it cannot be read, earwig's own, and the session's first line says
+so). Leading `NAME=value` words are set for that run and remembered with
+it, except a secret-named one (TOKEN, `*_KEY`, PASSWORD, …), whose value is
+never shown, logged or kept (its name is, as a hint). The line is
+started directly, not through `/bin/sh` (which would keep the interposer
+out); a pipe, `&&`, a redirection or `$VAR` sends it through `/bin/sh -c`,
+and the first line says so. Folders and commands (20 folders, 5 commands
+each, forgotten after 90 days unused) are kept in `projects.json` in
+earwig's folder; nothing is written into the project.
+
 A launched program's logs show as a console: newest at the bottom (Follow),
 levels in colour, a Raw toggle, and a Table button for the sortable table.
 Access-log lines (uvicorn/hypercorn, gunicorn and the common/combined log
@@ -244,7 +266,7 @@ memory show without packet capture, a proxy or a password:
   `sitecustomize` still runs. It works through `uv run`, virtualenvs and
   uvicorn's reloader and workers (each process connects). It costs nothing
   until asked: a blocked thread on a unix socket.
-  - **Capture** in Profile samples every thread's Python stack
+  - **Capture** in Whole program samples every thread's Python stack
     (`sys._current_frames`, about every 5 ms). Functions are named
     `Class.method` with `file:line`. Your code (under the project folder)
     is marked and coloured apart from libraries (site-packages) and the
@@ -269,7 +291,7 @@ them. `earwig caps` lists "requests in-process"; the session reports what
 works as an `in_process` event (Traffic and Python each `waiting`,
 `active`, `unavailable` or `off`, with the reason).
 
-When earwig did not start the app, Traffic, Logs and Profile each say why
+When earwig did not start the app, Traffic, Logs and Whole program each say why
 in one line and offer the fix: **Restart under earwig**, which restarts the
 app with the same command, folder and environment (Traffic also offers
 Enable full capture and the tap). The Overview leads with the same.
@@ -691,7 +713,22 @@ get it too.
 
 ### Profile
 
-Off until asked for (the Profile tab's Capture / Poll heap buttons,
+**One call** (a Traffic row's **This call** pane): with `p` on, a Python
+program earwig started (the Run box, `earwig run`) or node with its
+inspector open gets a per-call profile. Summary first: your slowest
+functions with where their time went ("mostly in boto3 (…)", "mostly
+waiting in the standard library (SocketIO.readinto)"), the steps in the
+order they ran, the outbound calls; then Call path, Busiest functions,
+Flame graph and Memory & GC sub-tabs. Your code is the project folder
+plus the path, editable and workspace dependencies its
+`pyproject.toml`, `uv.lock` and `package.json` name; a function the call
+ran several times with different `node_id` / `step` / `task` / `tool` /
+`stage` / `node` values is a step per run, timed exactly from
+the next call (Python 3.12+). No configuration needed; the
+`profile_*` settings are optional overrides. See
+[A request's This call pane](docs/USER_GUIDE.md#a-requests-this-call-pane).
+
+**The whole program** (the **Whole program** tab): off until asked for (the Whole program tab's Capture / Poll heap buttons,
 `earwig profile`, or `--profile` / `--heap`): the tools pause the target
 briefly. All work on your own processes without sudo; helper tools are
 killed when the session stops.
@@ -720,8 +757,13 @@ killed when the session stops.
   buttons use earwig's agent (above): Python functions, your code marked,
   and `tracemalloc` memory by line with growth. A Python process earwig
   did not start is sampled natively (interpreter frames; py-spy would
-  need root). Profile says so and offers **Restart under earwig**; for a
+  need root). Whole program says so and offers **Restart under earwig**; for a
   new program, `earwig run -- python app.py`.
+- **Memory** (a group with one line on when to use each: memory growing,
+  Poll heap and watch; then Check leaks; for where it was allocated,
+  restart with `--malloc-stacks` and use Allocation sites). For a Python
+  or Node program it measures native memory, the runtime's allocations,
+  not your objects, and the group starts folded.
 - **Heap**: `heap` and `vmmap --summary` on an interval (Poll heap,
   `--heap`): footprint, live malloc bytes and blocks, a growth chart and
   trend, live memory by type (Objective-C/Swift/C++ classes; plain malloc

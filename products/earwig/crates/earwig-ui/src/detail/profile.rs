@@ -1,26 +1,26 @@
-//! The Profile pane of a request's details: where the app's processes
-//! spent the call's time, one block per process on the call's time axis.
+//! The This call pane of a request's details: where the app's processes
+//! spent the call's time, per process on the call's time axis.
 //!
 //! Only what earwig really sampled: a process whose profiler stamps each
 //! sample with its time (earwig's Python agent, in Python programs earwig
 //! started; Node's inspector, when it is open) gets the samples taken
 //! while the call was in flight
-//! ([`earwig_core::profile::timeline::slice_call`]): a lane on the shared
-//! axis, its busiest functions and a flame graph. Every other process of
-//! the app gets a block that says, in plain words, what earwig can and
-//! cannot see for its runtime and what would make a per-call profile
-//! possible. No number here is made up: a block without samples has no
-//! numbers.
+//! ([`earwig_core::profile::timeline::slice_call`]). Every other process
+//! of the app says in one line why it has none (what earwig can and
+//! cannot see for its runtime is on hover). No number here is made up: a
+//! block without samples has no numbers.
 //!
-//! The pane tells the call as a story, top to bottom: one sentence of
-//! what it did ([`CallBuilt::summary`]), a short "how to read this"
-//! ([`GUIDE`], hidden with a click and remembered), then per process its
-//! steps in the order they ran (the app's own functions under the
-//! handler, with the largest named first), the outbound calls it made
-//! meanwhile, its memory and garbage collection, the call path (who
-//! called whom, framework frames folded), and last the busiest functions
-//! and the flame graph for those who read them
-//! ([`earwig_core::profile::callpath`]).
+//! On top, always: the call, one sentence of what it did
+//! ([`CallBuilt::summary`]), the call that made it, and the profiling
+//! state with its button. A call no process was sampled in ends there,
+//! with its outbound calls (they need no profile). A sampled call has
+//! sub-tabs ([`CallTab`], the one chosen kept for the window, `[` / `]`):
+//! Summary (the slowest of the app's own functions with where their time
+//! went, [`callpath::own_costs`]; the steps in the order they ran; the
+//! outbound calls), Call path (who called whom, framework frames folded),
+//! Busiest functions, Flame graph, and Memory & GC. Each builds and draws
+//! only when shown. How to read the one shown is behind a small `?`
+//! ([`tab_help`], closed at first, remembered).
 //!
 //! Built for the open row only ([`CallBuilt`]) and let go with the row,
 //! like the other panes; what the reader opened or folded
@@ -66,7 +66,7 @@ pub const NOT_RUNNING: &str = "The program is not running: this shows what was r
 /// Python, with the agent.
 pub const PYTHON_CAN: &str = "Python functions from earwig's agent. Time in a C call (a socket \
      read, a C extension) counts toward the Python function that made it; the interpreter's \
-     native frames are a separate view (Profile tab, native) and are not mixed in here.";
+     native frames are a separate view (Whole program, native) and are not mixed in here.";
 /// Python earwig did not start: no agent.
 pub const PYTHON_NO_AGENT: &str = "earwig's agent is not in this process (earwig did not start \
      it), so its Python functions cannot be sampled per call; earwig cannot load the agent into \
@@ -100,7 +100,7 @@ pub const NATIVE_CAN: &str = "Native code is not sampled on Linux: earwig's nati
      macOS's `sample`. Python (earwig's agent) and Node (its inspector) are profiled.";
 #[cfg(not(target_os = "linux"))]
 pub const OTHER_CAN: &str = "earwig has no profiler for this runtime that can be cut to one \
-     call; `sample` sees its native frames for a whole window (Profile tab).";
+     call; `sample` sees its native frames for a whole window (Whole program tab).";
 #[cfg(target_os = "linux")]
 pub const OTHER_CAN: &str = "earwig has no profiler for this runtime on Linux (native \
      sampling is macOS's `sample`).";
@@ -108,31 +108,47 @@ pub const NOT_SAMPLED_OFF: &str = "Not sampled during this call: profiling was o
 pub const NOT_SAMPLED_GAP: &str = "No sampling window covered this call (it came before \
      profiling was on, or between two windows).";
 pub const SHED: &str = "This call's samples were let go to keep memory bounded (an older window \
-     of a busy session, or one unused for a day); the Profile tab keeps the window's totals.";
+     of a busy session, or one unused for a day); the Whole program tab keeps the window's totals.";
 
-/// "How to read this", at the top of the pane (hidden with a click and
+/// What the `?` beside the sub-tabs says, per sub-tab (closed at first,
 /// remembered; the help topic "read a profile" says the same): `{every}`
-/// is the time between samples. What the pane used to repeat above each
-/// section lives here and in the sections' tooltips.
-pub const GUIDE: [&str; 5] = [
-    "How to read this: earwig looked at each process every {every} while the call ran (each \
-     look is a sample): what comes from samples is samples × {every}, and anything shorter can be \
-     missed. Other work in the process at the same time shows too.",
-    "Steps: with profile_step_labels set, each call that carries a label (a workflow's node) is \
-     timed exactly at its start and end on Python 3.12+ (\"timed exactly\"); the time outside them \
-     gets rows of its own, named from the samples. A function's first call before earwig saw it \
-     reads \"timed from samples\" unless profile_step_functions names it. Without labels: your \
-     own functions under the handler, from samples.",
-    "Busy = running code, or inside a call it made that earwig does not know as a wait (a sleep, a \
-     blocking read); waiting = in a known wait (select, a lock, a queue). Neither is measured CPU \
-     time.",
-    "Outbound: what the process sent out while the call ran. \"made by this call\": its own thread \
-     wrote the request; \"matched by time\": it started while the call ran and earwig cannot tell \
-     which call made it. What an inner call into the app made is folded under that call.",
-    "Memory, CPU and garbage collection are the whole process's, shared with any other call in \
-     flight. Call path: who called whom; total = the function with what it called, self = its own \
-     code; framework frames are folded (f shows them).",
-];
+/// is the time between samples.
+pub fn tab_help(tab: CallTab) -> &'static [&'static str] {
+    match tab {
+        CallTab::Summary => &[
+            "How to read this: earwig looked at each process every {every} while the call ran \
+             (each look is a sample); a time is samples × {every}, and anything shorter can be \
+             missed. Other work in the process at the same time shows too.",
+            "Slowest in your code: your functions by the time each holds itself (its own lines \
+             and the libraries it called, not your other functions, which have rows of their \
+             own); \"mostly in\" names the library beneath it and the function there that took \
+             most. A click shows it in Call path.",
+            "Steps: your functions under the handler in the order they ran (from samples), or each \
+             labelled call timed exactly (Python 3.12+). Busy = running or in a call that is not a \
+             known wait; waiting = a socket, a lock, a queue. Neither is measured CPU.",
+            "Outbound: \"made by this call\" when its own thread wrote the request; \"matched by \
+             time\" when earwig cannot tell which call made it.",
+        ],
+        CallTab::Path => &[
+            "Who called whom, busiest first: total = the function with what it called, share = of \
+             the call's time, self = its own code. Framework frames fold into one dim line (f \
+             shows them; mine on one counts that package as yours); e opens every line. Other \
+             threads are other work in the process.",
+        ],
+        CallTab::Functions => &[
+            "The functions with the most own time in this process during the call, any thread: \
+             where the CPU went, whoever called it.",
+        ],
+        CallTab::Flame => &[
+            "Each box is a function, its width its share of the samples, what it called above it. \
+             Click a box to zoom; Hide waiting leaves out samples spent waiting.",
+        ],
+        CallTab::Memory => &[
+            "The whole process's memory and CPU, read about once a second before, during and after \
+             the call, and its garbage collections: shared with any other call in flight.",
+        ],
+    }
+}
 /// What busy and waiting mean, per runtime.
 pub const PYTHON_BUSY: &str = "Busy = running Python, or inside a call Python made that earwig \
      does not know as a wait (time.sleep, a blocking database read count as busy). Waiting = in a \
@@ -185,6 +201,8 @@ pub const MAX_BLOCKS: usize = 12;
 const LIST: usize = 30;
 /// Functions listed per block.
 const TOP: usize = 10;
+/// Own functions in "Slowest in your code".
+const SLOWEST: usize = 5;
 
 // ------------------------------------------------------------- the model
 
@@ -330,27 +348,84 @@ pub struct CallView {
     pub frameworks: bool,
     /// Lines turned the other way from their default, by process and key.
     flipped: HashSet<(u32, u64)>,
-    /// "How to read this" hidden (remembered in `window.json`).
-    pub guide_hidden: bool,
-    /// The reader hid or showed it since the window last asked.
-    pub guide_clicked: bool,
-    /// The sections below the tables that are open ([`SECTION_PATH`],
-    /// [`SECTION_FUNCTIONS`], [`SECTION_FLAME`]; remembered in
-    /// `window.json`, closed by default).
-    pub sections: u8,
-    /// The reader opened or closed one since the window last asked.
-    pub sections_clicked: bool,
+    /// The sub-tab shown (remembered for the window in `window.json`, not
+    /// per row; Summary at first).
+    pub tab: CallTab,
+    /// The reader chose a sub-tab since the window last asked.
+    pub tab_clicked: bool,
+    /// The `?` text on reading the sub-tab is open (remembered; closed at
+    /// first).
+    pub help_open: bool,
+    /// The reader opened or closed it since the window last asked.
+    pub help_clicked: bool,
+    /// A function to show in the call path (module, function): clicked in
+    /// Summary's "Slowest in your code"; the way to it opens.
+    pub find: Option<(String, String)>,
+    /// Scroll the found line into view on the next frame.
+    find_scroll: bool,
     /// Other threads' call paths opened for this row (by process).
     others_open: HashSet<u32>,
     row: u64,
 }
 
-/// The call path section is open.
-pub const SECTION_PATH: u8 = 1;
-/// The busiest functions section is open.
-pub const SECTION_FUNCTIONS: u8 = 2;
-/// The flame graph section is open.
-pub const SECTION_FLAME: u8 = 4;
+/// The sub-tabs of a call's pane ("This call"): what the call did first,
+/// the views for those who read profiles after.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CallTab {
+    #[default]
+    Summary,
+    Path,
+    Functions,
+    Flame,
+    Memory,
+}
+
+impl CallTab {
+    pub const ALL: [CallTab; 5] = [
+        CallTab::Summary,
+        CallTab::Path,
+        CallTab::Functions,
+        CallTab::Flame,
+        CallTab::Memory,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CallTab::Summary => "Summary",
+            CallTab::Path => "Call path",
+            CallTab::Functions => "Busiest functions",
+            CallTab::Flame => "Flame graph",
+            CallTab::Memory => "Memory & GC",
+        }
+    }
+
+    /// Its name in `window.json`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CallTab::Summary => "summary",
+            CallTab::Path => "call_path",
+            CallTab::Functions => "functions",
+            CallTab::Flame => "flame_graph",
+            CallTab::Memory => "memory",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<CallTab> {
+        CallTab::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    /// The next sub-tab (`]`), round to the first.
+    pub fn next(self) -> CallTab {
+        let i = CallTab::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        CallTab::ALL[(i + 1) % CallTab::ALL.len()]
+    }
+
+    /// The previous sub-tab (`[`).
+    pub fn prev(self) -> CallTab {
+        let i = CallTab::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        CallTab::ALL[(i + CallTab::ALL.len() - 1) % CallTab::ALL.len()]
+    }
+}
 
 /// The most lines one row's view remembers turned.
 const MAX_FLIPPED: usize = 10_000;
@@ -363,17 +438,29 @@ impl CallView {
             self.flipped = HashSet::new();
             self.others_open = HashSet::new();
             self.all_open = false;
+            self.find = None;
         }
     }
 
-    /// Open or close a section (remembered).
-    pub fn toggle_section(&mut self, bit: u8) {
-        self.sections ^= bit;
-        self.sections_clicked = true;
+    /// Show a sub-tab, as a click on it does (remembered).
+    pub fn set_tab(&mut self, tab: CallTab) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.tab_clicked = true;
+        }
     }
 
-    pub fn section_open(&self, bit: u8) -> bool {
-        self.sections & bit != 0
+    /// Open or close the `?` text (remembered).
+    pub fn toggle_help(&mut self) {
+        self.help_open = !self.help_open;
+        self.help_clicked = true;
+    }
+
+    /// Show `function` of `module` in the call path (Summary's click).
+    pub fn jump_to(&mut self, module: &str, function: &str) {
+        self.find = Some((module.to_string(), function.to_string()));
+        self.find_scroll = true;
+        self.set_tab(CallTab::Path);
     }
 
     fn flip(&mut self, pid: u32, key: u64) {
@@ -467,6 +554,12 @@ pub struct Block {
     pub can: String,
     /// Facts (samples, coverage) and warnings.
     pub lines: Vec<String>,
+    /// The process's memory, heap and garbage collection around the call
+    /// (the Memory & GC sub-tab).
+    pub memory_lines: Vec<String>,
+    /// "Slowest in your code": the app's functions on the call's thread by
+    /// the time each holds itself ([`callpath::own_costs`]).
+    pub costs: Vec<callpath::OwnCost>,
     /// This process served the call (its socket).
     pub served: bool,
     pub slice: Option<ProcessSlice>,
@@ -764,12 +857,25 @@ impl CallBuilt {
         out
     }
 
-    /// The guide's three lines, with this call's sampling interval.
+    /// The `?` text of the Summary sub-tab, with this call's sampling
+    /// interval.
     pub fn guide(&self) -> Vec<String> {
-        GUIDE
+        self.help(CallTab::Summary)
+    }
+
+    /// The `?` text of a sub-tab, with this call's sampling interval.
+    pub fn help(&self, tab: CallTab) -> Vec<String> {
+        tab_help(tab)
             .iter()
             .map(|l| l.replace("{every}", &human_us(self.every_us)))
             .collect()
+    }
+
+    /// Some process of the call was sampled while it ran: the sub-tabs
+    /// have something to show. Else the pane is one line why and the
+    /// outbound calls.
+    pub fn profiled(&self) -> bool {
+        self.blocks.iter().any(|b| b.slice.is_some())
     }
 
     /// The pane as text (tests, and what the owner reads), with the call
@@ -795,6 +901,20 @@ impl CallBuilt {
             }
             for l in &b.lines {
                 out.push_str(&format!("  {l}\n"));
+            }
+            for l in &b.memory_lines {
+                out.push_str(&format!("  {l}\n"));
+            }
+            if let Some(s) = &b.slice
+                && !b.costs.is_empty()
+            {
+                out.push_str("  Slowest in your code:\n");
+                for c in &b.costs {
+                    out.push_str(&format!(
+                        "    {}\n",
+                        cost_text(c, s.interval_us, self.span_us)
+                    ));
+                }
             }
             if let Some(s) = &b.slice {
                 steps_text(&mut out, b, s, self.span_us);
@@ -878,10 +998,10 @@ pub fn largest_line(p: &CallPath, span_us: u64) -> Option<String> {
         "Took most: {}",
         big.iter()
             .map(|s| format!(
-                "{} {} ({:.0}%)",
+                "{} {} ({})",
                 s.what.label(),
                 human_us(s.us),
-                pct(s.us, span_us)
+                callpath::share_text(s.us, span_us)
             ))
             .collect::<Vec<_>>()
             .join(" · ")
@@ -956,10 +1076,10 @@ pub fn largest_exact_line(rows: &[StepRow], span_us: u64) -> Option<String> {
             "Took most: {}",
             big.iter()
                 .map(|r| format!(
-                    "{} {} ({:.0}%)",
+                    "{} {} ({})",
                     r.name,
                     human_us(r.us()),
-                    pct(r.us(), span_us)
+                    callpath::share_text(r.us(), span_us)
                 ))
                 .collect::<Vec<_>>()
                 .join(" · ")
@@ -1115,6 +1235,26 @@ pub fn step_rows(
 /// nothing naming its calls, a hint.
 fn steps_caption(p: &CallPath, interval_us: u64, python: bool) -> (String, Option<String>) {
     let every = format!("from samples every {}", human_us(interval_us));
+    // A function the call ran again and again that nothing named: what
+    // would make each run a step.
+    let again = || {
+        let f = p.steps.iter().find_map(|s| match &s.what {
+            StepWhat::Step(f, n) if *n >= 2 => Some(f.function.clone()),
+            _ => None,
+        })?;
+        let n = p
+            .steps
+            .iter()
+            .filter(|s| matches!(&s.what, StepWhat::Step(g, _) if g.function == f))
+            .count();
+        python.then(|| {
+            format!(
+                "{f} ran {n} times in this call: an argument named {} with a different value \
+                 each time makes each run a step (profile_step_labels names others)",
+                earwig_core::profile::python::AUTO_STEP_LABELS.join(", ")
+            )
+        })
+    };
     match &p.exact_state {
         Some(e) if e.on && !p.exact.is_empty() => {
             let mut c = format!("{TIMED_EXACTLY} · busy and waiting {every}");
@@ -1134,28 +1274,7 @@ fn steps_caption(p: &CallPath, interval_us: u64, python: bool) -> (String, Optio
             ),
             None,
         ),
-        Some(_) => (every, None),
-        None => {
-            let again = p.steps.iter().find_map(|s| match &s.what {
-                StepWhat::Step(f, n) if *n >= 2 => Some((f.function.clone(), *n)),
-                _ => None,
-            });
-            let most = again.map(|(f, _)| {
-                let n = p
-                    .steps
-                    .iter()
-                    .filter(|s| matches!(&s.what, StepWhat::Step(g, _) if g.function == f))
-                    .count();
-                (f, n)
-            });
-            let hint = most.filter(|_| python).map(|(f, n)| {
-                format!(
-                    "{f} ran {n} times in this call: a local that names each call (a node's id) in \
-                     profile_step_labels (Settings) times each one exactly"
-                )
-            });
-            (every, hint)
-        }
+        Some(_) | None => (every, again()),
     }
 }
 
@@ -1541,16 +1660,23 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                 human_us(s.clock_error_us)
             ));
         }
-        if let Some(h) = heap_line(cx.heap, s.pid, start, end) {
-            lines.push(h);
-        }
+        let mut memory_lines = Vec::new();
         let memory = memory_of(cx, s.pid, start, end);
         if let Some(m) = &memory {
-            lines.push(m.line(start, end));
+            memory_lines.push(m.line(start, end));
+        }
+        if let Some(h) = heap_line(cx.heap, s.pid, start, end) {
+            memory_lines.push(h);
         }
         if let Some(g) = gc_line(&s.path, s.interval_us) {
-            lines.push(g);
+            memory_lines.push(g);
         }
+        // The call's own thread (else the busiest): where its time went.
+        let costs = thread_order(&s.path)
+            .first()
+            .and_then(|i| s.path.threads.get(*i))
+            .map(|t| callpath::own_costs(&t.top, SLOWEST))
+            .unwrap_or_default();
         if runtime == RuntimeKind::Node && s.path.steps.iter().any(|x| x.what.is_app()) {
             lines.push(NODE_SAME_CALL.into());
         }
@@ -1577,6 +1703,8 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                 _ => format!("{NODE_CAN} {NODE_BUSY}"),
             },
             lines,
+            memory_lines,
+            costs,
             served: served(s.pid),
             outbound,
             memory,
@@ -1678,7 +1806,7 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
                     human_duration(w.duration_ms)
                 ),
                 None => format!(
-                    "A {} window from {} ({}) overlapped this call: the Profile tab shows its \
+                    "A {} window from {} ({}) overlapped this call: the Whole program tab shows its \
                      totals.",
                     w.source.as_str(),
                     clock(w.ts_ms),
@@ -1687,14 +1815,14 @@ fn blocks(f: &Flow, cx: &CallContext, slice: &CallSlice, start: Millis, end: Mil
             });
         }
         let memory = memory_of(cx, p.pid, start, end);
-        if let Some(m) = &memory {
-            lines.push(m.line(start, end));
-        }
+        let memory_lines: Vec<String> = memory.iter().map(|m| m.line(start, end)).collect();
         out.push(Block {
             pid: p.pid,
             title: format!("{} (pid {}) · {}", p.name, p.pid, runtime_label(p.runtime)),
             can,
             lines,
+            memory_lines,
+            costs: Vec::new(),
             served: served(p.pid),
             outbound: cx
                 .outbound
@@ -1816,6 +1944,12 @@ pub fn restart_ask(cx: &CallContext) -> Option<CallAsk> {
 }
 
 /// Draw the pane. Returns what a click asked for.
+///
+/// Above the sub-tabs, always: the call, its one-line story, the call
+/// that made it (when the app made it) and the profiling state with its
+/// button. A call no process was sampled in gets no sub-tabs: the line
+/// says why, and its outbound calls follow (they need no profile). Each
+/// sub-tab builds and draws only when shown.
 pub fn show(
     ui: &mut Ui,
     b: &mut CallBuilt,
@@ -1831,38 +1965,152 @@ pub fn show(
             ui.add(egui::Label::new(RichText::new(said).weak()).wrap());
             if ui
                 .link("open that call")
-                .on_hover_text("its Profile pane")
+                .on_hover_text("its This call pane")
                 .clicked()
             {
                 ask = Some(CallAsk::Caller(*id));
             }
         });
     }
-    if view.guide_hidden {
-        if ui
-            .small_button("how to read this")
-            .on_hover_text("show the three lines on reading this pane (? has more)")
-            .clicked()
-        {
-            view.guide_hidden = false;
-            view.guide_clicked = true;
+    let profiled = b.profiled();
+    state_row(ui, cx, &mut ask);
+    ui.add_space(4.0);
+    let start_ms = b.start_ms;
+    let span_us = b.span_us;
+    if !profiled {
+        // One line why per process (what it can show on hover), then what
+        // needs no profile.
+        let many = b.blocks.len() > 1;
+        for blk in &b.blocks {
+            if let Some(w) = why_unsampled(blk) {
+                let w = if many {
+                    format!("{}: {w}", blk.title)
+                } else {
+                    w
+                };
+                ui.add(egui::Label::new(RichText::new(w).weak()).wrap())
+                    .on_hover_text(&blk.can);
+            }
         }
-    } else {
+        let mut first = 0;
+        let with_outbound = b.blocks.iter().filter(|x| !x.outbound.is_empty()).count();
+        for (i, blk) in b.blocks.iter().enumerate() {
+            let at = first;
+            first += blk.outbound.len();
+            if blk.outbound.is_empty() {
+                continue;
+            }
+            ui.push_id(("call-unprofiled", i), |ui| {
+                if with_outbound > 1 {
+                    ui.label(RichText::new(&blk.title).strong());
+                }
+                outbound_view(ui, &blk.outbound, &mut ask, at);
+            });
+        }
+        if with_outbound == 0 {
+            ui.label(RichText::new("No outbound calls while it ran.").weak());
+        }
+        notes(ui, b);
+        return ask;
+    }
+    tab_strip(ui, view);
+    if view.help_open {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            for g in b.guide() {
+            for g in b.help(view.tab) {
                 ui.add(egui::Label::new(RichText::new(g).small()).wrap());
-            }
-            if ui
-                .small_button("hide")
-                .on_hover_text("hide these lines (remembered); \"how to read this\" shows them")
-                .clicked()
-            {
-                view.guide_hidden = true;
-                view.guide_clicked = true;
             }
         });
     }
+    ui.add_space(4.0);
+    let id = ui.id();
+    let tab = view.tab;
+    let mut first = 0;
+    let sampled = b.blocks.iter().filter(|x| x.slice.is_some()).count();
+    for (i, blk) in b.blocks.iter_mut().enumerate() {
+        let at = first;
+        first += blk.outbound.len();
+        ui.push_id((id, "call-block", i), |ui| {
+            // One process: no title needed (the sentence is its story).
+            let titled = titled(sampled, blk);
+            let place = Place {
+                span_us,
+                start_ms,
+                first: at,
+                titled,
+            };
+            match tab {
+                CallTab::Summary => summary_tab(ui, blk, &place, view, &mut ask),
+                CallTab::Path => {
+                    if let Some(s) = &blk.slice {
+                        title_line(ui, blk, titled);
+                        path_view(ui, s, &blk.folded, span_us, view, &mut ask);
+                    }
+                }
+                CallTab::Functions => {
+                    if let Some(s) = &blk.slice {
+                        title_line(ui, blk, titled);
+                        functions_view(ui, s);
+                    }
+                }
+                CallTab::Flame => {
+                    if let Some(s) = &blk.slice {
+                        title_line(ui, blk, titled);
+                        let key = u64::from(s.pid) ^ (s.samples << 20);
+                        let flame = &mut blk.flame;
+                        // The sub-tab is the flame graph's: it fills what
+                        // is left of the pane in view (it scrolls inside).
+                        let h = (ui.clip_rect().bottom() - ui.cursor().top() - 8.0).max(260.0);
+                        ui.allocate_ui(Vec2::new(ui.available_width(), h), |ui| {
+                            flame.show(ui, &s.call_tree, key)
+                        });
+                    }
+                }
+                CallTab::Memory => memory_tab(ui, blk, &place),
+            }
+        });
+    }
+    notes(ui, b);
+    ask
+}
+
+/// Why a process has no samples in this call, in one line: the reason
+/// its block gives (no window covered the call, its samples were let go,
+/// a Node window could not be placed), else the first sentence of what
+/// earwig can see of it. None when the state line already says it
+/// (profiling was off).
+pub fn why_unsampled(b: &Block) -> Option<String> {
+    if b.slice.is_some() {
+        return None;
+    }
+    if let Some(l) = b.lines.first() {
+        return (l != NOT_SAMPLED_OFF).then(|| l.clone());
+    }
+    let can = b.can.trim();
+    if can.is_empty() {
+        return None;
+    }
+    Some(match can.find(". ") {
+        // The rest (how to get samples) is on hover.
+        Some(i) => format!("{} \u{2026}", &can[..=i]),
+        None => can.to_string(),
+    })
+}
+
+/// A block's title is shown when more than one process was sampled, or
+/// when this one was not (it says so).
+fn titled(sampled: usize, blk: &Block) -> bool {
+    sampled > 1 || blk.slice.is_none()
+}
+
+fn notes(ui: &mut Ui, b: &CallBuilt) {
+    for n in &b.notes {
+        ui.add(egui::Label::new(RichText::new(n).weak().small()).wrap());
+    }
+}
+
+/// The profiling state and its button, one row.
+fn state_row(ui: &mut Ui, cx: &CallContext, ask: &mut Option<CallAsk>) {
     ui.horizontal_wrapped(|ui| {
         // From the session's state now, as the button beside it.
         ui.add(egui::Label::new(RichText::new(state_line(cx))).wrap());
@@ -1873,14 +2121,14 @@ pub fn show(
                     .on_hover_text("p, or :profile off")
                     .clicked()
                 {
-                    ask = Some(CallAsk::ProfileCalls(false));
+                    *ask = Some(CallAsk::ProfileCalls(false));
                 }
             } else if ui
                 .button("Profile the next calls")
                 .on_hover_text("p, or :profile on: sample window after window until stopped")
                 .clicked()
             {
-                ask = Some(CallAsk::ProfileCalls(true));
+                *ask = Some(CallAsk::ProfileCalls(true));
             }
         } else if let Some(a) = restart_ask(cx) {
             let (label, hover) = match a {
@@ -1894,28 +2142,273 @@ pub fn show(
                 ),
             };
             if ui.button(label).on_hover_text(hover).clicked() {
-                ask = Some(a);
+                *ask = Some(a);
             }
         }
     });
-    ui.add_space(4.0);
-    let id = ui.id();
-    let span_us = b.span_us;
-    let start_ms = b.start_ms;
-    let mut first = 0;
-    for (i, blk) in b.blocks.iter_mut().enumerate() {
-        let at = first;
-        first += blk.outbound.len();
-        ui.push_id((id, "call-block", i), |ui| {
-            if let Some(a) = block(ui, blk, span_us, view, at, start_ms) {
-                ask = Some(a);
+}
+
+/// The sub-tabs, and the `?` that opens what reading the shown one takes.
+fn tab_strip(ui: &mut Ui, view: &mut CallView) {
+    ui.horizontal(|ui| {
+        for t in CallTab::ALL {
+            if ui
+                .selectable_label(view.tab == t, t.label())
+                .on_hover_text("[ and ] move between these")
+                .clicked()
+            {
+                view.set_tab(t);
             }
-        });
+        }
+        ui.add_space(8.0);
+        if ui
+            .selectable_label(view.help_open, "?")
+            .on_hover_text(if view.help_open {
+                "close the text on reading this (remembered)"
+            } else {
+                "how to read this sub-tab (remembered when open)"
+            })
+            .clicked()
+        {
+            view.toggle_help();
+        }
+    });
+    ui.separator();
+}
+
+/// A process's title line: `python3.13 (pid 4242) · Python · served this
+/// call`, what earwig sees of its runtime on hover. Shown when the call
+/// had more than one process to tell apart.
+fn title_line(ui: &mut Ui, b: &Block, shown: bool) {
+    if !shown {
+        return;
     }
-    for n in &b.notes {
-        ui.add(egui::Label::new(RichText::new(n).weak()).wrap());
+    ui.horizontal_wrapped(|ui| {
+        let title = ui.label(RichText::new(&b.title).strong());
+        let mut why = b.can.clone();
+        if b.slice.is_none() {
+            for l in &b.lines {
+                why.push('\n');
+                why.push_str(l);
+            }
+        }
+        title.on_hover_text(why);
+        if b.served {
+            ui.label(RichText::new("served this call").color(Tone::Info.of(ui)));
+        }
+    });
+}
+
+/// "partly in boto3 (SSLContext.load_default_certs, ssl.py:534)": where an
+/// own function's time went beneath it, in words.
+pub fn mostly_words(c: &callpath::OwnCost) -> Option<String> {
+    let m = c.mostly.as_ref()?;
+    let package = match m.package.as_str() {
+        "stdlib" => "the standard library",
+        "runtime" => "the runtime",
+        p => p,
+    };
+    let lead = if m.waiting {
+        "mostly waiting in"
+    } else if m.samples * 2 >= c.samples {
+        "mostly in"
+    } else {
+        "partly in"
+    };
+    let place = m
+        .source
+        .as_deref()
+        .map(|s| format!(", {}", short_source(s)))
+        .unwrap_or_default();
+    Some(format!("{lead} {package} ({}{place})", m.function))
+}
+
+/// A source location without the folders before the package
+/// (`…/site-packages/boto3/session.py:80` → `boto3/session.py:80`).
+fn short_source(s: &str) -> String {
+    let parts: Vec<&str> = s.split('/').collect();
+    if parts.len() <= 3 {
+        return s.to_string();
     }
-    ask
+    match parts
+        .iter()
+        .position(|p| *p == "site-packages" || *p == "node_modules")
+    {
+        Some(i) if i + 1 < parts.len() => parts[i + 1..].join("/"),
+        _ => parts[parts.len() - 2..].join("/"),
+    }
+}
+
+/// One row of "Slowest in your code" as text: `fetch  app/x.py:47  65ms
+/// 26%  — mostly in boto3 (…)`.
+pub fn cost_text(c: &callpath::OwnCost, interval_us: u64, span_us: u64) -> String {
+    let us = c.samples * interval_us;
+    let mut out = format!(
+        "{}  {}  {}  {:.0}%",
+        c.frame.function,
+        cost_where(c),
+        human_us(us),
+        pct(us, span_us)
+    );
+    if let Some(w) = mostly_words(c) {
+        out.push_str(&format!("  \u{2014} {w}"));
+    }
+    out
+}
+
+/// Where an own function is, and who called it: `server.py:13 · from
+/// load_customer, run_step`.
+pub fn cost_where(c: &callpath::OwnCost) -> String {
+    let at = c
+        .frame
+        .source
+        .as_deref()
+        .map(short_source)
+        .unwrap_or_else(|| c.frame.module.clone());
+    if c.from.is_empty() {
+        at
+    } else {
+        format!("{at} \u{b7} from {}", c.from.join(", "))
+    }
+}
+
+/// Where a block sits in the pane: the call's span and start, the index
+/// of its first outbound call in the pane's list, whether its title shows.
+struct Place {
+    span_us: u64,
+    start_ms: Millis,
+    first: usize,
+    titled: bool,
+}
+
+/// The Summary sub-tab for one process: warnings about the samples, the
+/// slowest of the app's own functions, the steps (when any), and the
+/// outbound calls.
+fn summary_tab(
+    ui: &mut Ui,
+    b: &Block,
+    place: &Place,
+    view: &mut CallView,
+    ask: &mut Option<CallAsk>,
+) {
+    let (span_us, start_ms, first) = (place.span_us, place.start_ms, place.first);
+    title_line(ui, b, place.titled);
+    let Some(s) = &b.slice else {
+        if let Some(w) = why_unsampled(b) {
+            ui.add(egui::Label::new(RichText::new(w).weak()).wrap())
+                .on_hover_text(&b.can);
+        }
+        if !b.outbound.is_empty() {
+            outbound_view(ui, &b.outbound, ask, first);
+        }
+        ui.add_space(6.0);
+        return;
+    };
+    for l in b.lines.iter().skip(1) {
+        // The samples' limits in the warning colour; other caveats (the
+        // clock a Node profile was placed on) small and dim.
+        let warn = l.starts_with("Only ")
+            || l.starts_with("A window stopped")
+            || l.starts_with("Sampling covered")
+            || l.starts_with("The call path or its flow stopped");
+        let t = RichText::new(l).small();
+        let t = if warn {
+            t.color(Tone::Warn.of(ui))
+        } else {
+            t.weak()
+        };
+        ui.add(egui::Label::new(t).wrap());
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("Slowest in your code").strong());
+        let r = ui.label(
+            RichText::new(format!(
+                "{} · from samples every {}",
+                samples_said(s.samples as u32),
+                human_us(s.interval_us)
+            ))
+            .weak()
+            .small(),
+        );
+        if let Some(l) = b.lines.first() {
+            r.on_hover_text(l);
+        }
+    });
+    if b.costs.is_empty() {
+        ui.label(
+            RichText::new(
+                "None of your own code was on this call's thread in the samples (the time was in \
+                 the framework or libraries: Busiest functions has them).",
+            )
+            .weak(),
+        );
+    } else {
+        egui::Grid::new("call-slowest")
+            .num_columns(5)
+            .striped(true)
+            .spacing([12.0, 3.0])
+            .show(ui, |ui| {
+                for h in ["Function", "Time", "Share", "Where", "Mostly in"] {
+                    ui.label(RichText::new(h).weak());
+                }
+                ui.end_row();
+                for c in &b.costs {
+                    let us = c.samples * s.interval_us;
+                    if ui
+                        .link(
+                            RichText::new(&c.frame.function)
+                                .monospace()
+                                .color(Tone::Teal.of(ui)),
+                        )
+                        .on_hover_text(format!(
+                            "{} ({}): {} with the libraries it called, {} with your functions it \
+                             called too; click to see it in Call path",
+                            c.frame.function,
+                            c.frame.module,
+                            human_us(us),
+                            human_us(c.total * s.interval_us)
+                        ))
+                        .clicked()
+                    {
+                        view.jump_to(&c.frame.module, &c.frame.function);
+                    }
+                    ui.label(human_us(us));
+                    ui.label(format!("{:.0}%", pct(us, span_us)));
+                    ui.label(RichText::new(cost_where(c)).weak());
+                    ui.label(mostly_words(c).unwrap_or_else(|| "its own lines".into()));
+                    ui.end_row();
+                }
+            });
+    }
+    let has_steps =
+        !b.step_rows.is_empty() || s.path.steps.iter().filter(|x| x.what.is_app()).count() > 1;
+    if has_steps {
+        steps_view(ui, b, span_us, start_ms, ask, first);
+    }
+    if !b.outbound.is_empty() {
+        outbound_view(ui, &b.outbound, ask, first);
+    }
+    ui.add_space(6.0);
+}
+
+/// The Memory & GC sub-tab for one process: its memory around the call
+/// (a spark line on the call's axis), the heap when snapshots bracket it,
+/// garbage collection.
+fn memory_tab(ui: &mut Ui, b: &Block, place: &Place) {
+    let (span_us, start_ms) = (place.span_us, place.start_ms);
+    title_line(ui, b, place.titled);
+    if b.memory_lines.is_empty() && b.memory.is_none() {
+        ui.label(RichText::new("No memory reading fell near this call.").weak());
+        return;
+    }
+    if let Some(m) = &b.memory {
+        axis(ui, span_us);
+        spark(ui, m, start_ms, span_us);
+    }
+    for l in &b.memory_lines {
+        ui.add(egui::Label::new(RichText::new(l)).wrap());
+    }
+    ui.add_space(6.0);
 }
 
 const LANE_H: f32 = 14.0;
@@ -2005,96 +2498,6 @@ fn lane(ui: &mut Ui, s: &ProcessSlice, span_us: u64) {
     }
 }
 
-fn block(
-    ui: &mut Ui,
-    b: &mut Block,
-    span_us: u64,
-    view: &mut CallView,
-    first: usize,
-    start_ms: Millis,
-) -> Option<CallAsk> {
-    let mut ask = None;
-    egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            let title = ui.label(RichText::new(&b.title).strong());
-            if b.slice.is_some() {
-                // What earwig sees of this runtime: the title's tooltip.
-                title.on_hover_text(&b.can);
-            }
-            if b.served {
-                ui.label(RichText::new("served this call").color(Tone::Info.of(ui)));
-            }
-        });
-        if b.slice.is_none() {
-            // Why there are no samples: this block's story.
-            ui.add(egui::Label::new(RichText::new(&b.can).weak()).wrap());
-        }
-        for l in &b.lines {
-            let warn = l.starts_with("Only ")
-                || l.starts_with("A window stopped")
-                || l.starts_with("Sampling covered")
-                || l.contains("are not placed on calls");
-            let t = RichText::new(l).small();
-            let t = if warn { t.color(Tone::Warn.of(ui)) } else { t };
-            ui.add(egui::Label::new(t).wrap());
-        }
-        steps_view(ui, b, span_us, start_ms, &mut ask, first);
-        if !b.outbound.is_empty() {
-            outbound_view(ui, &b.outbound, &mut ask, first);
-        }
-        let Some(s) = &b.slice else {
-            return;
-        };
-        ui.add_space(4.0);
-        if section(ui, view, SECTION_PATH, "Call path", PATH_HOW) {
-            path_view(ui, s, &b.folded, span_us, view, &mut ask);
-        }
-        if section(
-            ui,
-            view,
-            SECTION_FUNCTIONS,
-            "Busiest functions",
-            "the functions with the most own time in this process during the call",
-        ) {
-            functions_view(ui, s);
-        }
-        if section(
-            ui,
-            view,
-            SECTION_FLAME,
-            "Flame graph",
-            "this process's samples during the call; click a box to zoom",
-        ) {
-            let key = u64::from(s.pid) ^ (s.samples << 20);
-            let flame = &mut b.flame;
-            ui.allocate_ui(Vec2::new(ui.available_width(), 220.0), |ui| {
-                flame.show(ui, &s.call_tree, key)
-            });
-        }
-    });
-    ui.add_space(4.0);
-    ask
-}
-
-/// A section heading that opens and closes it (remembered for every
-/// call); whether it is open.
-fn section(ui: &mut Ui, view: &mut CallView, bit: u8, title: &str, how: &str) -> bool {
-    let open = view.section_open(bit);
-    let arrow = if open { "\u{23F7}" } else { "\u{23F5}" };
-    if ui
-        .add(egui::Button::new(RichText::new(format!("{arrow} {title}")).strong()).frame(false))
-        .on_hover_text(format!(
-            "{how} (click to {})",
-            if open { "close" } else { "open" }
-        ))
-        .clicked()
-    {
-        view.toggle_section(bit);
-    }
-    view.section_open(bit)
-}
-
 fn functions_view(ui: &mut Ui, s: &ProcessSlice) {
     let top = top_functions(s);
     if top.is_empty() {
@@ -2122,7 +2525,15 @@ fn functions_view(ui: &mut Ui, s: &ProcessSlice) {
                     pct(f.self_samples, s.samples)
                 ));
                 ui.label(human_us(f.total_us));
-                ui.label(RichText::new(f.source.as_deref().unwrap_or(&f.module)).weak());
+                match &f.source {
+                    Some(src) => {
+                        ui.label(RichText::new(short_source(src)).weak())
+                            .on_hover_text(src.as_str());
+                    }
+                    None => {
+                        ui.label(RichText::new(&f.module).weak());
+                    }
+                }
                 ui.end_row();
             }
         });
@@ -2728,6 +3139,8 @@ fn path_view(
         }
     });
     let mut clicked: Option<u64> = None;
+    // Scroll to the first line found, once.
+    let mut scroll = std::mem::take(&mut view.find_scroll);
     let others = (0..s.path.threads.len())
         .filter(|i| other_thread(&s.path, *i))
         .count();
@@ -2788,9 +3201,24 @@ fn path_view(
         );
         let pid = s.pid;
         let flipped = &view.flipped;
-        let rows = callpath::rows(top, t.samples, view.all_open, &|k| {
-            flipped.contains(&(pid, k ^ salt))
-        });
+        // A function jumped to from Summary: the way to it opens.
+        let find = view.find.clone();
+        let is_found = |n: &PathNode| {
+            n.frame()
+                .is_some_and(|f| find.as_ref() == Some(&(f.module.clone(), f.function.clone())))
+        };
+        let toward = if find.is_some() {
+            callpath::keys_toward(top, &is_found)
+        } else {
+            HashSet::new()
+        };
+        let rows = callpath::rows_opening(
+            top,
+            t.samples,
+            view.all_open,
+            &|k| flipped.contains(&(pid, k ^ salt)),
+            &toward,
+        );
         egui::Grid::new(("call-path", i))
             .num_columns(6)
             .striped(true)
@@ -2825,7 +3253,17 @@ fn path_view(
                             PathKind::Frame(f) if f.waiting => name.color(Tone::Muted.of(ui)),
                             PathKind::Frame(_) => name,
                         };
+                        let found = is_found(r.node);
+                        let name = if found {
+                            name.strong()
+                                .background_color(Tone::Warn.of(ui).gamma_multiply(0.3))
+                        } else {
+                            name
+                        };
                         let resp = ui.label(name);
+                        if found && std::mem::take(&mut scroll) {
+                            resp.scroll_to_me(Some(egui::Align::Center));
+                        }
                         if let Some(f) = r.node.frame() {
                             resp.on_hover_text(format!("{} ({})", f.function, f.module));
                         }
@@ -2854,10 +3292,14 @@ fn path_view(
                     } else {
                         String::new()
                     });
-                    ui.label(
-                        RichText::new(n.frame().and_then(|f| f.source.as_deref()).unwrap_or(""))
-                            .weak(),
-                    );
+                    // A file outside the project reads from its package
+                    // folder on; the whole path is on hover.
+                    let source = n.frame().and_then(|f| f.source.as_deref()).unwrap_or("");
+                    let short = short_source(source);
+                    let r = ui.label(RichText::new(&short).weak());
+                    if short != source {
+                        r.on_hover_text(source);
+                    }
                     ui.end_row();
                 }
             });
@@ -3088,18 +3530,29 @@ mod tests {
         assert_eq!(state_line(&cx(false)), SAMPLING_OFF);
     }
 
-    /// The call path, functions and flame start collapsed; what the owner
-    /// opens is kept across rows (the window saves it).
+    /// The pane opens on Summary with its `?` text closed; the sub-tab
+    /// chosen is the window's, kept across rows (the window saves it), and
+    /// `[` / `]` go round.
     #[test]
-    fn sections_start_collapsed_and_are_remembered() {
+    fn the_pane_starts_on_summary_and_keeps_the_sub_tab_across_rows() {
         let mut v = CallView::default();
-        assert!(!v.section_open(SECTION_PATH));
-        assert!(!v.section_open(SECTION_FUNCTIONS));
-        assert!(!v.section_open(SECTION_FLAME));
-        v.toggle_section(SECTION_PATH);
-        assert!(v.section_open(SECTION_PATH));
+        assert_eq!(v.tab, CallTab::Summary);
+        assert!(!v.help_open);
+        v.set_tab(CallTab::Flame);
+        assert!(v.tab_clicked);
         v.for_row(42);
-        assert!(v.section_open(SECTION_PATH), "kept across rows");
+        assert_eq!(v.tab, CallTab::Flame, "kept across rows");
+        assert_eq!(CallTab::Memory.next(), CallTab::Summary);
+        assert_eq!(CallTab::Summary.prev(), CallTab::Memory);
+        for t in CallTab::ALL {
+            assert_eq!(CallTab::parse(t.as_str()), Some(t));
+        }
+        // A jump from Summary shows the call path, and is the row's only.
+        v.jump_to("app.routes", "fetch");
+        assert_eq!(v.tab, CallTab::Path);
+        assert!(v.find.is_some());
+        v.for_row(43);
+        assert!(v.find.is_none());
     }
 
     /// Steps from samples say why they are not timed exactly.

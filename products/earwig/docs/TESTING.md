@@ -56,6 +56,12 @@ new, which are counted from the files.
 | Widgets | `crates/earwig-ui/tests/render.rs`, `glyphs.rs` | 8 + 2 (render.rs has 3 more now: narrow columns, selection and Follow, Summary search and sort) | under 1 s |
 | CLI | `crates/earwig/tests/cli_shared_proxy.rs`, `cli_signals.rs` (new), `shell_integration.rs` (new) | 3 + 8 + 2 | about 2 s before the additions |
 | Screenshot tours | `crates/earwig/tests/ui_tour.rs`, `ux_tour.rs` | 1 + 1 | about 90 s and 35 s |
+| Run a command (new) | `crates/earwig/tests/run_project.rs`: the real app shell starting this test binary in a scratch project folder (its folder, a secret in front kept nowhere, the same helper variables as a restart, the per-folder memory, a stand-in login shell that answers and one that hangs), and pictures of the run box into `$EARWIG_RUN_PICTURES` | 7 | about 3 s |
+| A call profiled from the Run box (new) | `crates/earwig/tests/run_box_profile.rs`: a scratch Python 3.12+ shop server (a path dependency in `pyproject.toml`, `run_step(step=…)` three times a call) started through the Run box's path; the interposer and agent are in it, `p` profiles the next calls with no restart (same pid), steps are found without settings, Slowest in your code names `spin` and the library beneath, the program is gone after; overhead bare / off / on measured; pictures into `$EARWIG_TABS_PICTURES` | 1 | about 15 s |
+| A Node program from the Run box (new) | `run_box_profile.rs`, `a_node_program_started_from_the_run_box_profiles_with_p_and_no_restart`: a scratch Node shop, its inspector opened by the Run box; `p` with no restart, Slowest in your code and steps from samples; skips without node | 1 | about 13 s |
+| Removing rows (new) | `crates/earwig/tests/remove_rows.rs`: `dd` / `dD` let rows and their data go, the rest stay, an export has what is left, on Traffic and on AWS | 3 | instant |
+| The agent's own frames (new) | `crates/earwig-core/tests/agent_frames.rs`: the sampling loop in a plain Python never records the agent's code as the app's | 1 | under 1 s |
+| A real project (new, ignored) | `crates/earwig/tests/real_project.rs`: a project of yours started as the Run box starts one, `p`, N calls, every sub-tab drawn as `real-*.png`; then stopped, port checked free. Run by hand with `EARWIG_REAL_DIR`, `_LINE`, `_PORT`, `_REQUEST`, `_BODY` (`--ignored --nocapture`) | 1 | |
 | Doc tests | the examples in `earwig-core`'s crate docs | 2 (compile only, `no_run`) | |
 
 ```sh

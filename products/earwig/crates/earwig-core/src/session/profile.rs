@@ -44,7 +44,12 @@ fn python_window(
         |id| {
             let mut v = json!({"t": "profile", "id": id, "interval_ms": interval_ms, "seconds": seconds, "times": true});
             // The calls these name are timed exactly (Python 3.12+).
-            if !labels.is_empty() {
+            // None named: earwig's own id-like names, and a function is a
+            // step only when the app calls it with two different values.
+            if labels.is_empty() {
+                v["labels"] = json!(crate::profile::python::AUTO_STEP_LABELS);
+                v["auto_labels"] = json!(true);
+            } else {
                 v["labels"] = json!(labels);
             }
             if !functions.is_empty() {
@@ -211,14 +216,29 @@ pub(crate) fn start_sampling(hub: &Arc<Hub>, req: ProfileRequest) -> Result<(), 
     let h = Arc::clone(hub);
     hub.spawn_worker("earwig-sample", move || {
         // earwig opened node's inspector: give node a moment to print its
-        // port, or the first window would be native frames only.
+        // port, or the first window would be native frames only. Not in a
+        // program with its Python agent in and no node in it (the Run box
+        // opens the inspector for every program: the 5 s would cost a
+        // Python program its first call after p).
         let inspect = h.profile_ctl().node_inspect;
         if inspect && req.runtime != profile::Runtime::Native {
             let until = Instant::now() + Duration::from_secs(5);
+            let mut looked: Option<(Instant, bool)> = None;
             while hint_ports(&h).is_empty()
                 && Instant::now() < until
                 && wait(&h, &guard, Duration::from_millis(100))
-            {}
+            {
+                if python_agents(&h).is_some() {
+                    let node = match looked {
+                        Some((t, n)) if t.elapsed() < Duration::from_millis(500) => n,
+                        _ => node::has_node(h.pid),
+                    };
+                    looked = Some((Instant::now(), node));
+                    if !node {
+                        break;
+                    }
+                }
+            }
         }
         // Likewise a Python program earwig started: its agent connects
         // once the interpreter is up (after `uv run` resolves, say). Not

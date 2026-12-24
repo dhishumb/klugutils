@@ -159,7 +159,7 @@ impl FlowDetail {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .link(format!("\u{23F4} back to {}", j.from_label))
-                    .on_hover_text("gb: the call that made this one, its Profile pane")
+                    .on_hover_text("gb: the call that made this one, its This call pane")
                     .clicked()
                 {
                     ask = Some(profile::CallAsk::Back);

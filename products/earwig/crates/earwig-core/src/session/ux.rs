@@ -40,6 +40,8 @@ pub(crate) struct LaunchSpec {
     pub env: Option<Vec<(String, String)>>,
     /// The command line, for display.
     pub display: String,
+    /// The session's first notice (where it started, which environment).
+    pub note: Option<(NoticeLevel, String)>,
 }
 
 impl LaunchSpec {
@@ -606,6 +608,7 @@ pub fn restart_process(
         cwd: Some(PathBuf::from(&plan.cwd)),
         env: Some(env),
         display: plan.argv.join(" "),
+        note: None,
     };
     let s = Session::launch_spec(spec, session)?;
     s.hub.notice(

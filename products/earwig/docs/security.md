@@ -70,6 +70,7 @@ All without privileges, and only for a process you picked.
 | the macOS unified log for the process | `/usr/bin/log stream --process` | only when turned on or when nothing else exists |
 | its stacks and heap | `/usr/bin/sample`, `heap`, `vmmap`, `leaks`, `malloc_history` | only on request |
 | its project: marker files, `.git` | the file system; `git status` | Overview |
+| its project's `pyproject.toml`, `uv.lock` and `package.json` (and its workspace members'): the names of packages built from a folder | the file system, each a regular file under 512 KB, at most 64 members and 200 names; for a Python path source, the entries of its folder and its `src/` (names only, nothing in them read); nothing else in the folder, never `.env` | a Traffic row's This call pane |
 | packets on `lo0` and the default interface | libpcap | full mode only |
 
 Things to know about that list:
@@ -101,7 +102,8 @@ Things to know about that list:
 | Change | When | Undo |
 | --- | --- | --- |
 | stops and restarts a process | "Restart under earwig", `earwig restart`, after confirmation | start it again where it was |
-| starts a program | `earwig run`, "Run a command" | it stops with the session |
+| starts a program | `earwig run`, "Run a command", `:run` (in the folder shown; nothing is written there) | it stops with the session |
+| runs your login shell once, to read its environment | "Run a command" when earwig was not started from a terminal (`$SHELL -l -i -c 'env -0'`, its own session, stdin `/dev/null`, at most 3 s, then its process group is killed); `EARWIG_LOGIN_SHELL=` turns it off | nothing kept: the values stay in memory (let go after a day unused), never written or logged |
 | sets environment variables **of a program it starts** | in-process helpers (`DYLD_INSERT_LIBRARIES`, `PYTHONPATH`, `PYTHONUNBUFFERED`, `EARWIG_*`), proxy, `--malloc-stacks`, `--node-inspect` | per process; nothing to undo |
 | loads a library and a Python module **into a program it starts** | `earwig run`, `earwig restart`, "Run a command" and the restart dialog; `--no-in-process` turns it off. The SDK's default is off | restart the program without earwig |
 | files under `~/.klugutils/data/earwig` | proxy, shared proxy (state, lock, stop request, background log), window | delete the directory |
@@ -370,6 +372,7 @@ you export.
 | `.../shared-proxy.stop` | a request to stop the shared proxy (pid, start time); removed by it | 0600 |
 | `.../shared-proxy.log` | the background proxy's output (`earwig proxy on`) | 0600 |
 | `.../window.json` | which side-panel groups and tool are folded, whether the shell proxy toggle is on | |
+| `.../projects.json` | the folders "Run a command" started programs in and their last five commands each, with leading `NAME=value` words, except a secret-named one's (TOKEN, SECRET, PASSWORD, `*_KEY`, …: its name only); a line with a secret-looking argument is not kept; 20 folders, unused for 90 days forgotten | 0600 |
 | `.../config.toml` | the window's settings (bars, theme, time format, project names, redaction, poll interval, profile length, shell proxy at start); no secrets | the umask's |
 | `${ZDOTDIR:-$HOME}/.zshrc`, `~/.bashrc` | the shell integration block, after install | the file's own mode |
 | `.../helpers/<version>-<hash>/` | the interposer library and the Python agent, written on first launch | 0700 |
@@ -477,7 +480,7 @@ processes are never touched.
 | Runs in | the program and every child that inherits the environment and that macOS lets load it | every Python (3.8+) process that inherits the environment |
 | Reads | the bytes the program reads and writes on its TCP sockets | Python stacks of all threads (`sys._current_frames`); `tracemalloc` data on request |
 | Sends to | earwig, over a unix datagram socket | earwig, over a unix stream socket |
-| Keeps | HTTP-looking connections in full (decoded, redacted, previews capped as elsewhere); the first message each way of anything else | function names, file paths and line numbers; allocation sites and sizes. No variable values |
+| Keeps | HTTP-looking connections in full (decoded, redacted, previews capped as elsewhere); the first message each way of anything else | function names, file paths and line numbers; allocation sites and sizes; a step's label: a string or number from an argument named `node_id`, `step`, `task`, `tool`, `stage` or `node` (or the names `profile_step_labels` gives) in the app's own code, cut at 80 characters, never from a secret-looking name. No other variable values |
 
 What to weigh:
 

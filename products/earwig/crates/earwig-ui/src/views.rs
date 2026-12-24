@@ -670,6 +670,9 @@ pub struct SessionView {
     /// The project's package name from the listener list, used instead of
     /// `app_title` when naming by package.
     app_package: Option<String>,
+    /// The project's folder: where the run box started it, else the
+    /// listener list's project root.
+    project_dir: Option<String>,
     /// How projects are named (folder or package name).
     naming: earwig_core::ProjectNaming,
     /// The app as the last overview saw it (for a launched program, the
@@ -703,6 +706,11 @@ pub struct SessionView {
     /// Installed packages the Profile pane counts as the app's code
     /// (`profile_own_packages`).
     own_packages: Vec<String>,
+    /// The packages the project names as its own (path, editable and
+    /// workspace dependencies: `earwig_core::own_deps`), read once per
+    /// project folder: (the folder, the names; at most
+    /// `own_deps::MAX_NAMES`), let go with the session.
+    found_own: std::sync::Mutex<Option<(String, Vec<String>)>>,
     /// "mine" was clicked on a package in the Profile pane: the window
     /// adds it to `profile_own_packages`.
     own_package_ask: Option<String>,
@@ -763,7 +771,7 @@ impl SessionView {
         // A proxy-only session (pid 0) sees many programs: name each
         // flow's. Other sessions watch one process.
         let proxy_only = info.process.pid == 0;
-        let mut traffic = flows_table();
+        let mut traffic = flows_table().with_removal();
         traffic.set_hidden_columns(&traffic_hidden(proxy_only, false));
         let tab = if proxy_only {
             // The proxy-only session watches no process: it has nothing
@@ -815,6 +823,7 @@ impl SessionView {
             admin: Arc::new(earwig_core::admin::Osascript),
             action_error: None,
             own_packages: Vec::new(),
+            found_own: std::sync::Mutex::new(None),
             own_package_ask: None,
             // "Restart under earwig" promises the helpers inside the
             // program (off by default in the SDK); `set_restart_options`
@@ -826,6 +835,7 @@ impl SessionView {
             has_overview: false,
             app_title: None,
             app_package: None,
+            project_dir: None,
             naming: earwig_core::ProjectNaming::Folder,
             seen_app: None,
             in_process: None,
@@ -862,6 +872,12 @@ impl SessionView {
         &mut self.traffic
     }
 
+    /// The AWS table, to read and select its rows (tests).
+    #[doc(hidden)]
+    pub fn aws_table_mut(&mut self) -> &mut TableView<earwig_core::aws::AwsRow> {
+        self.aws.table_mut()
+    }
+
     /// The Traffic details' pane shown (Headers, Payload, ...).
     pub fn detail_tab(&self) -> crate::detail::DetailTab {
         self.detail.tab
@@ -871,14 +887,43 @@ impl SessionView {
         self.detail.tab = t;
     }
 
-    /// The Profile pane's "how to read this" is hidden (the window
-    /// remembers it in `window.json`, for every session).
-    pub fn profile_guide_hidden(&self) -> bool {
-        self.detail.call_view.guide_hidden
+    /// The This call pane's `?` text is open (the window remembers it in
+    /// `window.json`, for every session; closed at first).
+    pub fn call_help_open(&self) -> bool {
+        self.detail.call_view.help_open
     }
 
-    pub fn set_profile_guide_hidden(&mut self, hidden: bool) {
-        self.detail.call_view.guide_hidden = hidden;
+    pub fn set_call_help_open(&mut self, open: bool) {
+        self.detail.call_view.help_open = open;
+    }
+
+    /// The packages a call's This call pane counts as the app's code:
+    /// `profile_own_packages`, then those the project's manifests name as
+    /// built from a folder (read once per project folder; nothing when
+    /// the session knows no project).
+    pub fn owned_packages(&self) -> Vec<String> {
+        let mut own = self.own_packages.clone();
+        let root = self
+            .session
+            .overview()
+            .and_then(|o| o.code.project)
+            .map(|p| p.root);
+        if let Some(root) = root
+            && let Ok(mut found) = self.found_own.lock()
+        {
+            if found.as_ref().is_none_or(|(r, _)| *r != root) {
+                let names = earwig_core::own_deps::own_packages(std::path::Path::new(&root));
+                *found = Some((root, names));
+            }
+            if let Some((_, names)) = found.as_ref() {
+                for n in names {
+                    if !own.contains(n) {
+                        own.push(n.clone());
+                    }
+                }
+            }
+        }
+        own
     }
 
     /// Installed packages the Profile pane counts as the app's own code
@@ -901,35 +946,32 @@ impl SessionView {
         self.own_package_ask.take()
     }
 
-    /// The reader hid or showed "how to read this" here since the last
-    /// call: whether it is hidden now.
-    pub fn take_profile_guide_change(&mut self) -> Option<bool> {
+    /// The reader opened or closed the `?` text here since the last
+    /// call: whether it is open now.
+    pub fn take_call_help_change(&mut self) -> Option<bool> {
         let v = &mut self.detail.call_view;
-        std::mem::take(&mut v.guide_clicked).then_some(v.guide_hidden)
+        std::mem::take(&mut v.help_clicked).then_some(v.help_open)
     }
 
-    /// The Profile pane's sections that are open (call path, busiest
-    /// functions, flame graph: [`crate::detail::profile::SECTION_PATH`]
-    /// and its siblings), remembered in `window.json` for every session.
-    pub fn profile_sections(&self) -> u8 {
-        self.detail.call_view.sections
+    /// The This call pane's sub-tab (Summary, Call path, ...), remembered
+    /// in `window.json` for the window, not per row.
+    pub fn call_tab(&self) -> crate::detail::profile::CallTab {
+        self.detail.call_view.tab
     }
 
-    pub fn set_profile_sections(&mut self, open: u8) {
-        self.detail.call_view.sections = open;
+    pub fn set_call_tab(&mut self, tab: crate::detail::profile::CallTab) {
+        self.detail.call_view.tab = tab;
     }
 
-    /// Open or close a section as a click on its heading does (the
-    /// window remembers it).
-    pub fn toggle_profile_section(&mut self, bit: u8) {
-        self.detail.call_view.toggle_section(bit);
+    /// Show a sub-tab as a click on it does (the window remembers it).
+    pub fn choose_call_tab(&mut self, tab: crate::detail::profile::CallTab) {
+        self.detail.call_view.set_tab(tab);
     }
 
-    /// The reader opened or closed a section here since the last call:
-    /// which are open now.
-    pub fn take_profile_sections_change(&mut self) -> Option<u8> {
+    /// The reader chose a sub-tab here since the last call: which.
+    pub fn take_call_tab_change(&mut self) -> Option<crate::detail::profile::CallTab> {
         let v = &mut self.detail.call_view;
-        std::mem::take(&mut v.sections_clicked).then_some(v.sections)
+        std::mem::take(&mut v.tab_clicked).then_some(v.tab)
     }
 
     /// The Python step functions timed exactly from their first call
@@ -960,9 +1002,14 @@ impl SessionView {
     /// The Traffic table, its open row's details drawn as panes.
     fn show_traffic(&mut self, ui: &mut Ui) {
         let mut ask = None;
-        let cx = if self.detail.tab == crate::detail::DetailTab::Profile
-            && self.traffic.details_open()
-        {
+        let open =
+            self.detail.tab == crate::detail::DetailTab::Profile && self.traffic.details_open();
+        let own = if open {
+            self.owned_packages()
+        } else {
+            Vec::new()
+        };
+        let cx = if open {
             let main_name = self
                 .seen_app
                 .as_ref()
@@ -977,7 +1024,7 @@ impl SessionView {
                 self.traffic
                     .selected_row()
                     .map(|f| (f, self.traffic.rows())),
-                &self.own_packages,
+                &own,
             ))
         } else {
             None
@@ -1138,6 +1185,7 @@ impl SessionView {
     /// owner's report): what the window would draw for it now.
     #[doc(hidden)]
     pub fn call_pane_text(&self, f: &Flow) -> String {
+        let own = self.owned_packages();
         let main_name = self
             .seen_app
             .as_ref()
@@ -1150,7 +1198,7 @@ impl SessionView {
             &main_name,
             self.recorded.is_some(),
             Some((f, self.traffic.rows())),
-            &self.own_packages,
+            &own,
         );
         crate::detail::profile::CallBuilt::new(f, &cx).text()
     }
@@ -1158,6 +1206,7 @@ impl SessionView {
     /// The Profile pane of the Traffic row `f`, built (structured tests).
     #[doc(hidden)]
     pub fn call_pane(&self, f: &Flow) -> crate::detail::profile::CallBuilt {
+        let own = self.owned_packages();
         let main_name = self
             .seen_app
             .as_ref()
@@ -1170,7 +1219,7 @@ impl SessionView {
             &main_name,
             self.recorded.is_some(),
             Some((f, self.traffic.rows())),
-            &self.own_packages,
+            &own,
         );
         crate::detail::profile::CallBuilt::new(f, &cx)
     }
@@ -1362,8 +1411,8 @@ impl SessionView {
             tabs.push((
                 Tab::Profile,
                 match self.profile.profile_count() {
-                    0 => "Profile".to_string(),
-                    n => format!("Profile ({n})"),
+                    0 => "Whole program".to_string(),
+                    n => format!("Whole program ({n})"),
                 },
             ));
         }
@@ -1377,7 +1426,7 @@ impl SessionView {
             Tab::Traffic => "Traffic",
             Tab::Connections => "Connections",
             Tab::Logs => "Logs",
-            Tab::Profile => "Profile",
+            Tab::Profile => "Whole program",
             Tab::Aws => "AWS",
         }
     }
@@ -1512,10 +1561,12 @@ impl SessionView {
                     || self.detail.tab != crate::detail::DetailTab::Profile
                 {
                     return Outcome::Say(
-                        "the call path is in a Traffic row's Profile pane (l moves to it)".into(),
+                        "the call path is in a Traffic row's This call pane (l moves to it)".into(),
                     );
                 }
                 let v = &mut self.detail.call_view;
+                // The keys act on the call path: show it.
+                v.set_tab(crate::detail::profile::CallTab::Path);
                 return Outcome::Say(if a == Action::ExpandPath {
                     v.all_open = !v.all_open;
                     if v.all_open {
@@ -1539,7 +1590,7 @@ impl SessionView {
                     Outcome::Say("that was the call's last outbound call (gb: back)".into())
                 } else {
                     Outcome::Say(
-                        "no outbound calls listed: open a call's Profile pane (they are matched \
+                        "no outbound calls listed: open a call's This call pane (they are matched \
                          to it there)"
                             .into(),
                     )
@@ -1554,6 +1605,26 @@ impl SessionView {
             }
             Action::OutboundNext | Action::OutboundBack => {
                 return Outcome::Say(format!("{where_}: outbound calls are Traffic rows"));
+            }
+            Action::RemoveRow | Action::RemoveAll => return self.remove_rows(a),
+            Action::NextCallTab | Action::PrevCallTab => {
+                if !traffic
+                    || !self.traffic.details_open()
+                    || self.detail.tab != crate::detail::DetailTab::Profile
+                {
+                    return Outcome::Say(
+                        "[ and ] move between a Traffic row's This call sub-tabs (l moves to it)"
+                            .into(),
+                    );
+                }
+                let v = &mut self.detail.call_view;
+                let t = if a == Action::NextCallTab {
+                    v.tab.next()
+                } else {
+                    v.tab.prev()
+                };
+                v.set_tab(t);
+                return Outcome::Say(format!("This call: {}", t.label()));
             }
             _ => {}
         }
@@ -1615,6 +1686,74 @@ impl SessionView {
         }
     }
 
+    /// `dd` (the selected row) or `dD` (every row) in Traffic or AWS:
+    /// the calls leave both tables and the session's store, so their
+    /// bodies and the open row's Profile pane are let go and an export
+    /// has what is left. Other views say where it works.
+    pub fn remove_rows(&mut self, a: Action) -> Outcome {
+        let shown = self.shown_table();
+        let aws = self.tab == Tab::Aws;
+        if shown != Some(Shown::Traffic) && !aws {
+            return Outcome::Say(format!(
+                "{}: dd and dD remove Traffic and AWS rows (Clear hides rows here)",
+                self.tab_name()
+            ));
+        }
+        let ids: Vec<u64> = if a == Action::RemoveAll {
+            self.session.forget_all_flows();
+            let n = self.traffic.rows().len();
+            self.traffic.clear();
+            self.aws.table_mut().clear();
+            self.detail.release();
+            self.detail.jump = None;
+            return Outcome::Say(format!(
+                "removed every row ({n}); an export now has none of them"
+            ));
+        } else {
+            let selected = if aws {
+                self.aws.table_mut().selected()
+            } else {
+                self.traffic.selected()
+            };
+            match selected {
+                Some(id) => vec![id],
+                None => return Outcome::Say("no row selected: j or a click selects one".into()),
+            }
+        };
+        let next = if aws {
+            self.aws.table_mut().neighbour(ids[0])
+        } else {
+            self.traffic.neighbour(ids[0])
+        };
+        let open = if aws {
+            self.aws.table_mut().details_open()
+        } else {
+            self.traffic.details_open()
+        };
+        self.session.forget_flows(&ids);
+        let set: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        self.traffic.remove_rows(&set);
+        self.aws.table_mut().remove_rows(&set);
+        self.detail.release();
+        self.detail.jump = None;
+        // The selection moves to the next row, as in a list you delete from.
+        if let Some(n) = next {
+            if aws {
+                let t = self.aws.table_mut();
+                t.select(Some(n));
+                if !open {
+                    t.close_details();
+                }
+            } else {
+                self.traffic.select(Some(n));
+                if !open {
+                    self.traffic.close_details();
+                }
+            }
+        }
+        Outcome::Say("row removed (dD removes every row)".into())
+    }
+
     /// Write the session to `path` as one JSON file (see
     /// `earwig_core::SessionExport`). A leading `~/` is the home folder.
     pub fn export_to(&self, path: &str) -> earwig_core::Result<()> {
@@ -1650,7 +1789,28 @@ impl SessionView {
         self.app_package = (app.category == earwig_core::AppCategory::Project)
             .then(|| app.package.clone())
             .flatten();
+        if app.category == earwig_core::AppCategory::Project && self.project_dir.is_none() {
+            self.project_dir = app.project_root.clone();
+        }
         self.set_app_title(&app.title);
+    }
+
+    /// The folder this session's program was started in from the window
+    /// (`:run` and the run box start there again).
+    pub fn set_project_dir(&mut self, dir: &str) {
+        self.project_dir = Some(dir.to_string());
+    }
+
+    /// The session's project folder: where the window started it, the
+    /// listener list's project root, else the project the overview found
+    /// for a program earwig started.
+    pub fn project_dir(&self) -> Option<&str> {
+        self.project_dir.as_deref().or_else(|| {
+            self.seen_app
+                .as_ref()
+                .and_then(|a| a.2.as_ref())
+                .map(|p| p.root.as_str())
+        })
     }
 
     /// Name projects by folder or package name: the tab title and the

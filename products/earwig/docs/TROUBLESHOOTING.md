@@ -103,7 +103,7 @@ A program already running under earwig cannot be restarted this way
 ("this program already runs under earwig"). Close its tab and run it
 again.
 
-## The Profile tab is empty
+## The Whole program tab is empty
 
 Profiling is off until you ask, because the tools pause the target
 briefly. Press **Capture** for a CPU profile and **Poll heap** for
@@ -116,7 +116,7 @@ so it is sampled natively and the stacks are the interpreter's C frames.
 py-spy would give Python names but needs root on macOS, and earwig never
 runs sudo.
 
-Press **Restart under earwig** in the Profile tab, or start the program
+Press **Restart under earwig** in the Whole program tab, or start the program
 with `earwig run -- python app.py`. Then Capture shows Python functions.
 If it still does not: the program was started with `--no-in-process`, the
 Python is older than 3.8, or it runs with `-I` or `-E` (which ignore

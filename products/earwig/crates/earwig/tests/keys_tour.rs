@@ -421,34 +421,33 @@ fn view_and_copy_keys() {
 
 // ----------------------------------------------------------- xx, config
 
+/// Reported 2026-12-21: start the way `xx` shows the window, the title
+/// bar and tab strips hidden, when the owner never chose. `xx` still
+/// toggles and is remembered; the bottom row says where you are and how to
+/// get the bars back.
 #[test]
-fn xx_hides_the_bars_remembers_it_and_xx_brings_them_back() {
+fn bars_start_hidden_with_no_saved_choice_and_xx_brings_them_back() {
     let dir = scratch("xx");
     let p = dir.join("config.toml");
+    assert!(!p.exists(), "no saved choice");
     let mut h = harness(
         shell(vec![view(support::api_session())], Some(&p)),
         Vec2::new(1400.0, 900.0),
         true,
     );
-    assert!(has_label(&h, SETTINGS_TIP));
-    assert!(has_label_containing(&h, "Traffic ("));
-    typ(&mut h, "xx");
     assert!(h.state().config().hide_bars);
     assert!(!has_label(&h, SETTINGS_TIP), "the top strip is hidden");
     assert!(
         !has_label_containing(&h, "Traffic ("),
         "the view tabs are hidden"
     );
-    assert!(
-        config::load(&p).config.hide_bars,
-        "remembered in config.toml"
-    );
-    assert!(
-        std::fs::read_to_string(&p)
-            .unwrap()
-            .contains("\nhide_bars = true")
-    );
-    // Both stay reachable by key and by command.
+    // A first-time user finds the way: the bottom row names the place,
+    // x +window and ? keys.
+    assert!(has_label_containing(&h, " · Traffic"));
+    assert!(has_label_containing(&h, "x +window"));
+    assert!(has_label_containing(&h, "? keys"));
+    shot(&mut h, "keys-04-xx-applied");
+    // Settings, the command line and help stay reachable by key.
     press_mod(&mut h, Modifiers::COMMAND, Key::Comma);
     assert!(h.state().settings_open());
     press(&mut h, Key::Escape);
@@ -458,14 +457,40 @@ fn xx_hides_the_bars_remembers_it_and_xx_brings_them_back() {
     press(&mut h, Key::Enter);
     assert!(h.state().help().is_some(), ":help with the bars hidden");
     press(&mut h, Key::Escape);
-    // The bottom row says where you are, the tab strips being gone.
-    shot(&mut h, "keys-04-xx-applied");
-    assert!(has_label_containing(&h, " · Traffic"));
+    // xx shows them, and that choice is remembered.
     typ(&mut h, "xx");
     assert!(!h.state().config().hide_bars);
     assert!(has_label(&h, SETTINGS_TIP));
     assert!(has_label_containing(&h, "Traffic ("));
-    assert!(!config::load(&p).config.hide_bars);
+    assert!(!config::load(&p).config.hide_bars, "remembered");
+    assert!(
+        std::fs::read_to_string(&p)
+            .unwrap()
+            .contains("\nhide_bars = false")
+    );
+    // xx again hides them.
+    typ(&mut h, "xx");
+    assert!(h.state().config().hide_bars);
+    assert!(!has_label(&h, SETTINGS_TIP));
+    assert!(config::load(&p).config.hide_bars);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A choice the owner saved (`hide_bars = false`, as `xx` writes it) is
+/// kept: only the never-set default changed.
+#[test]
+fn a_saved_choice_to_show_the_bars_is_respected() {
+    let dir = scratch("xx-saved");
+    let p = dir.join("config.toml");
+    std::fs::write(&p, "hide_bars = false\n").unwrap();
+    let h = harness(
+        shell(vec![view(support::api_session())], Some(&p)),
+        Vec2::new(1400.0, 900.0),
+        false,
+    );
+    assert!(!h.state().config().hide_bars);
+    assert!(has_label(&h, SETTINGS_TIP));
+    assert!(has_label_containing(&h, "Traffic ("));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

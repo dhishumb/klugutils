@@ -1,4 +1,4 @@
-//! The Profile tab: sampled function times, module rollup, call tree,
+//! The Whole program tab: sampled function times, module rollup, call tree,
 //! flame graph, and the heap (growth chart, live types, leaks,
 //! allocation sites).
 //!
@@ -645,7 +645,47 @@ fn signed_bytes(d: i64) -> String {
     }
 }
 
-/// The Profile tab of one session.
+/// When to use the Whole program tab's memory tools, one line.
+pub const MEMORY_WHEN: &str = "Memory growing? Poll heap and watch the chart; then Check leaks; to \
+     see where it was allocated, restart with `earwig run --malloc-stacks` and use Allocation sites.";
+
+/// "Python" or "Node" when the session's process runs one (its own name,
+/// or the command that started it), for the memory tools' caveat.
+pub fn script_runtime(p: &earwig_core::model::ProcessInfo) -> Option<&'static str> {
+    use earwig_core::profile::{node::is_node, python::is_python};
+    if is_python(p) {
+        return Some("Python");
+    }
+    if is_node(p) {
+        return Some("Node");
+    }
+    let words: Vec<&str> = p.command.split_whitespace().take(4).collect();
+    let last = |w: &&str| w.rsplit('/').next().unwrap_or(w).to_ascii_lowercase();
+    if words.iter().any(|w| {
+        let w = last(w);
+        w.starts_with("python")
+            || w == "uv"
+            || w == "uvicorn"
+            || w == "gunicorn"
+            || w.ends_with(".py")
+    }) {
+        return Some("Python");
+    }
+    if words.iter().any(|w| {
+        let w = last(w);
+        w == "node"
+            || w == "npm"
+            || w == "npx"
+            || w == "bun"
+            || w.ends_with(".js")
+            || w.ends_with(".mjs")
+    }) {
+        return Some("Node");
+    }
+    None
+}
+
+/// The Whole program tab of one session.
 pub struct ProfileView {
     profiles: Vec<ProfileSample>,
     /// Index into `profiles`; `None` follows the latest.
@@ -929,48 +969,67 @@ impl ProfileView {
                 self.error = session.start_profile(req).err().map(|e| e.to_string());
                 self.selected = None;
             }
-            ui.separator();
-            ui.label("Heap every");
-            ui.add(
-                egui::DragValue::new(&mut self.heap_every_s)
-                    .range(1..=3600)
-                    .suffix(" s"),
-            );
-            if status.heap_polling {
-                if ui.button("Stop polling").clicked() {
-                    session.stop_heap_polling();
-                }
-            } else if ui
-                .button("Poll heap")
-                .on_hover_text(
-                    "heap + vmmap --summary on an interval (each pauses the process briefly)",
-                )
-                .clicked()
-            {
-                self.error = session
-                    .start_heap_polling(Duration::from_secs(self.heap_every_s.into()))
-                    .err()
-                    .map(|e| e.to_string());
-            }
-            if ui.button("Snapshot").clicked() {
-                self.error = session.snapshot_heap().err().map(|e| e.to_string());
-            }
-            let leaks = ui.add_enabled(!status.leak_check, egui::Button::new("Check leaks"));
-            if leaks.on_hover_text("run `leaks` once").clicked() {
-                self.error = session.check_leaks().err().map(|e| e.to_string());
-            }
-            let sites = ui.add_enabled(!status.alloc_sites, egui::Button::new("Allocation sites"));
-            if sites
-                .on_hover_text(if status.malloc_stacks {
-                    "malloc_history call tree of live memory"
-                } else {
-                    "needs MallocStackLogging: start the program with `earwig run --malloc-stacks`"
-                })
-                .clicked()
-            {
-                self.error = session.collect_alloc_sites().err().map(|e| e.to_string());
-            }
         });
+        // The memory tools see the process's native memory (malloc): for a
+        // Python or Node program that is the runtime's, not its objects,
+        // so the group starts folded there.
+        let scripted = script_runtime(&session.info().process);
+        let title = match scripted {
+            Some(r) => format!("Memory: native (the {r} runtime's allocations, not your objects)"),
+            None => "Memory".to_string(),
+        };
+        egui::CollapsingHeader::new(title)
+            .id_salt("whole-program-memory")
+            .default_open(scripted.is_none())
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(MEMORY_WHEN)
+                        .weak()
+                        .small(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Heap every");
+                    ui.add(
+                        egui::DragValue::new(&mut self.heap_every_s)
+                            .range(1..=3600)
+                            .suffix(" s"),
+                    );
+                    if status.heap_polling {
+                        if ui.button("Stop polling").clicked() {
+                            session.stop_heap_polling();
+                        }
+                    } else if ui
+                        .button("Poll heap")
+                        .on_hover_text(
+                            "heap + vmmap --summary on an interval (each pauses the process briefly)",
+                        )
+                        .clicked()
+                    {
+                        self.error = session
+                            .start_heap_polling(Duration::from_secs(self.heap_every_s.into()))
+                            .err()
+                            .map(|e| e.to_string());
+                    }
+                    if ui.button("Snapshot").clicked() {
+                        self.error = session.snapshot_heap().err().map(|e| e.to_string());
+                    }
+                    let leaks = ui.add_enabled(!status.leak_check, egui::Button::new("Check leaks"));
+                    if leaks.on_hover_text("run `leaks` once").clicked() {
+                        self.error = session.check_leaks().err().map(|e| e.to_string());
+                    }
+                    let sites = ui.add_enabled(!status.alloc_sites, egui::Button::new("Allocation sites"));
+                    if sites
+                        .on_hover_text(if status.malloc_stacks {
+                            "malloc_history call tree of live memory"
+                        } else {
+                            "needs MallocStackLogging: start the program with `earwig run --malloc-stacks`"
+                        })
+                        .clicked()
+                    {
+                        self.error = session.collect_alloc_sites().err().map(|e| e.to_string());
+                    }
+                });
+            });
         if let Some(e) = &self.error {
             ui.colored_label(Tone::Bad.of(ui), e);
         }
@@ -1048,7 +1107,7 @@ impl ProfileView {
             ui.label(
                 RichText::new(
                     "This window's per-sample times were let go to keep memory bounded: its \
-                     totals stay, but calls it covered have no Profile pane.",
+                     totals stay, but calls it covered have no This call profile.",
                 )
                 .weak(),
             );

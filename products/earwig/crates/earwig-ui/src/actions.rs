@@ -433,7 +433,7 @@ impl RestartFlow {
                              variables for this program only; nothing system-wide changes",
                         );
                     ui.checkbox(malloc, "Record allocation stacks (slower)")
-                        .on_hover_text("start it with MallocStackLogging=1 for the Profile tab's allocation sites");
+                        .on_hover_text("start it with MallocStackLogging=1 for the Whole program tab's allocation sites");
                     ui.checkbox(inspect, "Open Node's inspector (profile its JavaScript per call)")
                         .on_hover_text(
                             "adds --inspect=127.0.0.1:0 to NODE_OPTIONS for this program only: \

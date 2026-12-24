@@ -218,43 +218,54 @@ fn the_profile_pane_of_real_calls_pictured() {
     let mut h = harness(e);
 
     // A call to the API: its own work, then its wait on the service.
-    open(&mut h, |f| {
+    let chain = open(&mut h, |f| {
         path_of(f).starts_with("/chain") && f.pid == Some(api)
     });
+    // The pane opens on Summary: the API's slowest functions, by name.
     for want in [
         "GET /chain?token=[redacted, 8 chars]",
         profile::NOT_RUNNING,
         "served this call",
-        "samples in the call over",
-        // That recording's node ran without its inspector, in a program
-        // earwig started (`earwig run`): how to start it with one.
-        profile::NODE_STARTED_NO_INSPECTOR,
-        profile::NATIVE_CAN,
+        "Slowest in your code",
+        "api_crunch_for_earwig",
+        // Why the node has no samples, in one sentence (the rest on hover).
+        "Node's inspector is not open in this process, so its JavaScript cannot be sampled. \u{2026}",
     ] {
         assert!(has(&h, want), "{want}");
     }
+    // What earwig sees of the processes not sampled is on their titles'
+    // hover, not a wall of text: that recording's node ran without its
+    // inspector, in a program earwig started (`earwig run`).
+    assert!(!has(&h, profile::NODE_STARTED_NO_INSPECTOR));
+    let built = sv(&mut h).call_pane(&chain);
+    let cans: Vec<&str> = built.blocks.iter().map(|b| b.can.as_str()).collect();
+    assert!(
+        cans.iter()
+            .any(|c| c.contains(profile::NODE_STARTED_NO_INSPECTOR)),
+        "{cans:?}"
+    );
+    assert!(
+        cans.iter().any(|c| c.contains(profile::NATIVE_CAN)),
+        "{cans:?}"
+    );
     assert!(!has(&h, SECRET));
     // No button to profile a recording, nor to restart one.
     assert!(!has(&h, "Profile the next calls"));
     assert!(!has(&h, "Restart under earwig"));
     shot(&mut h, "call-profile-01-api-call");
 
-    // The call path starts closed under its heading; open, the functions
-    // show (and it stays open for the next call: remembered).
-    h.get_all_by_label("\u{23F5} Call path")
-        .next()
-        .unwrap()
-        .click();
+    // The Call path sub-tab, by a click: the functions show (and it stays
+    // chosen for the next call: remembered).
+    h.get_all_by_label("Call path").next().unwrap().click();
     settle(&mut h);
+    assert_eq!(sv(&mut h).call_tab(), profile::CallTab::Path);
     assert!(has(&h, "api_crunch_for_earwig"));
     assert!(has(&h, "service_crunch_for_earwig"));
 
     // The same call, the API's flame graph open.
     // The flame graph, as a click on its heading (below the harness's
     // fold, where a click does not land).
-    if sv(&mut h).profile_sections() & profile::SECTION_FLAME == 0 {
-        sv(&mut h).toggle_profile_section(profile::SECTION_FLAME);
-    }
+    sv(&mut h).choose_call_tab(profile::CallTab::Flame);
     settle(&mut h);
     shot(&mut h, "call-profile-02-api-call-flame");
 
@@ -266,11 +277,14 @@ fn the_profile_pane_of_real_calls_pictured() {
             && f.direction == earwig_core::model::Direction::Inbound
     });
     assert!(has(&h, "served this call"));
-    assert!(has(&h, "service_crunch_for_earwig"));
     assert_ne!(f.pid, Some(api));
-    // The flame graph stays open from the call before (remembered).
-    assert!(sv(&mut h).profile_sections() & profile::SECTION_FLAME != 0);
+    // The flame graph stays chosen from the call before (remembered).
+    assert_eq!(sv(&mut h).call_tab(), profile::CallTab::Flame);
     shot(&mut h, "call-profile-03-service-call-flame");
+    // Its Summary names the busy function (the flame graph paints names).
+    sv(&mut h).choose_call_tab(profile::CallTab::Summary);
+    settle(&mut h);
+    assert!(has(&h, "service_crunch_for_earwig"));
 
     // h/l reach it after Timing, and round to Headers.
     sv(&mut h).set_detail_tab(DetailTab::Timing);
@@ -668,18 +682,21 @@ fn the_profile_pane_of_a_python_and_node_call_pictured() {
 
     let mut h = harness(e);
     open(&mut h, |f| f.id == chain.id);
-    // The call path opens under its heading (one click opens it in every
-    // block); what each profiler sees is the blocks' tooltip.
-    h.get_all_by_label("\u{23F5} Call path")
-        .next()
-        .unwrap()
-        .click();
-    settle(&mut h);
+    // Summary: each process's slowest functions under its title, and the
+    // clock Node's times were placed on.
     for want in [
         "api_crunch_for_earwig",
         "node_crunch_for_earwig",
         "Times placed on earwig's clock to within ±",
     ] {
+        assert!(has(&h, want), "{want}");
+    }
+    shot(&mut h, "call-profile-05b-python-and-node-summary");
+    // The Call path sub-tab (one click shows it for every block); what
+    // each profiler sees is the blocks' tooltip.
+    h.get_all_by_label("Call path").next().unwrap().click();
+    settle(&mut h);
+    for want in ["api_crunch_for_earwig", "node_crunch_for_earwig"] {
         assert!(has(&h, want), "{want}");
     }
     assert!(!has(&h, SECRET));
@@ -688,9 +705,7 @@ fn the_profile_pane_of_a_python_and_node_call_pictured() {
     // Node's flame graph (the second block's).
     // The flame graph, as a click on its heading (below the harness's
     // fold, where a click does not land).
-    if sv(&mut h).profile_sections() & profile::SECTION_FLAME == 0 {
-        sv(&mut h).toggle_profile_section(profile::SECTION_FLAME);
-    }
+    sv(&mut h).choose_call_tab(profile::CallTab::Flame);
     settle(&mut h);
     shot(&mut h, "call-profile-07-python-and-node-flame");
 
@@ -703,10 +718,12 @@ fn the_profile_pane_of_a_python_and_node_call_pictured() {
     });
     assert_ne!(f.pid, Some(api));
     assert!(has(&h, "served this call"));
-    assert!(has(&h, "node_crunch_for_earwig"));
-    // Still open (remembered across rows).
-    assert!(sv(&mut h).profile_sections() & profile::SECTION_FLAME != 0);
+    // Still chosen (remembered across rows).
+    assert_eq!(sv(&mut h).call_tab(), profile::CallTab::Flame);
     shot(&mut h, "call-profile-08-node-call-flame");
+    sv(&mut h).choose_call_tab(profile::CallTab::Summary);
+    settle(&mut h);
+    assert!(has(&h, "node_crunch_for_earwig"));
 }
 
 /// Node blocks that cannot show samples say why: the inspector closed,
@@ -725,7 +742,7 @@ fn node_blocks_say_why_they_have_no_samples() {
     // A window that overlapped the call but whose clock was not matched.
     let why = "Node's inspector answered slowly (its clock could be matched to earwig's only \
                to within ±20 ms), so this window's JavaScript samples are not placed on calls \
-               (the Profile tab has its totals)";
+               (the Whole program tab has its totals)";
     let mut unplaced = e.profiles.clone();
     for p in &mut unplaced {
         if p.pid == node_pid {
@@ -789,6 +806,14 @@ fn node_blocks_say_why_they_have_no_samples() {
     assert!(text.contains(profile::NOT_SAMPLED_OFF));
     let mut h = pane(p);
     assert!(has(&h, "Profile the next calls"));
+    // Reported 2026-12-21 (a grey wall of text): profiling off, the state
+    // line and its button say it all. What Node's inspector shows is on
+    // hover, and there are no sub-tabs with nothing in them.
+    assert!(has(&h, profile::SAMPLING_OFF));
+    assert!(!has(&h, profile::NODE_CAN));
+    assert!(!has(&h, profile::NOT_SAMPLED_OFF));
+    assert!(!has(&h, "Busiest functions"));
+    assert!(!has(&h, "How to read this"));
     shot(&mut h, "call-profile-10-node-profiling-off");
 
     // The inspector closed: how to open it, and no button (nothing to

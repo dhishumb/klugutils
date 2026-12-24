@@ -78,6 +78,13 @@ pub enum Action {
     OutboundNext,
     /// Back from an outbound call to the call that made it.
     OutboundBack,
+    /// Remove the selected Traffic row for good (`dd`).
+    RemoveRow,
+    /// Remove every Traffic row for good (`dD`).
+    RemoveAll,
+    /// The Profile pane's next / previous sub-tab (`]` / `[`).
+    NextCallTab,
+    PrevCallTab,
 }
 
 /// What a key did, for the window to say or do.
@@ -261,6 +268,16 @@ pub const TOPICS: &[Topic] = &[
                 "",
             ),
             row(&[("yu", A::CopyUrl, "URL")], "copy the row's URL", ""),
+            row(
+                &[
+                    ("dd", A::RemoveRow, "remove row"),
+                    ("dD", A::RemoveAll, "remove all rows"),
+                ],
+                "Traffic and AWS: remove the selected row / every row for good (their data is let \
+                 go; an export has what is left). Clear only hides rows; Show cleared brings them \
+                 back",
+                "",
+            ),
             said(
                 "click a row",
                 "select it and open its details; again to close",
@@ -277,7 +294,7 @@ pub const TOPICS: &[Topic] = &[
                     ("l", A::NextPane, "next pane"),
                 ],
                 "the details' pane to the left / right: Headers, Payload, Preview, Response, \
-                 Timing, Profile (opens the details when closed)",
+                 Timing, This call (opens the details when closed)",
                 "pane",
             ),
             said(
@@ -306,11 +323,11 @@ pub const TOPICS: &[Topic] = &[
                 "the times earwig saw: waiting for the response, download, total",
             ),
             said(
-                "Profile",
-                "what each process of the app did while the call was in flight, one block per \
-                 process on the call's time axis (with profiling on: Python functions when \
-                 earwig started the program, JavaScript when Node's inspector is open; other \
-                 runtimes say what earwig can see)",
+                "This call",
+                "where the call's time went, in sub-tabs: Summary, Call path, Busiest functions, \
+                 Flame graph, Memory & GC (with profiling on: Python functions when earwig \
+                 started the program, JavaScript when Node's inspector is open; other runtimes \
+                 say why not); read a profile, below",
             ),
             row(
                 &[("yr", A::CopyResponse, "response body")],
@@ -323,32 +340,57 @@ pub const TOPICS: &[Topic] = &[
         name: TOPIC_READ_PROFILE,
         rows: &[
             said(
-                "the sentence",
-                "what the call did, at the top of its Profile pane: its time, the steps (a \
-                 workflow's nodes) that took most, its outbound calls, the process's memory change \
-                 and garbage collection",
+                "This call",
+                "a Traffic row's profile: the call, one sentence of what it did (its time, the \
+                 steps that took most, its outbound calls, the process's memory change) and the \
+                 profiling state on top; sub-tabs below. A call made while profiling was off says \
+                 so in one line, with the button and its outbound calls",
+            ),
+            row(
+                &[
+                    ("[", A::PrevCallTab, "previous sub-tab"),
+                    ("]", A::NextCallTab, "next sub-tab"),
+                ],
+                "the previous / next sub-tab: Summary, Call path, Busiest functions, Flame graph, \
+                 Memory & GC (the one chosen stays for every call; a click chooses one too)",
+                "",
             ),
             said(
-                "Steps, timed exactly",
-                "with profile_step_labels set (node_id, say) on Python 3.12+: each call whose \
-                 locals hold a label when it begins (with step functions: each call of those, \
-                 named by its label), timed at its start and end, in order, nested ones indented, \
-                 each with its share, busy / waiting from samples, the outbound calls it made, the \
-                 process's memory change (\u{2014} when no two readings bracket it), GC and \
-                 whether it raised; the time between steps has rows of its own",
+                "?",
+                "beside the sub-tabs: how to read the one shown (stays open or closed)",
             ),
             said(
-                "step functions",
-                "profile_step_functions (call_node.<locals>.run): the steps are those functions' \
-                 calls, timed from the very first; without it earwig finds a labelled function \
-                 from samples, and its calls before that read \"timed from samples\"",
+                "Summary",
+                "Slowest in your code (your functions by the time each holds itself, the library \
+                 it mostly went to beneath it; a click shows it in Call path), then the steps, \
+                 then the outbound calls",
+            ),
+            said(
+                "your code",
+                "the project's folder, and packages the project names as its own: path, editable \
+                 and workspace dependencies in pyproject.toml / uv.lock, file: and workspace \
+                 packages in package.json (profile_own_packages adds more)",
             ),
             said(
                 "Steps, from samples",
-                "without labels, or Python 3.11 and older, or Node: your own functions under the \
-                 handler in the order they ran, from samples every few milliseconds (the pane says \
-                 how often): a time is samples \u{d7} that interval, and anything shorter can be \
-                 missed",
+                "your own functions under the handler in the order they ran, from samples every \
+                 few milliseconds (the pane says how often): a time is samples \u{d7} that \
+                 interval, and anything shorter can be missed",
+            ),
+            said(
+                "Steps, timed exactly",
+                "on Python 3.12+: a function of yours the call ran more than once with a \
+                 different node_id, step, task, tool, stage or node each time is a step per \
+                 run, named by that value (found from samples, timed exactly from the next call; \
+                 profile_step_labels names other arguments), nested ones indented, with its \
+                 share, busy / waiting, outbound calls, memory change (\u{2014} when no two \
+                 readings bracket it), GC and whether it raised",
+            ),
+            said(
+                "step functions",
+                "profile_step_functions (call_node.<locals>.run): those functions' calls are the \
+                 steps, timed from the very first; without it a labelled function is found from \
+                 samples, and its calls before that read \"timed from samples\"",
             ),
             said(
                 "busy / waiting",
@@ -377,32 +419,34 @@ pub const TOPICS: &[Topic] = &[
                 "",
             ),
             said(
-                "memory, CPU, GC",
-                "the whole process's, read about once a second, before / during / after the call \
-                 (orange on the axis: garbage collections); other calls in flight share them",
-            ),
-            said(
-                "Call path, functions, flame",
-                "closed under their headings until clicked (remembered): who called whom (total = \
-                 with what it called, self = its own code; other threads are other work in the \
-                 process and start folded), the busiest functions, the flame graph",
+                "Call path",
+                "who called whom, busiest first (total = with what it called, self = its own \
+                 code); framework frames fold into one dim line; other threads are other work in \
+                 the process and start folded",
             ),
             row(
                 &[("e", A::ExpandPath, "expand all")],
-                "open every line of the call path / back to the default (a click on an arrow \
-                 opens one)",
+                "Call path: open every line / back to the default (a click on an arrow opens one)",
                 "",
             ),
             row(
                 &[("f", A::FrameworkFrames, "framework frames")],
-                "show the framework's and libraries' frames / fold them into one dim line (mine \
-                 on a folded line makes a package yours: profile_own_packages)",
+                "Call path: show the framework's and libraries' frames / fold them (mine on a \
+                 folded line makes a package yours: profile_own_packages)",
                 "",
             ),
             said(
-                "how to read this",
-                "the pane's short guide; hide closes it (remembered), the link shows it again; a \
-                 heading's tooltip says how its section is read",
+                "Busiest functions",
+                "the functions with the most own time in the process during the call, any thread",
+            ),
+            said(
+                "Flame graph",
+                "the call's samples, a box per function as wide as its share; click a box to zoom",
+            ),
+            said(
+                "Memory & GC",
+                "the whole process's memory and CPU, read about once a second before, during and \
+                 after the call, and its garbage collections; other calls in flight share them",
             ),
         ],
     },
@@ -440,6 +484,10 @@ pub const TOPICS: &[Topic] = &[
                 "next / previous session (the window's tabs)",
                 "",
             ),
+            said(
+                ":close",
+                "close this session's tab, as its x (a program started here stops with it)",
+            ),
         ],
     },
     Topic {
@@ -452,8 +500,28 @@ pub const TOPICS: &[Topic] = &[
                 "watch a running app: its pid, or a name the list shows",
             ),
             said(
-                ":run COMMAND",
-                "start a command under earwig, its output included (as Run)",
+                "Run a command",
+                "start a program in a project folder, set up as a restart would (output, helpers)",
+            ),
+            said(
+                "the folder",
+                "typed (~ works) or \u{23F7}: recent ones, your projects; its last command fills in",
+            ),
+            said(
+                "the environment",
+                "a terminal's: earwig's own from a terminal, else your login shell's (3 s at most)",
+            ),
+            said(
+                ":run [COMMAND]",
+                "the same in this session's folder; alone, its last command, shown: Enter runs it",
+            ),
+            said(
+                "NAME=value COMMAND",
+                "set for that run and remembered with it; a secret's name (TOKEN, *_KEY…): never kept",
+            ),
+            said(
+                "earwig open FOLDER",
+                "the window with that folder in the run box, its last command in; nothing starts",
             ),
         ],
     },
@@ -480,7 +548,7 @@ pub const TOPICS: &[Topic] = &[
             row(
                 &[("p", A::ProfileCalls, "profile calls")],
                 "profile the next calls, or stop: sample window after window so each call made \
-                 meanwhile has its Profile pane (as the pane's button); where it cannot, says why \
+                 meanwhile has its This call pane (as the pane's button); where it cannot, says why \
                  and what would make it work",
                 "",
             ),
@@ -493,7 +561,7 @@ pub const TOPICS: &[Topic] = &[
         rows: &[
             row(
                 &[("xx", A::ToggleBars, "title+tab bars")],
-                "hide / show the title bar and the tab strips (remembered)",
+                "show / hide the title bar and the tab strips (hidden at first; remembered)",
                 "",
             ),
             row(
@@ -534,7 +602,7 @@ pub const TYPED: &[(&str, &str)] = &[
     ("Enter", "in the filter box: open the only app that matches"),
     (
         "Enter",
-        "in the run box: start the command under earwig (as Run)",
+        "in the run box: start the command in the folder above it (as Run)",
     ),
     (
         "Esc",
@@ -543,7 +611,8 @@ pub const TYPED: &[(&str, &str)] = &[
 ];
 
 /// The prefixes and their names on the hint row (`g +go`).
-pub const PREFIXES: &[(char, &str)] = &[('g', "go"), ('y', "copy"), ('x', "window")];
+pub const PREFIXES: &[(char, &str)] =
+    &[('g', "go"), ('y', "copy"), ('x', "window"), ('d', "remove")];
 
 /// The normal-mode hint row, in order: rows by their `word`, then the
 /// prefixes, then the command line and settings. The table decides the
@@ -915,6 +984,10 @@ mod tests {
                 ["y row (as curl)  u URL  r response body  Esc cancel"]
             );
             assert_eq!(rows(Some('x'), w), ["x title+tab bars  Esc cancel"]);
+            assert_eq!(
+                rows(Some('d'), w),
+                ["d remove row  D remove all rows  Esc cancel"]
+            );
         }
         // Every prefix the table has is named, and has a hint.
         for (seq, _) in bindings() {
@@ -930,8 +1003,9 @@ mod tests {
         assert_eq!(
             commands(),
             [
+                "close",
                 "attach ",
-                "run ",
+                "run",
                 "restart",
                 "restart decrypt",
                 "restart inspect",

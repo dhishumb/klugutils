@@ -407,11 +407,30 @@ impl<T: Tabular> TableData<T> {
         gone
     }
 
+    /// Remove the rows with these ids (the user's "remove this row"):
+    /// their memory goes with them, and they are not counted as dropped.
+    /// Returns how many went.
+    pub fn remove(&mut self, ids: &std::collections::HashSet<u64>) -> usize {
+        let n = self.rows.len();
+        self.rows.retain(|r| !ids.contains(&r.row_id()));
+        let gone = n - self.rows.len();
+        if gone > 0 {
+            self.version += 1;
+            self.shed_to = 0;
+            self.bytes = self.rows.iter().map(Self::weight).sum();
+            self.reindex();
+            if self.rows.len() < self.rows.capacity() / 4 {
+                self.rows.shrink_to_fit();
+            }
+        }
+        gone
+    }
+
     pub fn clear(&mut self) {
         self.version += 1;
         self.layout += 1;
-        self.rows.clear();
-        self.index.clear();
+        self.rows = Vec::new();
+        self.index = HashMap::new();
         self.bytes = 0;
         self.shed_to = 0;
     }
