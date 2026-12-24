@@ -76,19 +76,76 @@ fn same_details(a: &ProcessOverview, b: &ProcessOverview) -> bool {
 /// first overview describes the launcher itself.
 const APP_WAIT: Duration = Duration::from_secs(6);
 
-/// The process a launched session is about: `root` itself when it listens
-/// on a TCP port, else the first of its descendants (nearest first) that
-/// does, so `earwig run -- uv run server.py` describes the Python server,
-/// not `uv`. `None` when nothing in the tree listens.
-pub(crate) fn listening_app_pid(root: u32) -> Option<u32> {
+/// The most processes of a launched program's tree kept
+/// ([`Hub::tree`]): a program that starts more is still followed, its
+/// later processes are found by their ancestry instead.
+pub(crate) const MAX_TREE: usize = 512;
+
+/// A launched program's processes: `root` first, then its descendants
+/// (nearest first), at most [`MAX_TREE`].
+fn launched_tree(root: u32) -> Vec<u32> {
     let mut pids = vec![root];
     pids.extend(platform::descendants(root));
-    let listening: std::collections::HashSet<u32> = platform::listen_sockets()
+    pids.truncate(MAX_TREE);
+    pids
+}
+
+/// The process a launched session is about: the first of `tree` (root
+/// first, then its descendants, nearest first) that listens on a TCP
+/// port, so `earwig run -- uv run server.py` describes the Python
+/// server, not `uv`. `None` when nothing in the tree listens.
+///
+/// A Node inspector's port does not count (`inspector_ports`, read only
+/// when more than one process of the tree listens): with the inspector
+/// on, `npm run start` listens itself (its inspector), and the app is
+/// the server under it (found by `earwig drive`'s journey with real
+/// `npm`).
+fn listening_in(tree: &[u32], inspector_ports: impl FnOnce() -> Vec<u16>) -> Option<u32> {
+    let sockets: Vec<_> = platform::listen_sockets()
         .unwrap_or_default()
         .into_iter()
-        .map(|s| s.pid)
+        .filter(|s| tree.contains(&s.pid))
         .collect();
-    pids.into_iter().find(|p| listening.contains(p))
+    let mut pids: Vec<u32> = sockets.iter().map(|s| s.pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    let counted: Vec<u32> = if pids.len() > 1 {
+        let skip = inspector_ports();
+        sockets
+            .iter()
+            .filter(|s| !skip.contains(&s.port))
+            .map(|s| s.pid)
+            .collect()
+    } else {
+        pids
+    };
+    tree.iter()
+        .copied()
+        .find(|p| counted.contains(p))
+        .or_else(|| {
+            tree.iter()
+                .copied()
+                .find(|p| sockets.iter().any(|s| s.pid == *p))
+        })
+}
+
+/// Is `pid` a descendant of `root` (its parent, or its parent's parent,
+/// ...)? Read now, at most 32 generations up.
+fn descends_from(pid: u32, root: u32) -> bool {
+    let mut cur = pid;
+    for _ in 0..32 {
+        let Some(st) = platform::proc_status(cur) else {
+            return false;
+        };
+        if st.ppid == root {
+            return true;
+        }
+        if st.ppid <= 1 || st.ppid == cur {
+            return false;
+        }
+        cur = st.ppid;
+    }
+    false
 }
 
 /// The overview thread: resources every second, the rest every few
@@ -96,7 +153,7 @@ pub(crate) fn listening_app_pid(root: u32) -> Option<u32> {
 /// (and every [`RESEND_EVERY`]).
 ///
 /// For a launched program the overview follows the **app**: the process
-/// in its tree that listens ([`listening_app_pid`]), so a launcher (`uv
+/// in its tree that listens ([`listening_in`]), so a launcher (`uv
 /// run`, `npm start`, a shell) is named and typed after the server it
 /// starts. The first overview waits up to [`APP_WAIT`] for it; when
 /// nothing listens by then, it describes the launched process.
@@ -110,15 +167,22 @@ pub(super) fn start_overview(hub: &Arc<Hub>, include_children: bool, launched: b
         let mut last_sent: Option<(Instant, ProcessOverview)> = None;
         loop {
             if hub.stopping() || hub.exited() || !platform::is_alive(hub.pid) {
+                // Its processes are let go with it.
+                hub.tree.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                hub.app_pid.store(0, Ordering::Relaxed);
                 break;
             }
             let details_due = last_details.is_none_or(|t| t.elapsed() >= DETAILS_EVERY);
             let mut ready = true;
             if launched && details_due {
-                match listening_app_pid(hub.pid) {
+                let tree = launched_tree(hub.pid);
+                let found = listening_in(&tree, || super::profile::inspector_ports(&hub));
+                *hub.tree.lock().unwrap_or_else(|e| e.into_inner()) = tree;
+                match found {
                     Some(p) if p != app && platform::is_alive(p) => {
                         app = p;
                         ins = Inspector::new(app);
+                        hub.app_pid.store(p, Ordering::Relaxed);
                     }
                     Some(_) => {}
                     None => {
@@ -127,6 +191,7 @@ pub(super) fn start_overview(hub: &Arc<Hub>, include_children: bool, launched: b
                         if app != hub.pid && !platform::is_alive(app) {
                             app = hub.pid;
                             ins = Inspector::new(app);
+                            hub.app_pid.store(0, Ordering::Relaxed);
                         }
                         ready = last_sent.is_some() || started.elapsed() >= APP_WAIT;
                     }
@@ -279,6 +344,112 @@ impl Session {
             values,
             self.hub.reveal.load(Ordering::Relaxed),
         ))
+    }
+
+    // ---- Which processes are the session's ----------------------------------
+
+    /// The process the session is about. For a program earwig started
+    /// through a launcher (`uv run server.py`, `npm start`, `sh -c`), the
+    /// process in its tree that listens (the server), once one does; else
+    /// the watched process ([`Session::pid`]).
+    pub fn app_pid(&self) -> u32 {
+        match self.hub.app_pid.load(Ordering::Relaxed) {
+            0 => self.hub.pid,
+            p => p,
+        }
+    }
+
+    /// The processes this session shows, as last read (no process is
+    /// asked now): for a running program earwig started, its process,
+    /// its descendants (read every few seconds) and the processes earwig's
+    /// helpers inside it report from; for a process earwig attached to,
+    /// that process. Empty once it ended, and for recordings and the
+    /// proxy-only session.
+    pub fn member_pids(&self) -> Vec<u32> {
+        let pid = self.hub.pid;
+        if pid == 0 || !self.is_running() || self.hub.demo.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let g = self.hub.lock();
+        if g.recorded.is_some() {
+            return Vec::new();
+        }
+        if !g.info.launched {
+            return vec![pid];
+        }
+        let mut out = self
+            .hub
+            .tree
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if !out.contains(&pid) {
+            out.insert(0, pid);
+        }
+        if let Some(s) = &g.in_process {
+            for p in s.python.pids.iter().chain(&s.traffic.pids) {
+                if !out.contains(p) {
+                    out.push(*p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Does `pid` belong to this running session? The watched process
+    /// itself; for a program earwig started, also any process descended
+    /// from it (`uv run` → Python, `npm start` → node, read now) and any
+    /// process earwig's helpers inside the program report from (a server
+    /// that left its parent), when it started after the program did. A
+    /// window shows such a process in this session rather than attaching
+    /// to it again: earwig started it, so it already reads its output,
+    /// its requests and its Python functions here.
+    pub fn owns(&self, pid: u32) -> bool {
+        let root = self.hub.pid;
+        if pid == 0 || root == 0 || !self.is_running() || self.hub.demo.load(Ordering::Relaxed) {
+            return false;
+        }
+        if pid == root {
+            return true;
+        }
+        let helpers: Vec<u32> = {
+            let g = self.hub.lock();
+            if !g.info.launched || g.recorded.is_some() {
+                return false;
+            }
+            g.in_process
+                .as_ref()
+                .map(|s| {
+                    s.python
+                        .pids
+                        .iter()
+                        .chain(&s.traffic.pids)
+                        .copied()
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if self
+            .hub
+            .tree
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&pid)
+            && platform::is_alive(pid)
+        {
+            return true;
+        }
+        if descends_from(pid, root) {
+            return true;
+        }
+        // A helper's process that is no longer under the program (it
+        // daemonized): the same pid, started after the program did (not
+        // a later process that reused the number).
+        helpers.contains(&pid)
+            && match (platform::proc_status(pid), platform::proc_status(root)) {
+                (Some(p), Some(r)) => p.started_ms >= r.started_ms,
+                _ => false,
+            }
     }
 
     // ---- Unified log -------------------------------------------------------

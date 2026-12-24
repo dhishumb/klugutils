@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::process::Child;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::thread::JoinHandle;
@@ -273,6 +273,14 @@ pub(crate) struct Hub {
     same_call: Mutex<super::samecall::SameCall>,
     /// When [`Hub::sweep`] last ran (ms).
     swept: AtomicU64,
+    /// A launched program's processes as the overview thread last read
+    /// them (the launched process first, then its descendants; at most
+    /// [`super::ux::MAX_TREE`], replaced at each reading): which
+    /// processes belong to the session (`Session::owns`).
+    pub(crate) tree: Mutex<Vec<u32>>,
+    /// The process the overview describes: for a launched launcher (`uv
+    /// run`), the server it started once one listens; 0 until then.
+    pub(crate) app_pid: AtomicU32,
 }
 
 impl Hub {
@@ -350,6 +358,8 @@ impl Hub {
             inproc_tuples: Mutex::new(AgedMap::new(MAX_ADDRS)),
             in_process_on: AtomicBool::new(false),
             same_call: Mutex::new(super::samecall::SameCall::default()),
+            tree: Mutex::new(Vec::new()),
+            app_pid: AtomicU32::new(0),
         }
     }
 

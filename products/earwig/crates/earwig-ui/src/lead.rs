@@ -41,6 +41,12 @@ pub struct Facts<'a> {
     pub reduced: bool,
     pub overview: Option<&'a ProcessOverview>,
     pub in_process: Option<&'a InProcessStatus>,
+    /// Who started the process, when another earwig session did (its
+    /// helpers are inside it, or it descends from earwig; see
+    /// `ProcessOverview::started_by_earwig`), and this session only
+    /// attached to it: `earwig (63651)`, or the tab of the window's own
+    /// session that started it.
+    pub started_by: Option<&'a str>,
 }
 
 /// The label of a gap's button.
@@ -135,6 +141,42 @@ pub fn gaps(f: &Facts) -> Vec<Gap> {
     }
     let traffic = f.in_process.map(|s| &s.traffic);
     let python = f.in_process.map(|s| &s.python);
+    // An earwig started it: what it cannot see here is seen there. Never
+    // "earwig did not start it", and no restart for that reason.
+    if !f.launched
+        && let Some(who) = f.started_by
+    {
+        if f.reduced {
+            out.push(Gap {
+                kind: GapKind::Requests,
+                line: format!(
+                    "{who} started this program with earwig's helpers inside it: its requests \
+                     and responses show in that session."
+                ),
+                action: None,
+            });
+        }
+        if let Some(o) = f.overview
+            && let Some(to) = unreadable_output(o)
+        {
+            out.push(Gap {
+                kind: GapKind::Logs,
+                line: format!("Its output goes to {to}: {who} started it and shows its output."),
+                action: None,
+            });
+        }
+        if f.overview.is_some_and(is_python) && !python.is_some_and(|p| p.active()) {
+            out.push(Gap {
+                kind: GapKind::Code,
+                line: format!(
+                    "{who} started this Python program with earwig's agent: its Python \
+                     functions and memory show in that session."
+                ),
+                action: None,
+            });
+        }
+        return out;
+    }
     // Requests.
     if f.reduced && !traffic.is_some_and(|t| t.active()) {
         if !f.launched {
@@ -381,5 +423,84 @@ mod tests {
             ..f
         };
         assert!(gaps(&f).is_empty());
+    }
+
+    /// The Python server `uv run` started under earwig, as the user's
+    /// window showed it on 2026-12-23 (output to `pipe to earwig
+    /// (63651)`, earwig's helpers in its environment): never "earwig did
+    /// not start this", and no restart offered for that reason.
+    #[test]
+    fn a_process_an_earwig_started_is_never_said_not_started() {
+        use earwig_core::overview::{ProcBrief, RuntimeInfo, StdStream};
+        let mut o = ProcessOverview::default();
+        o.process.pid = 65009;
+        o.process.name = "python3.13".into();
+        let mut earwig = ProcBrief::default();
+        earwig.pid = 63651;
+        earwig.name = "earwig".into();
+        let mut uv = ProcBrief::default();
+        uv.pid = 65006;
+        uv.name = "uv".into();
+        o.process.lineage = vec![uv, earwig.clone()];
+        let mut pipe = StdStream::new(StreamKind::Pipe, None);
+        pipe.peer = Some(earwig);
+        o.process.stdout = pipe.clone();
+        o.process.stderr = pipe;
+        let mut rt = RuntimeInfo::default();
+        rt.kind = RuntimeKind::Python;
+        o.code.runtime = Some(rt);
+        o.env.names = vec![
+            "EARWIG_AGENT_SOCK".into(),
+            "EARWIG_IP_SOCK".into(),
+            "HOME".into(),
+        ];
+        let who = o.started_by_earwig();
+        assert_eq!(who.as_deref(), Some("earwig (63651)"));
+        let f = Facts {
+            live: true,
+            launched: false,
+            reduced: true,
+            overview: Some(&o),
+            in_process: None,
+            started_by: who.as_deref(),
+        };
+        let g = gaps(&f);
+        assert_eq!(g.len(), 3, "{g:?}");
+        for x in &g {
+            assert!(!x.line.contains("did not start"), "{}", x.line);
+            assert_eq!(x.action, None, "no restart: {}", x.line);
+            assert!(x.line.contains("earwig (63651)"), "{}", x.line);
+        }
+        // Only the helpers' names in the environment: still started by
+        // an earwig.
+        o.process.lineage.clear();
+        o.process.stdout = StdStream::default();
+        o.process.stderr = StdStream::default();
+        assert_eq!(o.started_by_earwig().as_deref(), Some("an earwig"));
+        // A process no earwig started keeps the restart.
+        o.env.names = vec!["HOME".into()];
+        assert_eq!(o.started_by_earwig(), None);
+        // Nor does descending from an earwig without its helpers (found
+        // by `earwig drive`: its outside program was told "started with
+        // earwig's agent", untrue): no helpers, no claim.
+        let mut drive = ProcBrief::default();
+        drive.pid = 86916;
+        drive.name = "earwig".into();
+        o.process.lineage = vec![drive];
+        assert_eq!(o.started_by_earwig(), None);
+        let mut pipe = StdStream::new(StreamKind::Pipe, None);
+        pipe.peer = Some(ProcBrief::default());
+        o.process.stdout = pipe;
+        let f = Facts {
+            live: true,
+            launched: false,
+            reduced: true,
+            overview: Some(&o),
+            in_process: None,
+            started_by: None,
+        };
+        let g = gaps(&f);
+        assert!(g.iter().any(|x| x.line.contains("did not start")));
+        assert!(g.iter().all(|x| x.action == Some(SessionAction::Restart)));
     }
 }

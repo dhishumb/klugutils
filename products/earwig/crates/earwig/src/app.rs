@@ -245,12 +245,15 @@ impl EarwigApp {
         match action {
             PickerAction::Open(pids) => {
                 for pid in pids {
-                    if let Some(i) = self
-                        .sessions
-                        .iter()
-                        .position(|s| s.session().pid() == pid && s.is_running())
-                    {
+                    if let Some(i) = self.session_of(pid) {
                         self.active = i;
+                        if self.sessions[i].session().pid() != pid {
+                            let title = self.sessions[i].title().to_string();
+                            self.say(
+                                Said::Note,
+                                format!("pid {pid} runs under {title}, started here: its tab"),
+                            );
+                        }
                         continue;
                     }
                     match Session::attach_with(pid, self.session_options()) {
@@ -276,6 +279,22 @@ impl EarwigApp {
             }
             PickerAction::Launch { folder, command } => self.launch(&folder, &command),
         }
+    }
+
+    /// The running session `pid` belongs to: the one watching it, or the
+    /// one that started the program it is part of (`uv run` started the
+    /// Python server the list shows). Such a process is shown in that
+    /// session: attaching again would only see less of it.
+    fn session_of(&self, pid: u32) -> Option<usize> {
+        let running = |s: &&SessionView| s.is_running() && s.recorded().is_none();
+        self.sessions
+            .iter()
+            .position(|s| running(&s) && s.session().pid() == pid)
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .position(|s| running(&s) && s.session().owns(pid))
+            })
     }
 
     /// "⏵ Processes", while the side panel is hidden.
@@ -501,6 +520,18 @@ impl eframe::App for EarwigApp {
             if let Some(s) = self.sessions.get_mut(self.active) {
                 s.show(ui);
             }
+            // A restart replaced the program in this tab: say so where it
+            // shows with the bars hidden too.
+            let restarted = self
+                .sessions
+                .get_mut(self.active)
+                .and_then(|s| s.take_restarted());
+            if let Some(was) = restarted {
+                self.say(
+                    Said::Good,
+                    format!("{was}: restarted under earwig in this tab"),
+                );
+            }
         });
         match top {
             Some(TopAction::Settings) => self.open_settings(),
@@ -585,6 +616,7 @@ pub fn run(start: Start) -> i32 {
 }
 
 mod conf;
+pub mod drive;
 mod input;
 mod launch;
 mod projects;

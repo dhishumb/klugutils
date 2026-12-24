@@ -1,0 +1,150 @@
+# The owner's journey of 2026-12-23 (0.12.0), in the real window:
+# `scripts/drive-journey.sh` fills in @SHOP@, @UP@ and @PY@ and runs it
+# with `earwig drive`. Every bug reported that day is a step. See
+# docs/TESTING.md, "The pre-release check".
+
+# The window as it starts with no saved choice: bars hidden.
+expect bars=hidden
+geometry
+
+# A program started outside earwig (as a terminal would), and one from
+# the Run box, both through a launcher that starts the server as its
+# child (as `uv run server.py` does).
+# (Paths in full, so the check afterwards finds anything left running.)
+spawn @UP@ '@PY@' @UP@/wrap.py @UP@/server.py
+launch @SHOP@ '@PY@' @SHOP@/wrap.py @SHOP@/server.py
+wait 40 server=0
+wait 30 helpers=0
+wait 10 title-is-server=0
+expect label~ · started here
+shot 01-bars-hidden-says-which-program
+
+# Its Overview: about the server, no "did not start", no restart.
+type 1
+expect view=Overview
+wait 5 nolabel~did not start
+shot 02-launched-overview-no-warning
+
+# The list shows the server marked open; a click (or :attach) shows the
+# launched tab, no second tab.
+wait 20 label~upstream :
+wait 20 marked=0
+click-card shop
+expect sessions=1
+expect message~runs under
+cmd attach {server0}
+expect sessions=1
+shot 03-list-marks-the-server-open
+
+# A program earwig did not start says so; the restart replaces its tab.
+click-card upstream
+expect sessions=2
+expect active=1
+type 1
+wait 10 label~did not start
+click Restart under earwig
+click Stop and restart
+wait 60 launched=1
+expect sessions=2
+expect running-all
+expect message~restarted under earwig in this tab
+wait 40 server=1
+wait 10 title-is-server=1
+wait 20 marked=1
+wait 10 label~upstream :{port1}
+wait 10 nolabel~did not start
+type 1
+expect view=Overview
+shot 04-restarted-in-place
+
+# Session tabs and views by key.
+type K
+expect active=0
+type J
+expect active=1
+type K
+expect active=0
+type gt
+expect view=Traffic
+type gT
+expect view=Overview
+
+# xx: the bars come back; the title bar must not cover the tabs, and a
+# real click on a tab must reach the window's drawing.
+type xx
+expect bars=shown
+sleep 1.5
+geometry
+hit-tab 0
+hit-tab 1
+click-tab 1
+expect active=1
+click-tab 0
+expect active=0
+click~ Logs (
+expect view=Logs
+click~ Traffic (
+expect view=Traffic
+shot 05-bars-shown
+
+# A surface open never eats input unseen: the restart dialog is in front
+# (it holds a tab click), Esc closes it; the help likewise; then the
+# tabs act again.
+click-tab 1
+expect active=1
+# (It runs under earwig already: the dialog says it cannot restart it.)
+cmd restart
+wait 5 dialog=open
+expect label~Cannot restart it
+click-tab 0
+expect active=1
+shot 05b-restart-dialog-in-front
+key Escape
+wait 3 dialog=closed
+click-tab 0
+expect active=0
+type ?
+wait 3 help=open
+key Escape
+wait 3 help=closed
+type :
+wait 3 cmdline=open
+key Escape
+wait 3 cmdline=closed
+type J
+expect active=1
+click-tab 0
+expect active=0
+click~ Traffic (
+expect view=Traffic
+
+# p, calls: a profiled call through the launcher, no restart.
+type p
+expect message~profiling the next calls
+sleep 1
+call 0 /order
+call 0 /order
+call 0 /order
+wait 20 profiled=0
+
+# The row, its This call pane, its sub-tabs by click and by ] and [.
+type gg
+key Enter
+type lllll
+expect pane=Profile
+click Call path
+expect calltab=Path
+type ]
+expect calltab=Functions
+type [
+expect calltab=Path
+shot 06-this-call
+
+# dd, dD, then q twice (programs started here stop with the window).
+type dd
+type dD
+expect rows=0:0
+key Escape
+type q
+expect message~q again to quit
+type q

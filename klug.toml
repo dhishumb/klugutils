@@ -268,7 +268,7 @@ requires = { kludge = ">=8.3.1", issei = ">=3.1.0" }
 # Developed here from the start: imported 2026-12-19 with `git subtree add`
 # from its own folder (master at 48362b7, history kept); there is no remote.
 upstream = "none: developed in products/earwig"
-tag = "v0.12.0"
+tag = "v0.12.1"
 # scripts/install.sh builds, signs (SIGN_IDENTITY; the interposer library
 # inside it too) and installs ~/.local/bin/earwig, one file. No daemon of its
 # own, no LaunchAgent, no Keychain item, no macOS privacy grant. The

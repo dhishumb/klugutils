@@ -493,11 +493,14 @@ pub const TOPICS: &[Topic] = &[
     Topic {
         name: TOPIC_APPS,
         rows: &[
-            said("click", "open the app's session"),
+            said(
+                "click",
+                "open the app's session; one started here (or by its launcher, uv run…): its tab",
+            ),
             said(SELECT_CLICK, "select without opening (Open N opens them)"),
             said(
                 ":attach PID|NAME",
-                "watch a running app: its pid, or a name the list shows",
+                "watch a running app: its pid, or a name the list shows (started here: its tab)",
             ),
             said(
                 "Run a command",
@@ -530,7 +533,7 @@ pub const TOPICS: &[Topic] = &[
         rows: &[
             said(
                 ":restart",
-                "restart the program under earwig (shows the plan and asks first)",
+                "restart the program under earwig in this tab (shows the plan and asks first)",
             ),
             said(":restart decrypt", "the same, with HTTPS decryption"),
             said(

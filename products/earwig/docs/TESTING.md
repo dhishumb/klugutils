@@ -181,6 +181,90 @@ waits at most two minutes to be killed), `=fail` one that fails as a
 window with no display does. Each scenario kills the stand-in by its
 exact pid.
 
+## The owner's journey (headless, in the suite)
+
+`crates/earwig/tests/journey.rs` walks the window the way the owner did
+on 2026-12-23 with 0.12.0, and every bug reported that day is a step
+with an assertion after it: a scratch project started from the Run box
+through a launcher that starts the listening server as its child (as
+`uv run server.py` does); the bottom row naming the server with the bars
+hidden; its Overview without "did not start" or a Restart button; the
+list marking the server open; a click on it (and `:attach PID`) showing
+the launched tab, not a second one; a program started outside earwig
+told "did not start", restarted under earwig and replaced in its tab
+(no ended tab); `J`/`K` and `gt`/`gT`; `xx`, then clicks on session and
+view tabs; `p` and calls profiled with the server's pid; a row opened,
+This call's sub-tabs by click and by `[`/`]`; `dd`/`dD`; `q` twice. A
+second test clicks tabs and views after `xx` with export, demo and ended
+sessions present, and with the Export box holding the keyboard. A third
+(`no_surface_eats_input_unseen`) opens every surface the window has (the
+restart plan, the restart refused or failed after its target died, the
+enable-capture dialog, Settings, the help, the command line, `:` and `?`
+over the restart plan, the list's filter box, a row's details, `q`'s
+question) and checks a tab click, `J` and `gt` either act or the surface
+is shown and Esc closes it, then that the tabs act again; also a restart
+that lands while another tab is shown. Real launchers:
+`uv_run_is_its_server` (`uv run server.py`, offline, with its own cache;
+skipped without uv), `sh_c_is_its_server` and
+`npm_run_and_npx_are_their_server` (skipped without node and npm): the
+server under the launcher is the tab's, marked open, a click on it shows
+that tab, no "did not start"; through uv, `p` profiles its calls.
+`EARWIG_JOURNEY_PICTURES=DIR` sets where its pictures go (default
+`target/journey`). It needs Python 3.12 or later (`EARWIG_TEST_PYTHON`)
+and skips without one.
+
+## The pre-release check: the journey in the real window
+
+The headless harness feeds egui directly; it cannot see what AppKit,
+winit or the GPU surface do to a real window (a title bar over the tabs,
+a drawing that does not fit its view). Before a release, run the same
+journey in the real window:
+
+```sh
+scripts/drive-journey.sh                       # builds target/debug/earwig
+scripts/drive-journey.sh target/release/earwig /tmp/earwig-drive-out
+```
+
+It makes a scratch folder (state, `KLUG_HOME`, `ZDOTDIR`, two Python
+projects with a launcher and a server on ports the system picks: never
+8000, 5005 or 5006) and runs `earwig drive scripts/drive/journey.drive`
+there; then, when `uv` is installed, `scripts/drive/uv.drive` in a second
+window with fresh state (`uv run server.py`, offline, a uv cache in the
+scratch folder; pictures in `OUT/uv`). `earwig drive SCRIPT --out DIR`
+(hidden from `--help`) is the real
+window, with eframe's own event loop and GPU drawing, driven by a
+script:
+
+- It refuses to run without `KLUG_SCRATCH=1` and a scratch
+  `EARWIG_STATE_DIR` (not earwig's own folder): it starts programs and
+  writes settings.
+- Input goes into the window's own event queue (`raw_input_hook`):
+  pointer moves, presses and releases at a widget's place, keys and
+  typed text. No synthetic OS input, so no Accessibility or Screen
+  Recording permission. The window opens without activating the app, so
+  the keyboard stays with the app in front (a real pointer moved over
+  the window during the run does reach it, as any window).
+- Widgets are found by the labels egui gives them (its AccessKit tree,
+  read in an output hook), as the headless tests find them.
+- Pictures are the window's own frames (egui's screenshot command)
+  written as PNG; nothing reads the screen.
+- On macOS, `hit-tab N` asks AppKit which view a real click at session
+  tab N would reach (`hitTest:` on the window's frame view), and
+  `geometry` compares egui's drawing size with its view's and checks the
+  title bar does not cover the drawing while the bars are shown. These
+  are what injected input cannot tell.
+- Every step is a PASS or FAIL line (with its time) in `DIR/drive.log`
+  and on stderr. The first FAIL takes a picture (`FAIL-line-N.png`) and
+  ends the run. The window then closes, which stops every program it
+  started; programs the script spawned itself are ended with their
+  whole job. Exit code 0 only when every step passed; the script also
+  fails when anything it started is still running afterwards.
+
+The step and condition list is at the top of `crates/earwig/src/app/drive.rs`.
+A new reported window bug gets a step in `journey.drive` as well as in
+`journey.rs`. A run takes about a minute; check the pictures, then
+`DIR` can go.
+
 ## The screenshot tours
 
 Two tests drive the real app shell (`app.rs`) and its widgets headlessly

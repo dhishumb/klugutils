@@ -442,6 +442,29 @@ impl EarwigApp {
         }
     }
 
+    /// Which program the window shows, for the bottom row while the bars
+    /// are hidden: `apiserver (65009) · started here · Traffic · 2/3`
+    /// (`ended` once it stopped; the count when there are several tabs).
+    pub(crate) fn place(&self) -> String {
+        let Some(s) = self.sessions.get(self.active) else {
+            return "earwig".to_string();
+        };
+        let mut out = s.title().to_string();
+        if s.recorded().is_some() {
+            out.push_str(" · recorded");
+        } else if !s.is_running() {
+            out.push_str(" · ended");
+        } else if s.session().info().launched {
+            out.push_str(" · started here");
+        }
+        out.push_str(" · ");
+        out.push_str(s.tab_name());
+        if self.sessions.len() > 1 {
+            out.push_str(&format!(" · {}/{}", self.active + 1, self.sessions.len()));
+        }
+        out
+    }
+
     /// The bottom row: the command line when open, else the hint (with a
     /// message, or where you are when the bars are hidden).
     pub(crate) fn bottom_row(&mut self, ui: &mut Ui) {
@@ -462,11 +485,9 @@ impl EarwigApp {
         ui.horizontal(|ui| {
             // The tab strips are hidden: where you are, always.
             if self.conf.cfg.hide_bars {
-                let place = match self.sessions.get(self.active) {
-                    Some(s) => format!("{} · {}", s.title(), s.tab_name()),
-                    None => "earwig".to_string(),
-                };
-                ui.label(RichText::new(place).monospace().small().strong());
+                let place = self.place();
+                ui.label(RichText::new(place).monospace().small().strong())
+                    .on_hover_text("the session shown (J and K change it), and its view");
                 ui.add_space(8.0);
             }
             pages = earwig_ui::hint::hint_row(ui, self.keys.pending(), self.hint_page, left);

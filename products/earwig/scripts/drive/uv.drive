@@ -1,0 +1,43 @@
+# The owner's real case in the real window: `uv run server.py` from the
+# Run box (`scripts/drive-journey.sh` runs it when uv is installed, after
+# journey.drive; it fills in @UVSHOP@, @SCRATCH@, @PY@ and @UV@).
+# Offline, with the scratch Python and a uv cache of its own.
+
+expect bars=hidden
+launch @UVSHOP@ UV_OFFLINE=1 UV_NO_PROGRESS=1 UV_CACHE_DIR=@SCRATCH@/uv-cache UV_PYTHON='@PY@' '@UV@' run @UVSHOP@/server.py
+wait 60 server=0
+wait 30 helpers=0
+wait 10 title-is-server=0
+expect label~ · started here
+type 1
+expect view=Overview
+wait 5 nolabel~did not start
+wait 20 label~uvshop :{port0}
+wait 20 marked=0
+click-card uvshop
+expect sessions=1
+expect message~runs under
+cmd attach {server0}
+expect sessions=1
+shot uv-01-overview-and-list
+
+# p through uv: the server's calls, no restart.
+type p
+expect message~profiling the next calls
+sleep 1
+call 0 /order
+call 0 /order
+call 0 /order
+wait 20 profiled=0
+type gt
+expect view=Traffic
+type gg
+key Enter
+type lllll
+expect pane=Profile
+shot uv-02-this-call
+
+key Escape
+type q
+expect message~q again to quit
+type q

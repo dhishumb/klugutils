@@ -41,6 +41,38 @@ pub struct ProcessOverview {
     pub env: EnvSection,
 }
 
+impl ProcessOverview {
+    /// The earwig that started this process with its helpers inside (it
+    /// runs under `earwig run`, the window's run box or a restart):
+    /// earwig's in-process helpers are named in its environment
+    /// (`EARWIG_IP_SOCK`, `EARWIG_AGENT_SOCK`). Its label (`earwig
+    /// (63651)`, the reader of its output or an ancestor), or `an earwig`
+    /// when which one is not found. Decided from these facts only, so
+    /// "earwig did not start it" is never said of a process an earwig
+    /// started, and "started it with earwig's helpers" never of one that
+    /// merely descends from an earwig (`earwig drive`'s outside program,
+    /// a terminal opened from one).
+    pub fn started_by_earwig(&self) -> Option<String> {
+        let helpers = [crate::inproc::ENV_SOCKET, crate::inproc::ENV_AGENT];
+        if !self.env.names.iter().any(|n| helpers.contains(&n.as_str())) {
+            return None;
+        }
+        let is_earwig = |b: &ProcBrief| {
+            let exe = b.executable.as_deref().unwrap_or("");
+            b.name == "earwig" || exe.rsplit('/').next() == Some("earwig")
+        };
+        let found = self
+            .process
+            .stdout
+            .peer
+            .iter()
+            .chain(self.process.stderr.peer.iter())
+            .chain(self.process.lineage.iter())
+            .find(|b| is_earwig(b));
+        Some(found.map_or_else(|| "an earwig".to_string(), ProcBrief::label))
+    }
+}
+
 /// The process itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

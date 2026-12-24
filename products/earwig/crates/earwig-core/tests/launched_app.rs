@@ -123,3 +123,78 @@ fn a_launcher_is_named_after_the_server_it_starts() {
     }
     assert!(!earwig_core::platform::is_alive(o.process.pid));
 }
+
+/// The server a launched launcher starts belongs to the launched session
+/// (reported 2026-12-23: "it says restart under earwig but never does":
+/// the window opened the Python child of `uv run` as a process earwig had
+/// not started). `owns` says so from the process tree, `app_pid` is the
+/// server, `member_pids` lists it; a session attached to the server owns
+/// only the server, and nothing is owned once the program stopped.
+#[test]
+fn a_launchers_server_belongs_to_the_launched_session() {
+    let Some(py) = python() else {
+        eprintln!("skipped: no python3");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("earwig-owned-{}", std::process::id()));
+    let _t = Tmp(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let server = format!(
+        "import socketserver, http.server; socketserver.TCPServer(('127.0.0.1', {port}), http.server.SimpleHTTPRequestHandler).serve_forever()"
+    );
+    // A launcher that stays the parent and waits, as `uv run` does.
+    std::fs::write(
+        dir.join("wrap.py"),
+        "import subprocess, sys\nsys.exit(subprocess.call([sys.executable, '-c', sys.argv[1]]))\n",
+    )
+    .unwrap();
+    let wrap = dir.join("wrap.py");
+    let s = Session::launch_with(
+        &[py.as_str(), wrap.to_str().unwrap(), server.as_str()],
+        SessionOptions {
+            in_process: InProcessOptions::OFF,
+            capture: false,
+            ..SessionOptions::default()
+        },
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(30);
+    while s.app_pid() == s.pid() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let server_pid = s.app_pid();
+    assert_ne!(
+        server_pid,
+        s.pid(),
+        "the session follows the listening child"
+    );
+    let parent = earwig_core::platform::proc_status(server_pid).unwrap().ppid;
+    assert_eq!(parent, s.pid(), "the server is the launcher's child");
+    assert!(s.owns(s.pid()));
+    assert!(s.owns(server_pid), "the launcher's child is the session's");
+    assert!(s.member_pids().contains(&server_pid));
+    assert!(
+        !s.owns(std::process::id()),
+        "not the process that started it"
+    );
+    assert!(!s.owns(1));
+    // Attached to the server: only the server.
+    let a = Session::attach(server_pid).unwrap();
+    assert!(a.owns(server_pid));
+    assert!(!a.owns(s.pid()));
+    assert_eq!(a.member_pids(), vec![server_pid]);
+    a.stop();
+    s.stop();
+    let until = Instant::now() + Duration::from_secs(5);
+    while earwig_core::platform::is_alive(server_pid) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!earwig_core::platform::is_alive(server_pid));
+    assert!(!s.owns(server_pid), "an ended session owns nothing");
+    assert!(s.member_pids().is_empty());
+}

@@ -169,6 +169,12 @@ fn python_heap(hub: &Hub, agents: &AgentServer, guard: &ToolGuard, one_off: bool
 
 /// Inspector ports node printed to the session's logs.
 fn hint_ports(hub: &Hub) -> Vec<u16> {
+    inspector_ports(hub)
+}
+
+/// The Node inspector ports printed to the session's logs (not the app's
+/// own ports: the overview skips them when it looks for the app).
+pub(super) fn inspector_ports(hub: &Hub) -> Vec<u16> {
     let g = hub.lock();
     let lines: Vec<String> = g
         .logs

@@ -921,6 +921,8 @@ by days.
 | removed flow ids (`Hub::forgotten`, `dd` / `dD`) | 50 000 (`FORGOTTEN`) | yes: a day after the last removal |
 | own packages found from the project's manifests (`SessionView::found_own`) | one project root, 200 names (`own_deps::MAX_NAMES`) | with the window; worked out again when the root changes |
 | Python agent: functions found as steps (`_auto_steps`, `timed["pending"]`, in the app's process) | `MAX_STEP_CODES` each | the app's process: dropped with the exact timing state |
+| a launched program's processes (`Hub::tree`: which processes belong to the session, so a launcher's server is its own) | 512 pids (`ux::MAX_TREE`; later ones are found by their ancestry) | replaced at each overview reading (every few seconds), emptied when the program ends |
+| processes the interposer said hello from (`InProcessStatus.traffic.pids`) | 64 (`MAX_HELLO_PIDS`, the newest kept) | with the session |
 | reverse DNS (`dns.rs`) | 8 192 names | yes |
 | tracker process names / DNS answers (`session/conns.rs`) | 4 096 / 8 192 | yes |
 | capture DNS names (`capture/mod.rs`) | 8 192 | yes |

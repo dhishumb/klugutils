@@ -236,6 +236,16 @@ enum Cmd {
         #[arg(short = 'f', long)]
         foreground: bool,
     },
+    /// Release checks only: the real window driven by SCRIPT (scratch
+    /// state only: KLUG_SCRATCH=1 and a scratch EARWIG_STATE_DIR). See
+    /// docs/TESTING.md.
+    #[command(hide = true)]
+    Drive {
+        script: std::path::PathBuf,
+        /// Where the pictures and drive.log go.
+        #[arg(long, value_name = "DIR")]
+        out: std::path::PathBuf,
+    },
     /// Processes listening on local TCP ports.
     List,
     /// What can be observed on this machine (full or reduced mode), and
@@ -521,6 +531,8 @@ fn main() {
                 1
             }
         },
+        // In this terminal, never detached: its exit code is the result.
+        Some(Cmd::Drive { script, out }) => app::drive::run(&script, &out),
         Some(Cmd::Aws { file, top }) => cli::aws_summary(&file, top, cli.json),
         Some(Cmd::List) => cli::list(cli.json),
         Some(Cmd::Caps) => cli::caps(cli.json),

@@ -733,6 +733,13 @@ pub struct SessionView {
     /// The open Traffic row's panes (Headers, Payload, ...): built for
     /// that row only, let go when it closes.
     detail: crate::detail::FlowDetail,
+    /// An earwig started the process this session attached to (from its
+    /// overview: `earwig (63651)`): the Overview says so instead of
+    /// "earwig did not start it".
+    started_by: Option<String>,
+    /// A restart replaced this session's program since the window last
+    /// asked: the new title ([`SessionView::take_restarted`]).
+    restarted: Option<String>,
 }
 
 /// Which table a tab shows, for the keys.
@@ -845,6 +852,8 @@ impl SessionView {
             bars_hidden: false,
             relative_time: false,
             detail: crate::detail::FlowDetail::default(),
+            started_by: None,
+            restarted: None,
         };
         if v.recorded.is_some() {
             v.set_recorded();
@@ -1833,8 +1842,12 @@ impl SessionView {
         let pkg = matches!(self.naming, earwig_core::ProjectNaming::Package)
             .then_some(self.app_package.as_deref())
             .flatten();
+        // The pid of the process the tab is about: for a program earwig
+        // started through a launcher (`uv run`), the server it started
+        // (the one the listener list shows), not the launcher.
+        let pid = self.seen_app.as_ref().map_or(self.session.pid(), |a| a.1);
         if let Some(name) = pkg.or(self.app_title.as_deref()) {
-            self.title = format!("{name} ({})", self.session.pid());
+            self.title = format!("{name} ({pid})");
             return;
         }
         if let Some((name, pid, project)) = &self.seen_app {
@@ -1944,6 +1957,9 @@ impl SessionView {
                     // run`), or a launcher started the server (`uv run`):
                     // the tab follows the app the overview describes.
                     let launched_app = o.process.pid != self.session.pid();
+                    if !self.session.info().launched {
+                        self.started_by = o.started_by_earwig();
+                    }
                     let project = o
                         .code
                         .project
@@ -2199,6 +2215,9 @@ impl SessionView {
         let naming = self.naming;
         let (bars_hidden, relative_time) = (self.bars_hidden, self.relative_time);
         let secs = self.profile.default_secs();
+        // What the tab showed: the new program's own pid is not known
+        // yet (a launcher's server starts after it).
+        let was = std::mem::take(&mut self.title);
         *self = SessionView::new(s);
         self.admin = admin;
         self.restart_opts = opts;
@@ -2211,6 +2230,13 @@ impl SessionView {
         if let Some(t) = app_title {
             self.set_app_title(&t);
         }
+        self.restarted = Some(was);
+    }
+
+    /// A restart replaced this session's program (in place, in the same
+    /// tab) since the last call: the tab's title before it.
+    pub fn take_restarted(&mut self) -> Option<String> {
+        self.restarted.take()
     }
 
     fn logs_tab(&mut self, ui: &mut Ui, info: &earwig_core::SessionInfo, live: bool) {
@@ -2291,6 +2317,7 @@ impl SessionView {
             reduced: self.mode == Mode::Reduced,
             overview,
             in_process: self.in_process.as_ref(),
+            started_by: self.started_by.as_deref(),
         }
     }
 

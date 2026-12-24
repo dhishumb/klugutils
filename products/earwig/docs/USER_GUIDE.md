@@ -132,6 +132,16 @@ connected to an app. Both decide what shows up.
 **Launched** means earwig started it (`earwig run`, "Run a command",
 restart under earwig).
 
+A launched program is often a launcher (`uv run`, `poetry run`,
+`npm run`, `npx`, `sh -c`, `make`, `cargo run`) whose child is the real
+server. earwig follows the child: the tab, its title and the Overview are
+about the process that listens, and the list shows that process marked
+open. Clicking it (or `:attach` with its pid) shows the tab that started
+it rather than opening a second one, and its Overview never says "earwig
+did not start" it. That is decided from facts (the process is in the
+tree earwig started, or earwig's helpers are inside it), not from its pid
+differing from the launcher's.
+
 | You want | Attached, reduced | Launched, reduced | Full mode adds |
 | --- | --- | --- | --- |
 | Connections (remote host, port, bytes) | yes, polled every 500 ms | yes | connections shorter than the poll interval; names from DNS, TLS SNI and `Host` |
@@ -260,8 +270,8 @@ runs, Esc leaves.
 | `:settings`, `:help` | open Settings, the help |
 | `:run COMMAND` | start a command in this session's project folder (else the run box's folder), as **Run** does |
 | `:run` | show the last command run in that folder in the command line; Enter runs it |
-| `:attach PID` or `:attach NAME` | watch a running app: its pid, or a name the list shows (part of it will do; when several match, earwig lists them) |
-| `:restart` | restart the program under earwig (shows the plan and asks first) |
+| `:attach PID` or `:attach NAME` | watch a running app: its pid, or a name the list shows (part of it will do; when several match, earwig lists them); a program started here, or its launcher's child, shows its tab |
+| `:restart` | restart the program under earwig in this tab (shows the plan and asks first) |
 | `:restart decrypt` | the same, with HTTPS decryption |
 | `:restart inspect` | the same, with Node's inspector open in every node process (`--inspect=127.0.0.1:0` in `NODE_OPTIONS`, for this program only), so its JavaScript can be profiled per call |
 | `:proxy on`, `:proxy off` | "HTTPS proxy for my shells" |
@@ -282,7 +292,10 @@ then closes it. `earwig keys` prints the same table in a terminal.
 **The window starts with the bars hidden** (since 0.12): no title bar
 (as Ermine does: the window keeps its size and stays a normal window), no
 top strip and no session or view tabs. The hint row starts with the
-session and view (`orders-api (81189) · Traffic`) and ends with
+program the window shows and the view (`orders-api (81189) · started
+here · Traffic`, with `· 2/3` when there are several sessions; `started
+here`, `ended` or `recorded` when so; the pid is the server's, not its
+launcher's) and ends with
 `x +window` and `? keys`. **`xx`** shows the bars, and again hides them;
 the choice is the `hide_bars` setting, and a value you set is kept.
 With the bars hidden everything is still a key or a command away:
@@ -521,8 +534,11 @@ process, so its calls cannot be profiled one by one. The pane says so in
 one line, and `p` says the same instead of starting anything. Its button
 **Restart under earwig** (`:restart`; **Restart under earwig with
 Node's inspector**, `:restart inspect`, when the app runs node) shows
-the plan, asks, and starts the app again the same way under earwig; then
-`p`. A sample is a code location (function, module, `file:line`): never
+the plan, asks, and starts the app again the same way under earwig, in
+the same tab (no ended tab is left behind; the bottom row says
+"... restarted under earwig in this tab"); then `p`. Through a launcher
+(`uv run server.py`) the tab follows the server, and `p` profiles the
+server's calls with no further restart. A sample is a code location (function, module, `file:line`): never
 an argument or a value, so a secret in a request does not reach a
 profile. The one exception is a step's label, above: a string or number
 from an argument with one of those names, in your own code, cut at 80
@@ -1479,6 +1495,10 @@ natively. The Whole program tab says so and offers **Restart under earwig**.
 Traffic, Logs and Profile each say in one line why something is missing
 and offer the fix, usually **Restart under earwig**. Traffic also offers
 Enable full capture and the tap. The Overview leads with the same lines.
+A process another earwig started with its helpers inside (one window's
+server opened from a second window, say) is never told "earwig did not
+start it": the lines say which earwig did, and that its data shows in
+that earwig's session, with no restart offered.
 
 ### What `earwig caps` says
 

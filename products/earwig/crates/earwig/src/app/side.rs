@@ -202,14 +202,23 @@ impl EarwigApp {
 
     pub(crate) fn side_panel(&mut self, ui: &mut Ui) {
         // Running sessions are marked in the list, in their tab dot's
-        // colour; a click shows them.
+        // colour; a click shows them. A program started here is marked on
+        // every process of it (`uv run` and the Python server it started).
         let visuals = ui.visuals().clone();
-        self.picker.set_open_sessions(
-            self.sessions
-                .iter()
-                .filter(|s| s.is_running() && s.session().pid() != 0)
-                .map(|s| (s.session().pid(), Some(s.state_tone().0.color(&visuals)))),
-        );
+        let open: Vec<(u32, Option<egui::Color32>)> = self
+            .sessions
+            .iter()
+            .filter(|s| s.is_running() && s.session().pid() != 0)
+            .flat_map(|s| {
+                let c = Some(s.state_tone().0.color(&visuals));
+                let mut pids = s.session().member_pids();
+                if pids.is_empty() {
+                    pids.push(s.session().pid());
+                }
+                pids.into_iter().map(move |p| (p, c))
+            })
+            .collect();
+        self.picker.set_open_sessions(open);
         self.shells.tick(&self.sessions, ui.ctx());
         egui::Panel::bottom("side-tools")
             .resizable(false)

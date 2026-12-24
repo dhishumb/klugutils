@@ -208,7 +208,12 @@ impl Sink for HubSink {
         };
         self.late.update(|s| {
             let t = &mut s.traffic;
+            // Bounded: a program that forks a process per request
+            // keeps the newest.
             if !t.pids.contains(&pid) {
+                if t.pids.len() >= MAX_HELLO_PIDS {
+                    t.pids.remove(0);
+                }
                 t.pids.push(pid);
             }
             t.state = ProbeState::Active;
@@ -243,6 +248,10 @@ impl Sink for HubSink {
         )
     }
 }
+
+/// The processes the interposer said hello from that are remembered
+/// (the newest).
+const MAX_HELLO_PIDS: usize = 64;
 
 /// The helpers set up for one launch, before the program starts.
 pub(crate) struct Launch {
@@ -771,5 +780,22 @@ mod tests {
         assert_eq!(rows.len(), 1, "one call, one row: {rows:#?}");
         assert_eq!(rows[0].direction, inbound);
         assert_eq!(rows[0].peer_pid, Some(CLIENT_PID));
+    }
+
+    /// The processes the interposer said hello from (they make a
+    /// launcher's child part of the session) are bounded: a program
+    /// that forks one per request keeps the newest.
+    #[test]
+    fn hello_pids_are_bounded_newest_kept() {
+        let (_hub, _tracker, sink) = setup();
+        let n = MAX_HELLO_PIDS as u32 + 10;
+        for pid in 1..=n {
+            sink.hello(pid, 1, "/usr/bin/python3");
+        }
+        sink.hello(n, 1, "/usr/bin/python3");
+        let pids = lock(&sink.late.status).traffic.pids.clone();
+        assert_eq!(pids.len(), MAX_HELLO_PIDS);
+        assert_eq!(pids.first(), Some(&11));
+        assert_eq!(pids.last(), Some(&n));
     }
 }

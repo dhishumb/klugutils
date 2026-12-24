@@ -76,6 +76,46 @@ impl Sync {
     }
 }
 
+/// The window's drawing against its content area, as AppKit has them
+/// (`earwig drive`'s `geometry` step).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Geometry {
+    /// The drawing view's size, in points.
+    pub view_w: f64,
+    pub view_h: f64,
+    /// How much of the view's top a title bar covers (0 when the bar is
+    /// above the view, or hidden).
+    pub covered_top: f64,
+}
+
+/// What AppKit would send a real click at `p` (egui points, from the
+/// drawing's top left) to: whether it is the drawing view (or inside
+/// it), and its class. `None` without an AppKit window (headless, Linux).
+pub(crate) fn hit(frame: &eframe::Frame, p: egui::Pos2) -> Option<(bool, String)> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::hit(frame, p)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (frame, p);
+        None
+    }
+}
+
+/// The drawing view's size and how much of it a title bar covers.
+pub(crate) fn geometry(frame: &eframe::Frame) -> Option<Geometry> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::geometry(frame)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = frame;
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 mod macos {
     use objc2::rc::Retained;
@@ -85,9 +125,10 @@ mod macos {
     };
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-    use super::TitleBar;
+    use super::{Geometry, TitleBar};
 
-    fn ns_window(frame: &eframe::Frame) -> Option<Retained<NSWindow>> {
+    /// eframe's drawing view.
+    fn ns_view(frame: &eframe::Frame) -> Option<Retained<NSView>> {
         let handle = frame.window_handle().ok()?;
         let RawWindowHandle::AppKit(h) = handle.as_raw() else {
             return None;
@@ -95,7 +136,52 @@ mod macos {
         let view: *mut NSView = h.ns_view.as_ptr().cast();
         // SAFETY: the handle is eframe's live content view, used on the
         // main thread during the frame.
-        unsafe { view.as_ref() }?.window()
+        unsafe { Retained::retain(view) }
+    }
+
+    fn ns_window(frame: &eframe::Frame) -> Option<Retained<NSWindow>> {
+        ns_view(frame)?.window()
+    }
+
+    pub(super) fn geometry(frame: &eframe::Frame) -> Option<Geometry> {
+        let view = ns_view(frame)?;
+        let w = view.window()?;
+        let b = view.bounds();
+        // The view's frame in the window, against the part of the window
+        // no title bar covers.
+        let in_window = view.convertRect_toView(b, None);
+        let layout = w.contentLayoutRect();
+        let view_top = in_window.origin.y + in_window.size.height;
+        let layout_top = layout.origin.y + layout.size.height;
+        Some(Geometry {
+            view_w: b.size.width,
+            view_h: b.size.height,
+            covered_top: (view_top - layout_top).max(0.0),
+        })
+    }
+
+    pub(super) fn hit(frame: &eframe::Frame, p: egui::Pos2) -> Option<(bool, String)> {
+        let view = ns_view(frame)?;
+        let w = view.window()?;
+        let b = view.bounds();
+        let y = if view.isFlipped() {
+            f64::from(p.y)
+        } else {
+            b.size.height - f64::from(p.y)
+        };
+        let in_window =
+            view.convertPoint_toView(objc2_foundation::NSPoint::new(f64::from(p.x), y), None);
+        // The window's top view (the frame view, title bar included):
+        // its superview is none, so the point is in window coordinates.
+        let content = w.contentView()?;
+        // SAFETY: retained views, read on the main thread.
+        let top = unsafe { content.superview() }.unwrap_or(content);
+        let Some(got) = top.hitTest(in_window) else {
+            return Some((false, "nothing".into()));
+        };
+        let name = got.class().name().to_string_lossy().into_owned();
+        let ours = got.isDescendantOf(&view);
+        Some((ours, name))
     }
 
     /// The traffic lights and the view that holds them and the title

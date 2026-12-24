@@ -10,6 +10,21 @@ are only added; anything else bumps it and is called out here.
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-23
+
+### Added
+
+- **`earwig drive SCRIPT --out DIR`** (hidden; release checks only, refused without `KLUG_SCRATCH=1` and a scratch `EARWIG_STATE_DIR`): the real window driven by a script. Input goes into the window's own event queue (no synthetic OS input, no Accessibility or Screen Recording permission, the app not activated), widgets are found by their labels, pictures are the window's own frames, and on macOS AppKit is asked which view a real click on a tab would reach. Each step is PASS or FAIL in `DIR/drive.log`; the window closes and stops what it started. `scripts/drive-journey.sh` runs the owner's journey with it in scratch state: the pre-release check in `docs/TESTING.md`.
+
+### Fixed
+
+- **"well it says restart under earwig but never does".** A program started from the Run box (or `earwig run`, or a restart) through a launcher such as `uv run server.py` runs the real server as the launcher's child. The list showed that child by its own pid and a click on it opened a second tab, which said "earwig did not start this Python program" (its output goes to "pipe to earwig") and offered Restart under earwig; the restart stopped the launcher of the first tab (leaving it "ended") and started a new one whose child was again a stranger, round and round. Now a process in the tree a live session started (or one earwig's helpers report from) belongs to that session: the list marks it open, a click or `:attach PID` shows that session's tab ("pid N runs under shop (N), started here: its tab"), and no second tab opens. The "did not start" lines are decided from facts (in the tree, earwig's helpers in its environment), never from the pid differing from the launcher's; a process another earwig started with its helpers says which earwig and offers no restart.
+- **The launched tab is about the server**, not the launcher: its title, Overview and the list carry the listening child's pid, after a restart too (a restarted tab was titled with the launcher's pid). Traffic, This call and `p` through a launcher work without a restart; This call names the server process that served the call.
+- **A restart replaces the tab it was started from, in place**, and says so in the bottom row ("upstream (89993): restarted under earwig in this tab"), so with the bars hidden it is visible too. The bottom row now starts with the program the window shows: `shop (80333) · started here · Overview · 1/2`.
+- A program that merely descends from an earwig (started from a terminal opened by one, or by `earwig drive`) is no longer told earwig "started it with earwig's agent": only earwig's helpers in its environment count (found by the first real-window run of the journey).
+- **`npm run` and `npx` with the inspector on.** A program started here gets Node's inspector, so npm's own node listened (its inspector port) and the tab described npm instead of the server under it. A Node inspector's port no longer makes a process the app when another process of the program listens.
+- The tab clicks reported after `xx` ("clicks on the tabs up top do not work", "can't change the tabs") were not reproduced: in the headless journey and in the real window (`earwig drive`, AppKit's hit test at each session tab after `xx`) clicks on session and view tabs and `J`/`K`/`gt`/`gT` work, with ended sessions present and after a restart. Every surface the window has (the restart dialog in each state, the enable-capture dialog, Settings, the help, the command line, text boxes, a row's details, `q`'s question) was opened and checked: each lets a tab click and the keys act, or is in front and closes with Esc. These checks stay in the journey.
+
 ## [0.12.0] - 2026-12-23
 
 ### Added
